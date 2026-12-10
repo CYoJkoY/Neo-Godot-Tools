@@ -3433,6 +3433,39 @@ test "dynamic scene analysis grows past the former fixed node capacity" {
     try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
 }
 
+test "dynamic scene analysis follows same-script helpers that attach nodes" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "func attach(child):\n\tadd_child(child)\n" ++
+                "func recursive(child):\n\trecursive(child)\n" ++
+                "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Helper\"\n\tattach(made)\n\t$Helper.marker\n" ++
+                "func run_uncertain():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Recursive\"\n\trecursive(made)\n\t$Recursive.marker\n",
+        );
+        try store.put(2, root ++ "/caller.gd", source);
+        const helper = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Helper.marker")).?;
+        const helper_marker = std.mem.indexOfPos(u16, source, helper, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const helper_result = try store.query(store.revision, root ++ "/caller.gd", helper_marker, true, true);
+        try std.testing.expect(helper_result.resolved);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", helper_result.locations[0].uri);
+        const recursive = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Recursive.marker")).?;
+        const recursive_marker = std.mem.indexOfPos(u16, source, recursive, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const recursive_result = try store.query(store.revision, root ++ "/caller.gd", recursive_marker, true, true);
+        try std.testing.expect(!recursive_result.resolved);
+    }
+}
+
 test "workspace queries follow annotated script return chains for definitions references and completions" {
     @setEvalBranchQuota(10000);
     var store = Store.init(std.testing.allocator);

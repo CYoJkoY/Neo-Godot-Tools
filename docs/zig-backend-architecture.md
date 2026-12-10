@@ -1346,6 +1346,10 @@ literals, side effects, extra arguments and default values stay unproven. Deferr
 owner-relative or cross-file graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
+An attachment helper such as `func attach(child): add_child(child)` follows the same parameter rules:
+each argument must be a plain local node in the caller, it is bound to the parameter as a local of the
+helper body, and the helper's `add_child` then attaches it. Recursive helpers stop at the ancestor
+cycle check and leave the node unattached.
 The local walk grows its node, member, call and factory-parameter lists with the available memory;
 only the ancestor stack for cycle detection stays at 8 nested factory bodies as a semantic
 recursion limit. Unknown side effects, duplicate names,
