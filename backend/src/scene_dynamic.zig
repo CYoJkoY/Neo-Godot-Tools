@@ -25,6 +25,10 @@ pub const Analysis = struct {
 const Input = struct {
     source: []const u16,
     tokens: []const lexer.Token,
+    /// Arguments bound to the helper parameters of the function currently
+    /// being walked. They behave like locals of that body and disappear when
+    /// the walk returns to the caller.
+    bindings: []const Binding = &.{},
 
     fn text(self: Input, index: usize) []const u16 {
         if (index >= self.tokens.len) return &.{};
@@ -37,6 +41,9 @@ const Input = struct {
     }
 
     fn localOnly(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
+        for (self.bindings) |binding| {
+            if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return binding.node;
+        }
         for (result.nodes.items[first..], first..) |node, node_index| {
             if (node.depth != depth) continue;
             if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return node_index;
@@ -54,6 +61,12 @@ const Input = struct {
         }
         return null;
     }
+};
+
+const Binding = struct {
+    name: usize,
+    depth: usize,
+    node: usize,
 };
 
 pub const ResolveHelper = struct {
@@ -250,6 +263,17 @@ const Walk = struct {
         return if (factory) input.tokens[start + 5].kind == .identifier and !input.is(start + 5, "void") else input.is(start + 5, "void");
     }
 
+    /// A plain function header `func name(<params>):` or
+    /// `func name(<params>) -> void:`. Parameters are validated separately by
+    /// `factoryParameters`; this only checks the shape around them.
+    fn plainHeader(self: *const Walk, start: usize, end: usize) bool {
+        const input = self.input;
+        if (start + 2 >= end or input.tokens[start + 1].kind != .identifier or !input.is(start + 2, "(")) return false;
+        const close = self.matching(start + 2, end) orelse return false;
+        if (close + 2 == end) return input.is(close + 1, ":");
+        return close + 4 == end and input.is(close + 1, "->") and input.is(close + 2, "void") and input.is(close + 3, ":");
+    }
+
     fn matching(self: *const Walk, open: usize, end: usize) ?usize {
         const input = self.input;
         if (!input.is(open, "(")) return null;
@@ -365,7 +389,7 @@ const Walk = struct {
         const tokens = input.tokens;
         const first = self.result.nodes.items.len;
         const header_end = self.lineEnd(start);
-        if (limit == null and !self.helperHeader(start, header_end, false)) return false;
+        if (limit == null and !self.plainHeader(start, header_end)) return false;
         var cursor = header_end + 1;
         var current_indent: ?usize = null;
         var awaiting_suite = false;
@@ -489,18 +513,57 @@ const Walk = struct {
                 call += 2;
             }
         }
-        if (!input.is(call, "add_child")) {
-            if (parent.len != 0 or end != call + 3 or !input.is(call + 1, "(") or !input.is(call + 2, ")")) return false;
-            const target = self.resolver.find(self.resolver.context, call) orelse return false;
-            return self.body(target, null, depth + 1);
+        if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
+        return self.attach(end, call, parent, first, depth);
+    }
+
+    /// Follows a same-file top-level helper such as
+    /// `func build(child): add_child(child)`. Every argument must be a plain
+    /// local node in the caller; it is bound to the helper parameter so the
+    /// helper body sees it as its own local. Other argument expressions stay
+    /// unproven.
+    fn helperCall(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
+        if (parent.len != 0 or !input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const target = self.resolver.find(self.resolver.context, call) orelse return false;
+        if (!self.plainHeader(target, self.lineEnd(target))) return false;
+        const parameters = self.factoryParameters(target) orelse return false;
+        const expected = Segments{ .input = input, .begin = parameters.start, .end = parameters.end };
+        const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
+        const total = expected.count() orelse return false;
+        if ((arguments.count() orelse return false) != total) return false;
+        const bindings = try self.allocator.alloc(Binding, total);
+        defer self.allocator.free(bindings);
+        for (0..total) |index| {
+            const declaration = expected.get(index) orelse return false;
+            const argument = arguments.get(index) orelse return false;
+            if (argument.end != argument.start + 1 or input.tokens[argument.start].kind != .identifier) return false;
+            const binding = input.local(result, first, depth, argument.start) orelse return false;
+            bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
         }
+        const saved = input.bindings;
+        self.input.bindings = bindings;
+        const outcome = try self.body(target, null, depth + 1);
+        self.input.bindings = saved;
+        return outcome;
+    }
+
+    fn attach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
         result.touched = true;
         // `add_child(child)` and `add_child(child, <literal bool>)` keep the
         // explicit name when it is unique; a path collision is rejected below.
         // The `internal` argument would hide the node from path lookup.
-        const single = end == call + 4;
-        const readable = end == call + 6 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
-        if ((!single and !readable) or !input.is(call + 1, "(") or !input.is(end - 1, ")")) return false;
+        // `end` is the statement boundary of the function being walked, which
+        // is the helper body when a helper call is followed.
+        const close = self.matching(call + 1, end) orelse return false;
+        const single = close == call + 3;
+        const readable = close == call + 5 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
+        if ((!single and !readable) or close != end - 1) return false;
         const binding = input.local(result, first, depth, call + 2) orelse return false;
         const child = result.nodes.items[binding].alias_of orelse binding;
         const node = &result.nodes.items[child];
