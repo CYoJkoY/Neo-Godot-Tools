@@ -1356,9 +1356,9 @@ An attachment helper such as `func attach(child): add_child(child)` follows the 
 each argument must be a plain local node in the caller, it is bound to the parameter as a local of the
 helper body, and the helper's `add_child` then attaches it. Recursive helpers stop at the ancestor
 cycle check and leave the node unattached.
-The local walk grows its node, member, call and factory-parameter lists with the available memory;
-only the ancestor stack for cycle detection stays at 8 nested factory bodies as a semantic
-recursion limit. Unknown side effects, duplicate names,
+The local walk grows its node, member, call, factory-parameter and helper-ancestor lists with the
+available memory. Helper cycles are rejected by tracking the active call chain, which is bounded by
+the source token count rather than a fixed nesting limit. Unknown side effects, duplicate names,
 shadowed attachment methods and non-Node constructors invalidate it. Embedded scripts are indexed under
 `<scene-uri>#<subresource-id>` with ranges relative to the decoded script source.
 Standalone clients can use the experimental `gdscript/embeddedScript` request with

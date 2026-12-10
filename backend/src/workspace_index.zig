@@ -3603,6 +3603,44 @@ test "dynamic scene analysis follows same-script helpers that attach nodes" {
     }
 }
 
+test "dynamic scene analysis grows the helper ancestry stack" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "func attach0(child):\n\tattach1(child)\n" ++
+                "func attach1(child):\n\tattach2(child)\n" ++
+                "func attach2(child):\n\tattach3(child)\n" ++
+                "func attach3(child):\n\tattach4(child)\n" ++
+                "func attach4(child):\n\tattach5(child)\n" ++
+                "func attach5(child):\n\tattach6(child)\n" ++
+                "func attach6(child):\n\tattach7(child)\n" ++
+                "func attach7(child):\n\tattach8(child)\n" ++
+                "func attach8(child):\n\tattach9(child)\n" ++
+                "func attach9(child):\n\tattach10(child)\n" ++
+                "func attach10(child):\n\tattach11(child)\n" ++
+                "func attach11(child):\n\tadd_child(child)\n" ++
+                "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\t" ++
+                "made.name = \"DeepHelper\"\n\tattach0(made)\n\t$DeepHelper.marker\n",
+        );
+        try store.put(2, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+    }
+}
+
 test "workspace queries follow annotated script return chains for definitions references and completions" {
     @setEvalBranchQuota(10000);
     var store = Store.init(std.testing.allocator);
@@ -3889,4 +3927,3 @@ test "scene graphs grow beyond eight thousand nodes" {
     try std.testing.expect(result.resolved);
     try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
 }
-
