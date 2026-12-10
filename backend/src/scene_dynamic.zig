@@ -100,9 +100,9 @@ const Walk = struct {
     input: Input,
     resolver: ResolveHelper,
     result: *Analysis,
-    /// Ancestor stack for cycle detection. Eight nested factory bodies is a
-    /// semantic recursion limit, not a storage capacity.
-    active: [8]usize = undefined,
+    /// Active helper ancestors for cycle detection. Storage grows with the
+    /// analyzed call chain; recursion is bounded by the source token count.
+    active: std.ArrayList(usize) = .empty,
     member_mode: bool = false,
     parameters: std.ArrayList(Parameter),
 
@@ -232,10 +232,12 @@ const Walk = struct {
         return raw;
     }
 
-    fn enter(self: *Walk, start: usize, depth: usize) bool {
-        if (depth >= self.active.len) return false;
-        for (self.active[0..depth]) |ancestor| if (ancestor == start) return false;
-        self.active[depth] = start;
+    fn enter(self: *Walk, start: usize, depth: usize) std.mem.Allocator.Error!bool {
+        if (depth >= self.input.tokens.len) return false;
+        for (self.active.items[0..@min(depth, self.active.items.len)]) |ancestor| if (ancestor == start) return false;
+        try self.active.ensureTotalCapacity(self.allocator, depth + 1);
+        while (self.active.items.len <= depth) self.active.appendAssumeCapacity(0);
+        self.active.items[depth] = start;
         return true;
     }
 
@@ -355,7 +357,7 @@ const Walk = struct {
         const close = self.matching(call + 1, end) orelse return null;
         if (close != end - 1) return null;
         const target = self.resolver.find(self.resolver.context, call) orelse return null;
-        if (!self.enter(target, depth)) return null;
+        if (!try self.enter(target, depth)) return null;
         const header_end = self.lineEnd(target);
         const params = self.factoryParameters(target) orelse return null;
         const tokens = input.tokens;
@@ -385,7 +387,7 @@ const Walk = struct {
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
-        if (!self.enter(start, depth)) return false;
+        if (!try self.enter(start, depth)) return false;
         const input = self.input;
         const tokens = input.tokens;
         const first = self.result.nodes.items.len;
