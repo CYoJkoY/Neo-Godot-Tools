@@ -13,11 +13,7 @@ const lexer = @import("lexer.zig");
 
 pub const ParserError = Allocator.Error || error{NestingTooDeep};
 
-/// Deepest inner-class chain this parser accepts. `parseClass` recurses once
-/// per nested class, so the limit keeps a hostile source from exhausting the
-/// thread stack. The request handler turns this error into a JSON-RPC
-/// failure, which callers can retry through the TypeScript parser.
-pub const max_class_nesting: usize = 256;
+pub const max_class_nesting: usize = 1024;
 
 pub const Position = struct {
     offset: usize,
@@ -123,7 +119,7 @@ const Parser = struct {
     line_ends: std.ArrayList(usize) = .empty,
     index: usize = 0,
     diagnostics: std.ArrayList(Diagnostic) = .empty,
-    class_depth: usize = 0,
+    defer_class_bodies: bool = false,
 
     fn init(allocator: Allocator, source: []const u16) ParserError!Parser {
         const tokens = try lexer.lex(allocator, source);
@@ -407,38 +403,59 @@ const Parser = struct {
     fn parseClass(self: *Parser, indent: usize) ParserError!?Declaration {
         const start = self.current();
         _ = self.advance();
-        if (self.class_depth >= max_class_nesting) return error.NestingTooDeep;
-        self.class_depth += 1;
-        defer self.class_depth -= 1;
         const name = try self.consumeIdentifier("Expected inner class name.") orelse return null;
         const extends_name = try self.readExtendsName();
         self.skipToLineEnd();
 
-        var declarations: std.ArrayList(Declaration) = .empty;
-        errdefer declarations.deinit(self.allocator);
-        while (!self.at(.eof)) {
-            self.skipNewlines();
-            const token = self.current();
-            if (token.kind == .eof or token.indent <= indent) break;
-            const declaration = try self.parseDeclaration(token.indent);
-            if (declaration) |node| {
-                try declarations.append(self.allocator, node);
-                continue;
-            }
-            self.skipLine();
-        }
-        const end = if (declarations.items.len > 0)
-            declarations.items[declarations.items.len - 1].range.end.offset
-        else
-            self.lineEndOffset(start.line);
-        return .{
+        const declaration = Declaration{
             .kind = .class,
             .name = self.tokenValue(name),
             .name_offset = name.start,
             .extends_name = extends_name,
-            .declarations = try declarations.toOwnedSlice(self.allocator),
-            .range = self.range(start.start, end),
+            .range = self.range(start.start, self.lineEndOffset(start.line)),
         };
+        if (self.defer_class_bodies) return declaration;
+        self.defer_class_bodies = true;
+        defer self.defer_class_bodies = false;
+
+        const Frame = struct {
+            declaration: Declaration,
+            indent: usize,
+            children: std.ArrayList(Declaration) = .empty,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer {
+            for (frames.items) |*frame| frame.children.deinit(self.allocator);
+            frames.deinit(self.allocator);
+        }
+        try frames.append(self.allocator, .{ .declaration = declaration, .indent = indent });
+        while (frames.items.len > 0) {
+            self.skipNewlines();
+            const token = self.current();
+            const frame = &frames.items[frames.items.len - 1];
+            if (token.kind == .eof or token.indent <= frame.indent) {
+                frame.declaration.declarations = try frame.children.toOwnedSlice(self.allocator);
+                if (frame.declaration.declarations.len > 0) {
+                    const children = frame.declaration.declarations;
+                    frame.declaration.range.end = children[children.len - 1].range.end;
+                }
+                const completed = frames.pop().?.declaration;
+                if (frames.items.len == 0) return completed;
+                try frames.items[frames.items.len - 1].children.append(self.allocator, completed);
+                continue;
+            }
+            if (try self.parseDeclaration(token.indent)) |node| {
+                if (node.kind == .class) {
+                    if (frames.items.len >= max_class_nesting) return error.NestingTooDeep;
+                    try frames.append(self.allocator, .{ .declaration = node, .indent = token.indent });
+                } else {
+                    try frame.children.append(self.allocator, node);
+                }
+                continue;
+            }
+            self.skipLine();
+        }
+        unreachable;
     }
 
     fn parseParameterList(self: *Parser) ParserError![]const Parameter {
@@ -1072,18 +1089,56 @@ fn nestedClassSource(arena: Allocator, depth: usize) ![]const u16 {
     return std.unicode.utf8ToUtf16LeAlloc(arena, source.items);
 }
 
-test "accepts nesting up to the class depth limit" {
+test "accepts nesting up to the script class depth limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const units = try nestedClassSource(arena.allocator(), max_class_nesting);
     const result = try parse(arena.allocator(), units);
     try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
-    try std.testing.expectEqual(@as(usize, 1), result.script.declarations.len);
+    var declarations = result.script.declarations;
+    for (0..max_class_nesting) |_| {
+        try std.testing.expectEqual(@as(usize, 1), declarations.len);
+        try std.testing.expectEqual(Kind.class, declarations[0].kind);
+        declarations = declarations[0].declarations;
+    }
+    try std.testing.expectEqual(Kind.variable, declarations[0].kind);
 }
 
-test "rejects nesting past the class depth limit" {
+test "rejects nesting past the script class depth limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const units = try nestedClassSource(arena.allocator(), max_class_nesting + 1);
     try std.testing.expectError(error.NestingTooDeep, parse(arena.allocator(), units));
+}
+
+test "a script-sized chain beyond the old fixed limit parses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const depth = 300;
+    const units = try nestedClassSource(arena.allocator(), depth);
+    const result = try parse(arena.allocator(), units);
+    try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    var declaration = result.script.declarations[0];
+    var classes: usize = 1;
+    while (declaration.declarations.len > 0 and declaration.declarations[0].kind == .class) {
+        declaration = declaration.declarations[0];
+        classes += 1;
+    }
+    try std.testing.expectEqual(depth, classes);
+}
+
+test "sibling classes do not consume the nesting depth budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var source: std.ArrayList(u16) = .empty;
+    for (0..max_class_nesting + 1) |_| {
+        try source.appendSlice(arena.allocator(), std.unicode.utf8ToUtf16LeStringLiteral("class Outer:\n\tclass Inner:\n\t\tvar value = 1\n"));
+    }
+    const result = try parse(arena.allocator(), source.items);
+    try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    try std.testing.expectEqual(max_class_nesting + 1, result.script.declarations.len);
+    for (result.script.declarations) |declaration| {
+        try std.testing.expectEqual(Kind.class, declaration.declarations[0].kind);
+        try std.testing.expectEqual(Kind.variable, declaration.declarations[0].declarations[0].kind);
+    }
 }

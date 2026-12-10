@@ -1230,15 +1230,14 @@ const decodeDeclarationFields = (value: unknown, reader: StringTableReader): GDS
 		case "class": {
 			const name = readRequiredString(reader, value["name"]);
 			const extendsName = reader.readOrNull(value["extendsName"]);
-			const declarations = decodeDeclarations(value["declarations"], reader);
-			if (name === undefined || declarations === undefined) return undefined;
+			if (name === undefined || !Array.isArray(value["declarations"])) return undefined;
 			if (extendsName === undefined) return undefined;
 			return {
 				kind,
 				name,
 				nameOffset,
 				extendsName: extendsName ?? undefined,
-				declarations,
+				declarations: [],
 				range: declarationRange,
 			};
 		}
@@ -1256,8 +1255,48 @@ const decodeDeclaration = (value: unknown, reader: StringTableReader): GDScriptD
 	return { ...declaration, annotationStartLine };
 };
 
-const decodeDeclarations = (value: unknown, reader: StringTableReader): GDScriptDeclaration[] | undefined =>
-	decodeAll(value, (entry: unknown) => decodeDeclaration(entry, reader));
+interface DeclarationDecodeFrame {
+	readonly encoded: readonly unknown[];
+	readonly decoded: GDScriptDeclaration[];
+}
+
+const decodeDeclarationFrame = (
+	frame: DeclarationDecodeFrame,
+	reader: StringTableReader,
+): readonly DeclarationDecodeFrame[] | undefined => {
+	const children: DeclarationDecodeFrame[] = [];
+	const decoded = decodeAll(frame.encoded, (entry: unknown) => {
+		const declaration = decodeDeclaration(entry, reader);
+		if (declaration?.kind === "class" && isRecord(entry) && Array.isArray(entry["declarations"])) {
+			children.push({ encoded: entry["declarations"], decoded: declaration.declarations });
+		}
+		if (declaration !== undefined) frame.decoded.push(declaration);
+		return declaration;
+	});
+	if (decoded === undefined) return undefined;
+	return children;
+};
+
+const decodeDeclarationLevel = (
+	frames: readonly DeclarationDecodeFrame[] | undefined,
+	reader: StringTableReader,
+): readonly DeclarationDecodeFrame[] | undefined => {
+	if (frames === undefined || frames.length === 0) return frames;
+	const next = frames.map((frame) => decodeDeclarationFrame(frame, reader));
+	if (next.includes(undefined)) return undefined;
+	return next.filter(isDefined).flat();
+};
+
+const decodeDeclarations = (value: unknown, reader: StringTableReader): GDScriptDeclaration[] | undefined => {
+	if (!Array.isArray(value)) return undefined;
+	const declarations: GDScriptDeclaration[] = [];
+	const initial: readonly DeclarationDecodeFrame[] = [{ encoded: value, decoded: declarations }];
+	const pending = Array.from({ length: 1025 }).reduce<readonly DeclarationDecodeFrame[] | undefined>(
+		(frames) => decodeDeclarationLevel(frames, reader),
+		initial,
+	);
+	return pending?.every((frame) => frame.encoded.length === 0) ? declarations : undefined;
+};
 
 const decodeDiagnostics = (value: unknown, reader: StringTableReader): GDScriptDiagnostic[] | undefined =>
 	decodeAll(value, (entry: unknown) => {

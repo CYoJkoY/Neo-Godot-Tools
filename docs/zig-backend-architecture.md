@@ -332,18 +332,24 @@ The adapter rebuilds the JavaScript object with the same key set, including keys
 `undefined`, which keeps `assert.deepEqual` against `parseGDScript` exact. A response with a missing
 field, an out-of-range string index, or an unrecognised kind rejects with
 `Zig backend returned a malformed parse result.`; it never throws out of the promise chain.
+Class children are decoded breadth-first with a bounded 1025-pass frontier (the 1024 class levels
+plus their leaf declarations), avoiding recursive JavaScript calls. Empty frontiers reuse their
+array for the remaining passes; nonempty children beyond the accepted depth reject the payload.
 
-Inner classes are limited to 256 levels. The parser recurses once per class, and `std.json.Stringify`
-in a safety-checked build keeps a fixed 256-entry nesting stack where each class costs two entries, so
-an unbounded source could abort the process inside the encoder. `parse` returns JSON-RPC `-32602` with
+Inner classes are limited to 1024 levels. Parsing, document symbol collection and AST encoding use
+growable heap stacks, so accepted depth does not depend on the main thread's native stack size or
+`std.json.Stringify`'s fixed nesting stack. The depth ceiling still bounds the AST presented to
+downstream consumers. `parse` returns JSON-RPC `-32602` with
 the detail `class nesting exceeds the parser limit` for deeper input, leaves the process alive, and
 the caller can retry the same source through `parseGDScript`, which does not enforce this limit but
 reaches its own `RangeError` on the main thread at roughly 4000 levels on the development machine.
 That threshold moves with the remaining call stack, so neither path accepts an unbounded chain.
 
-The AST encoder starts a fresh `std.json.Stringify` for every subtree below 48 class levels and embeds
-it with `beginWriteRaw`, which keeps wire bytes identical while making encoder depth independent of
-source depth. The 60-level protocol test and the 100-level differential case exercise the handoff.
+The AST encoder uses fresh `std.json.Stringify` instances for individual declarations and ranges,
+and writes the declaration arrays through `beginWriteRaw`. This preserves string-table order and
+wire fields without recursive subtree calls. Parser, protocol and document-store tests cover 1024
+levels on the main test thread. A 300-level differential case matches the TypeScript parser; the
+sidecar test accepts 1024 levels, rejects 1025, then successfully handles another request.
 
 `parse` is opt-in. No provider calls it yet, and the default analysis path remains the TypeScript
 parser, so a native bug can cost at most the caller that asked for it.
