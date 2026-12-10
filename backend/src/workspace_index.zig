@@ -2269,6 +2269,28 @@ test "builtin constructor calls reject provably invalid argument lists" {
     }
 }
 
+test "generic array arguments satisfy array constructor parameters" {
+    @setEvalBranchQuota(20000);
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "extends Node\nfunc run(nodes: Array[Node], names: Array[String]):\n" ++
+            "\tArray(nodes).size()\n\tArray(names).size()\n\tArray(1).size()\n" ++
+            "\tvar typed: Array[int]\n\ttyped.append(1)\n\ttyped.size()\n" ++
+            "\t(1e-5).abs()\n\t(-1.5e+3).abs()\n\t(.5).abs()\n\t(5.).abs()\n",
+    );
+    try store.put(1, "caller", source);
+    try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("Array(nodes).size"), catalog.value, "Array", true);
+    try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("Array(names).size"), catalog.value, "Array", true);
+    try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("typed.size"), catalog.value, "Array", true);
+    inline for (.{ "(1e-5).abs", "(-1.5e+3).abs", "(.5).abs", "(5.).abs" }) |expression| {
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "float", true);
+    }
+    try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("Array(1).size"), catalog.value, null, true);
+}
+
 test "native postfix inference follows method returns property chains and grouped initializers in both generations" {
     @setEvalBranchQuota(20000);
     inline for (.{ true, false }) |godot3| {

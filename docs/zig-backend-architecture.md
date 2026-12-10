@@ -1527,6 +1527,8 @@ type, using `can_convert_strict` for Godot 4 and the looser `can_convert` for Go
 constructor signatures come from the official class XML (`<constructors>`), parsed by
 `tools/generate_engine_api.ts` into `src/language/engine_api/data/godot4.json` and embedded through
 `backend/src/engine_api.zig`; Godot 3 still derives them from same-named `@GDScript` members.
+Generic `Array[T]` and `Dictionary[K, V]` arguments convert as their base container type, since
+element types are checked when a value is read back rather than by the constructor overload.
 Built-in types without explicit constructors accept zero or one argument, where the single argument
 must be the same type in both generations, or merely convertible in Godot 3. Arguments are never
 evaluated: if any argument type is unknown, the check stays conservative and rejects only an argument
