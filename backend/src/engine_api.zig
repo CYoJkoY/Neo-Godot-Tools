@@ -169,6 +169,22 @@ fn conversionList(comptime table: []const Conversion, from: []const u8, to: []co
 pub fn convertible(api: Api, from: []const u8, to: []const u8) bool {
     if (std.mem.eql(u8, from, to)) return true;
     if (std.mem.eql(u8, to, "Variant")) return true;
+    // Generic `Array[T]`/`Dictionary[K, V]` types convert like their untyped
+    // counterparts; element types are checked when a value is read back.
+    if (genericBase(from)) |source| return genericBase(to) != null or conversionBase(api, source, to);
+    if (genericBase(to)) |target| return conversionBase(api, from, target);
+    return conversionBase(api, from, to);
+}
+
+fn genericBase(name: []const u8) ?[]const u8 {
+    const open = std.mem.indexOfScalar(u8, name, '[') orelse return null;
+    if (!std.mem.endsWith(u8, name, "]")) return null;
+    const base = name[0..open];
+    if (!std.mem.eql(u8, base, "Array") and !std.mem.eql(u8, base, "Dictionary")) return null;
+    return base;
+}
+
+fn conversionBase(api: Api, from: []const u8, to: []const u8) bool {
     const from_builtin = builtinType(api, from) != null;
     const to_builtin = builtinType(api, to) != null;
     if (std.mem.eql(u8, from, "Nil")) return !to_builtin;
