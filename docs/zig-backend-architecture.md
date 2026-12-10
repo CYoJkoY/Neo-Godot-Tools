@@ -1348,7 +1348,7 @@ recursively when every traversed step stays explicit. A factory may take plain p
 single `: Type` annotation, no defaults or variadics) and must be called with exactly one argument per
 parameter: each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type, while
-literals, side effects, extra arguments and default values stay unproven. Deferred, non-dominating conditional, multiply assigned,
+literals, side effects, extra arguments and default values stay unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
 owner-relative or cross-file graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
