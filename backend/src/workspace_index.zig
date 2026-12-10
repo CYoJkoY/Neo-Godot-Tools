@@ -3603,6 +3603,34 @@ test "dynamic scene analysis follows same-script helpers that attach nodes" {
     }
 }
 
+test "dynamic scene helpers stop at a provable return but keep unproven ones uncertain" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{ true, false }) |returns| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++
+                "func attach(child):\n\tadd_child(child)\n" ++
+                (if (returns) "\treturn child\n" else "\tflag = true\n") ++
+                "\tchild.queue_free()\n" ++
+                "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Helper\"\n\tattach(made)\n\t$Helper.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const marker = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", marker, true, true);
+            try std.testing.expectEqual(returns, result.resolved);
+            if (returns) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic scene analysis grows the helper ancestry stack" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;

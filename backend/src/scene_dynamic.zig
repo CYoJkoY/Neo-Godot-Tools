@@ -103,6 +103,12 @@ const Walk = struct {
     /// Active helper ancestors for cycle detection. Storage grows with the
     /// analyzed call chain; recursion is bounded by the source token count.
     active: std.ArrayList(usize) = .empty,
+    /// Helper bodies currently being walked, innermost last. An unconditional
+    /// `return` in one hands control back to its caller and ends the walk.
+    helper_stack: std.ArrayList(usize) = .empty,
+    /// Set by an unconditional `return` in a helper; the body loop consumes
+    /// it at the level where it occurred.
+    halted: bool = false,
     member_mode: bool = false,
     parameters: std.ArrayList(Parameter),
 
@@ -419,6 +425,10 @@ const Walk = struct {
                 continue;
             }
             if (!try self.statement(begin, cursor, first, depth)) return false;
+            if (self.halted) {
+                self.halted = false;
+                return true;
+            }
         }
         return !awaiting_suite and (limit != null or current_indent != null);
     }
@@ -428,8 +438,21 @@ const Walk = struct {
         const tokens = input.tokens;
         const result = self.result;
         if (end == begin + 1 and input.is(begin, "pass")) return true;
+        // An unconditional return in a helper ends its body: later statements
+        // at the same level are unreachable, so the caller's graph stays as
+        // established up to here.
+        if (self.helper_stack.items.len != 0 and input.is(begin, "return")) {
+            self.halted = true;
+            return true;
+        }
         if (input.is(begin, "var") and begin + 1 < end and tokens[begin + 1].kind == .identifier) {
             if (input.localOnly(result, first, depth, begin + 1) != null) return false;
+            // Re-declaring a helper parameter shadows the caller's binding.
+            if (self.helper_stack.items.len != 0) {
+                for (input.bindings) |binding| {
+                    if (binding.depth == depth and std.mem.eql(u16, input.text(binding.name), input.text(begin + 1))) return false;
+                }
+            }
             var after_name = begin + 2;
             var annotation: ?receiver.Bounds = null;
             if (after_name < end and input.is(after_name, ":")) {
@@ -563,6 +586,8 @@ const Walk = struct {
         }
         const saved = input.bindings;
         self.input.bindings = bindings;
+        try self.helper_stack.append(self.allocator, target);
+        defer _ = self.helper_stack.pop();
         const outcome = try self.body(target, null, depth + 1);
         self.input.bindings = saved;
         return outcome;
