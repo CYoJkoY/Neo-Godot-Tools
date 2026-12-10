@@ -29,6 +29,10 @@ const NON_MEMBER_ANNOTATIONS: ReadonlySet<string> = new Set([
 	"warning_ignore_restore",
 ]);
 
+const LEGACY_DECLARATION_MODIFIERS: ReadonlySet<string> = new Set([
+	"export", "onready", "remote", "remotesync", "master", "mastersync", "puppet", "puppetsync",
+]);
+
 export function parseGDScript(source: string): GDScriptParseResult {
 	return new Parser(source).parse();
 }
@@ -90,7 +94,7 @@ class Parser {
 	private parseDeclaration(indent: number): GDScriptDeclaration | undefined {
 		const start = this.current();
 		if (start.indent !== indent) return undefined;
-		const annotationStartLine = this.atValue("@") ? this.skipAnnotations() : undefined;
+		const annotationStartLine = this.skipDeclarationPrefixes();
 		if (this.atLineEnd()) return undefined;
 		const token = this.current();
 		if (token.indent !== indent) return undefined;
@@ -107,6 +111,10 @@ class Parser {
 		if (this.isKeyword("const")) return this.parseConstant();
 		if (this.isKeyword("var")) return this.parseVariable();
 		if (this.isKeyword("static") && this.peek(1)?.value === "func") return this.parseFunction(true);
+		if (this.isKeyword("static") && this.peek(1)?.value === "var") {
+			this.advance();
+			return this.parseVariable(true);
+		}
 		if (this.isKeyword("func")) return this.parseFunction(false);
 		if (this.isKeyword("class")) return this.parseClass(indent);
 		return undefined;
@@ -212,7 +220,7 @@ class Parser {
 		};
 	}
 
-	private parseVariable(): GDScriptVariable | undefined {
+	private parseVariable(isStatic = false): GDScriptVariable | undefined {
 		const start = this.current();
 		this.advance();
 		const name = this.consumeIdentifier("Expected variable name.");
@@ -225,6 +233,7 @@ class Parser {
 			nameOffset: name.start,
 			type,
 			value,
+			static: isStatic,
 			range: this.range(start.start, this.lineEndOffset(start.line)),
 		};
 	}
@@ -444,13 +453,17 @@ class Parser {
 		return this.range(bodyStart, bodyEnd);
 	}
 
-	/** Skips `@annotation` prefixes (including their arguments) on a declaration line. */
-	private skipAnnotations(): number | undefined {
+	/** Skips Godot annotations and legacy declaration modifiers, including their arguments. */
+	private skipDeclarationPrefixes(): number | undefined {
 		const indent = this.current().indent;
 		const memberLines: number[] = [];
 		// perf: annotation cursor.
-		while (this.atValue("@") && !this.at("eof")) {
+		while ((this.atValue("@") || LEGACY_DECLARATION_MODIFIERS.has(this.current().value)) && !this.at("eof")) {
 			const start = this.advance();
+			if (start.value !== "@") {
+				if (start.value === "export" && this.atValue("(")) this.skipBalanced("(", ")");
+				continue;
+			}
 			if (!NON_MEMBER_ANNOTATIONS.has(this.current().value)) memberLines.push(start.line);
 			if (this.at("identifier")) this.advance();
 			if (this.atValue("(")) this.skipBalanced("(", ")");

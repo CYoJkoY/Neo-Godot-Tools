@@ -5,11 +5,14 @@ import * as path from "node:path";
 import { describe, it, mock } from "node:test";
 import {
 	clean_godot_path,
+	debug_source_uri,
 	find_project_file,
 	get_editor_data_dir,
-	project_resource_path,
 	project_dir_for,
+	project_resource_path,
+	project_root_for,
 	resolve_resource_file,
+	resource_path_to_uri,
 	verify_godot_version,
 } from "./godot_utils.js";
 import * as vscode from "vscode";
@@ -123,6 +126,57 @@ describe("project_dir_for", () => {
 			mock.restoreAll();
 			fs.rmSync(project, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("project_root_for", () => {
+	it("resolves a configured directory to the nearest enclosing project", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "ngdt-project-root-"));
+		try {
+			const project = path.join(root, "game");
+			const scenes = path.join(project, "scenes");
+			fs.mkdirSync(scenes, { recursive: true });
+			fs.writeFileSync(path.join(project, "project.godot"), "config_version=4\n");
+			assert.equal(project_root_for(scenes), project);
+			assert.equal(project_root_for(project), project);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a configured directory that has no project above it", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "ngdt-project-root-"));
+		try {
+			const standalone = path.join(root, "standalone");
+			fs.mkdirSync(standalone, { recursive: true });
+			assert.equal(project_root_for(standalone), standalone);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("debug source paths", () => {
+	const project = path.join(os.tmpdir(), "ngdt-debug-project");
+
+	it("maps res:// onto the session project instead of the workspace", () => {
+		assert.equal(resource_path_to_uri(project, "res://scenes/main.gd")?.fsPath, `${project.replace(/\\/g, "/")}/scenes/main.gd`);
+		assert.equal(resource_path_to_uri(undefined, "res://scenes/main.gd"), undefined);
+	});
+
+	it("keeps engine paths that are not resource paths", () => {
+		// An absolute path is a local engine checkout and is kept as-is.
+		const engineFile = path.resolve(os.tmpdir(), "godot-engine", "core", "object.cpp");
+		// The stub's `Uri.file` normalizes separators, so compare against the same uri.
+		assert.equal(debug_source_uri(project, engineFile)?.fsPath, vscode.Uri.file(engineFile).fsPath);
+		// A relative engine path has no local file behind it.
+		assert.equal(debug_source_uri(project, "core/object.cpp"), undefined);
+		assert.equal(debug_source_uri(project, ""), undefined);
+	});
+
+	it("refuses res:// paths that escape the session project", () => {
+		assert.equal(debug_source_uri(project, "res://../outside.gd"), undefined);
+		assert.equal(debug_source_uri(project, "res://"), undefined);
 	});
 });
 

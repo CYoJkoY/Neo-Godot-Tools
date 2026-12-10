@@ -10,7 +10,7 @@ import {
 import { DebugProtocol } from "@vscode/debugprotocol";
 import { Subject } from "await-notify";
 import { debug } from "vscode";
-import { GodotDebugData, GodotStackVars, GodotVariable } from "../debug_runtime";
+import { GodotDebugData, GodotStackVars, GodotVariable, debug_source } from "../debug_runtime";
 import { AttachRequestArguments, LaunchRequestArguments } from "../debugger";
 import { InspectorProvider } from "../inspector_provider";
 import { SceneTreeProvider } from "../scene_tree_provider";
@@ -97,6 +97,7 @@ export class GodotDebugSession extends LoggingDebugSession {
 
 		this.mode = "attach";
 
+		this.debug_data.projectPath = args.project;
 		await this.controller.attach(args);
 
 		this.sendResponse(response);
@@ -228,7 +229,7 @@ export class GodotDebugSession extends LoggingDebugSession {
 						name: sf.function,
 						line: sf.line,
 						column: 1,
-						source: new Source(sf.file, `${this.debug_data.projectPath}/${sf.file.replace("res://", "")}`),
+						source: debug_source(this.debug_data.projectPath, sf.file),
 					};
 				}),
 			};
@@ -267,12 +268,9 @@ export class GodotDebugSession extends LoggingDebugSession {
 		args: DebugProtocol.VariablesArguments,
 	) {
 		const reference = this.all_scopes[args.variablesReference];
-		let variables: DebugProtocol.Variable[];
-
-		if (!reference || !reference.sub_values) {
-			variables = [];
-		} else {
-			variables = reference.sub_values
+		const variables: DebugProtocol.Variable[] = !reference || !reference.sub_values
+			? []
+			: reference.sub_values
 				.map((va): DebugProtocol.Variable | undefined => {
 					const sva = this.all_scopes.find(
 						(sva) => sva && sva.scope_path === va.scope_path && sva.name === va.name,
@@ -291,7 +289,6 @@ export class GodotDebugSession extends LoggingDebugSession {
 					return undefined;
 				})
 				.filter((v): v is DebugProtocol.Variable => v !== undefined);
-		}
 
 		response.body = {
 			variables: variables,
@@ -529,11 +526,7 @@ export class GodotDebugSession extends LoggingDebugSession {
 	}
 
 	private append_variable(variable: GodotVariable, index?: number) {
-		if (index) {
-			this.all_scopes.splice(index, 0, variable);
-		} else {
-			this.all_scopes.push(variable);
-		}
+		this.all_scopes.splice(index || this.all_scopes.length, 0, variable);
 		const base_path = `${variable.scope_path}.${variable.name}`;
 		if (variable.sub_values) {
 			variable.sub_values.forEach((va, i) => {

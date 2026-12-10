@@ -14,6 +14,8 @@ import { FileIndex } from "./file_index.js";
 import { IndexedSymbol } from "./symbol.js";
 import { SymbolIndex } from "./symbol_index.js";
 import { tokensFor } from "./token_cache.js";
+import type { EngineApi } from "../language/engine_api/catalog.js";
+import { engineSymbolTarget } from "../language/engine_api/catalog.js";
 
 export interface ResolvedType {
 	name: string;
@@ -100,6 +102,7 @@ type LocalStatement =
 function findDeclaration(
 	file: ReturnType<FileIndex["get"]>,
 	name: string,
+	nameOffset?: number,
 ): GDScriptVariable | GDScriptConstant | undefined {
 	if (!file) return undefined;
 	// Pre-order walk: a nested declaration of an earlier class wins over a later
@@ -107,7 +110,8 @@ function findDeclaration(
 	const search = (declarations: GDScriptDeclaration[]): GDScriptVariable | GDScriptConstant | undefined =>
 		declarations.reduce<GDScriptVariable | GDScriptConstant | undefined>((found, declaration) => {
 			if (found) return found;
-			if ((declaration.kind === "variable" || declaration.kind === "constant") && declaration.name === name)
+			if ((declaration.kind === "variable" || declaration.kind === "constant") && declaration.name === name &&
+				(nameOffset === undefined || declaration.nameOffset === nameOffset))
 				return declaration;
 			return declaration.kind === "class" ? search(declaration.declarations) : undefined;
 		}, undefined);
@@ -171,12 +175,33 @@ function splitConditional(expression: string): [string, string] | undefined {
 	const match = expression.match(/^(.*?)\s+if\s+.*?\s+else\s+(.*?)$/s);
 	return match ? [match[1].trim(), match[2].trim()] : undefined;
 }
-function tokenText(tokens: GDScriptToken[]): string {
+function tokenText(tokens: readonly GDScriptToken[]): string {
 	return tokens
 		.map((token) => token.value)
 		.join(" ")
 		.trim();
 }
+
+function typeArguments(value: string): readonly string[] {
+	const state = Array.from(value).reduce((current, character, index) => {
+		if (character === "[") return { depth: current.depth + 1, start: current.start, parts: current.parts };
+		if (character === "]") return { depth: current.depth - 1, start: current.start, parts: current.parts };
+		if (character !== "," || current.depth !== 0) return current;
+		current.parts.push(value.slice(current.start, index).trim());
+		return { depth: current.depth, start: index + 1, parts: current.parts };
+	}, { depth: 0, start: 0, parts: [] as string[] });
+	return state.depth === 0 ? [...state.parts, value.slice(state.start).trim()] : [];
+}
+
+const INFERRED_CONSTANTS: Readonly<Record<string, readonly string[]>> = {
+	Vector2: ["ZERO", "ONE", "INF", "LEFT", "RIGHT", "UP", "DOWN"],
+	Vector2i: ["ZERO", "ONE", "MIN", "MAX", "LEFT", "RIGHT", "UP", "DOWN"],
+	Vector3: ["ZERO", "ONE", "INF", "LEFT", "RIGHT", "UP", "DOWN", "FORWARD", "BACK"],
+	Vector3i: ["ZERO", "ONE", "MIN", "MAX", "LEFT", "RIGHT", "UP", "DOWN", "FORWARD", "BACK"],
+	Vector4: ["ZERO", "ONE", "INF"],
+	Vector4i: ["ZERO", "ONE", "MIN", "MAX"],
+	Color: ["RED", "GREEN", "BLUE", "WHITE", "BLACK", "TRANSPARENT"],
+};
 /** Index of the `=` assigning to the name at `nameIndex`, or `tokens.length`. */
 function equalsIndex(tokens: GDScriptToken[], nameIndex: number): number {
 	if (tokens[nameIndex + 1]?.value !== ":") return nameIndex + 1;
@@ -263,7 +288,9 @@ export interface TypeResolutionIndex {
 	resolveReceiverExpression(uri: string, offset: number): ResolvedType | undefined;
 	resolveReceiverBeforeDot(uri: string, offset: number): ResolvedType | undefined;
 	resolveExpressionAt(uri: string, endOffset: number): ResolvedType | undefined;
+	resolveInitializer(uri: string, expression: readonly GDScriptToken[]): ResolvedType | undefined;
 	resolveTypeReference(reference: string): ResolvedType | undefined;
+	getEngineSymbols(prefix: string): IndexedSymbol[];
 	getClassMembers(uri: string, classSymbol: IndexedSymbol): IndexedSymbol[];
 	resolveClassBase(uri: string, classSymbol: IndexedSymbol): ResolvedType | undefined;
 	invalidate(uris: Iterable<string>): void;
@@ -275,18 +302,21 @@ export function createTypeResolutionIndex(
 	symbols: SymbolIndex,
 	bindings: BindingIndex,
 	getBuiltinReturnType?: (name: string) => string | undefined,
+	engineApi?: () => EngineApi,
 ): TypeResolutionIndex {
 	const nameCache = new Map<string, { signature: string; value: ResolvedType | null }>();
 
 	const memberCache = new Map<string, { signature: string; members: IndexedSymbol[] }>();
 
 	const statementCache = new Map<string, { fingerprint: string; statements: LocalStatement[] }>();
+	const resolvingBindings = new Set<string>();
 
 	const resolveName = (name: string): ResolvedType | undefined => {
 		const normalized = name.trim().replace(/^const\s+/, "");
 		// `Outer.Inner` / `A.B.C`: a type reached through members of another type.
 		if (normalized.includes(".")) return resolveQualifiedName(normalized);
 		if (BUILTIN_TYPES.has(normalized)) return { name: normalized, builtin: true };
+		if (engineApi?.().getClass(normalized)) return { name: normalized, builtin: true };
 		const matches = symbols
 			.find(normalized)
 			.filter(
@@ -324,7 +354,13 @@ export function createTypeResolutionIndex(
 			return binding.returnType
 				? resolveTypeReference(binding.returnType)
 				: resolveFunctionReturnType(binding.uri, binding.name, new Set<string>());
-		return resolveInitializerType(binding.uri, binding.name, offset, new Set<string>());
+		if (resolvingBindings.has(binding.id)) return undefined;
+		resolvingBindings.add(binding.id);
+		try {
+			return resolveInitializerType(binding.uri, binding.name, offset, new Set<string>());
+		} finally {
+			resolvingBindings.delete(binding.id);
+		}
 	};
 
 	const resolveReceiver = (uri: string, offset: number, name: string): ResolvedType | undefined => {
@@ -354,6 +390,8 @@ export function createTypeResolutionIndex(
 	};
 
 	const getMembers = (type: ResolvedType): IndexedSymbol[] => {
+		if (type.builtin) return engineApi?.().getMembers(type.name) ?? [];
+		if (type.symbol && engineSymbolTarget(type.symbol)) return engineApi?.().getMembers(type.symbol.type ?? type.name) ?? [];
 		if (!type.uri) return [];
 		if (type.symbol?.kind === "enum") return enumMembers(type.symbol);
 		if (type.symbol?.kind === "class") return getClassMembers(type.uri, type.symbol);
@@ -383,6 +421,7 @@ export function createTypeResolutionIndex(
 			return type.name === member.containerName ? type : (resolveEnumMemberType(member) ?? type);
 		// Nested classes and named enums are types, not values with a declared type.
 		if (member.kind === "class" || member.kind === "class_name" || member.kind === "enum") {
+			if (engineSymbolTarget(member)) return { name: member.type ?? member.name, symbol: member, builtin: true };
 			return { name: member.name, uri: member.uri, symbol: member, builtin: false };
 		}
 		if (member.returnType) return resolveTypeReference(member.returnType);
@@ -458,6 +497,24 @@ export function createTypeResolutionIndex(
 		return resolveChain(uri, endOffset, chain);
 	};
 
+	const resolveInitializer = (uri: string, expression: readonly GDScriptToken[]): ResolvedType | undefined => {
+		if (!expression.length) return undefined;
+		if (expression.length === 1 && expression[0].kind === "string") return resolveName("String");
+		const value = expression.length === 2 && /^[+-]$/.test(expression[0].value) && expression[1].kind === "number"
+			? expression.map((token) => token.value).join("") : tokenText(expression);
+		const literal = literalType(value);
+		if (literal && literal !== "Variant") return resolveName(literal);
+		if (expression.length === 3 && expression[1].value === "." &&
+			INFERRED_CONSTANTS[expression[0].value]?.includes(expression[2].value) &&
+			!bindings.getScopedBinding(uri, expression[0].start, expression[0].value)) return resolveName(expression[0].value);
+		const preload = value.match(/^preload\s*\(\s*["']([^"']+\.gd)["']\s*\)\s*\.\s*new\s*\(\s*\)$/);
+		if (preload) return resolveScriptPath(preload[1]);
+		const chain = parseChainEndingAt(expression, expression[expression.length - 1].end);
+		if (!chain || chain[0].offset !== expression[0].start) return undefined;
+		const type = resolveChain(uri, expression[0].start, chain);
+		return type?.name === "Variant" || type?.name === "void" ? undefined : type;
+	};
+
 	/** Lexed tokens of a file, shared through the token cache. */
 	const lexedTokens = (uri: string): readonly GDScriptToken[] => {
 		const file = files.get(uri);
@@ -473,6 +530,12 @@ export function createTypeResolutionIndex(
 	const resolveTypeReference = (reference: string): ResolvedType | undefined => {
 		const trimmed = reference.trim();
 		if (!trimmed) return undefined;
+		const container = trimmed.match(/^(Array|Dictionary)\s*\[(.*)\]$/);
+		if (container) {
+			const arguments_ = typeArguments(container[2]).map((argument) => resolveTypeReference(argument));
+			if (arguments_.length !== (container[1] === "Array" ? 1 : 2) || arguments_.some((argument) => !argument)) return undefined;
+			return { name: `${container[1]}[${arguments_.map((argument) => argument?.name).join(", ")}]`, builtin: true };
+		}
 		return resolveName(trimmed);
 	};
 
@@ -533,6 +596,10 @@ export function createTypeResolutionIndex(
 		if (named) return named;
 		const functions = symbols.find(name).filter((symbol) => symbol.kind === "function");
 		if (functions.length === 0) {
+			const inherited = getMember(resolveReceiver(uri, offset, "self")!, name);
+			if (inherited) return resolveMemberReturnType({ name: "self", uri, builtin: false }, inherited);
+			const global = engineApi?.().getGlobals(name).find((symbol) => symbol.name === name && symbol.kind === "function");
+			if (global?.returnType) return resolveTypeReference(global.returnType);
 			const builtinReturnType = getBuiltinReturnType?.(name);
 			return builtinReturnType ? resolveTypeReference(builtinReturnType) : undefined;
 		}
@@ -550,6 +617,7 @@ export function createTypeResolutionIndex(
 	/** Value or type carried by a member access (`A.B`, `A.b`, `A.B()`). */
 	const memberType = (type: ResolvedType, member: IndexedSymbol): ResolvedType | undefined => {
 		if (member.kind === "class" || member.kind === "class_name" || member.kind === "enum") {
+			if (engineSymbolTarget(member)) return { name: member.type ?? member.name, symbol: member, builtin: true };
 			return { name: member.name, uri: member.uri, symbol: member, builtin: false };
 		}
 		return resolveMemberReturnType(type, member);
@@ -596,7 +664,7 @@ export function createTypeResolutionIndex(
 			(symbol) => symbol.kind !== "class_name" && belongsToClass(symbol, classSymbol),
 		);
 		const base = resolveClassBase(uri, classSymbol);
-		const inherited = base?.uri
+		const inherited = base?.builtin ? getMembers(base) : base?.uri
 			? base.symbol?.kind === "class"
 				? collectClassMembers(base.uri, base.symbol, visited)
 				: collectMembers(base.uri, visited)
@@ -688,7 +756,7 @@ export function createTypeResolutionIndex(
 		// `class_name` is the type itself, not one of its members.
 		const own = file.symbols.filter((symbol) => !symbol.containerName && symbol.kind !== "class_name");
 		const base = resolveExtends(file.ast.declarations);
-		return mergeMembers(own, base?.uri ? collectMembers(base.uri, visited) : []);
+		return mergeMembers(own, base?.builtin ? getMembers(base) : base?.uri ? collectMembers(base.uri, visited) : []);
 	};
 
 	const resolveExtends = (declarations: GDScriptDeclaration[]): ResolvedType | undefined => {
@@ -793,7 +861,9 @@ export function createTypeResolutionIndex(
 		visited.add(key);
 		const file = files.get(uri);
 		if (!file) return undefined;
-		const declaration = findDeclaration(file, name);
+		const binding = bindings.getScopedBinding(uri, offset, name);
+		const declaration = binding?.kind === "local" || binding?.kind === "parameter"
+			? undefined : findDeclaration(file, name, binding?.nameOffset);
 		if (declaration?.type) return resolveTypeReference(declaration.type);
 		if (declaration?.value) {
 			const result = resolveExpressionType(uri, declaration.value, declaration.range.start.offset, visited);
@@ -801,7 +871,12 @@ export function createTypeResolutionIndex(
 		}
 		const functionDeclaration = findContainingFunction(file.ast.declarations, offset);
 		if (!functionDeclaration) return undefined;
-		const controlFlow = collectControlFlowAssignments(file.source, functionDeclaration.bodyRange, name, offset);
+		const controlFlow = collectControlFlowAssignments(
+			tokensFor(uri, file.source, file.sourceFingerprint),
+			functionDeclaration.bodyRange,
+			name,
+			offset,
+		);
 		// Relevant control flow with no safe branch assignment is an unknown type.
 		if (controlFlow !== undefined)
 			return controlFlow.length
@@ -888,7 +963,9 @@ export function createTypeResolutionIndex(
 		resolveReceiverExpression,
 		resolveReceiverBeforeDot,
 		resolveExpressionAt,
+		resolveInitializer,
 		resolveTypeReference,
+		getEngineSymbols: (prefix) => engineApi?.().getGlobals(prefix) ?? [],
 		getClassMembers,
 		resolveClassBase,
 		invalidate,

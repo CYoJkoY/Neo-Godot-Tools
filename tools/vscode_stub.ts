@@ -111,6 +111,28 @@ class Position {
 	) {}
 }
 
+interface FoldingRange {
+	start: number;
+	end: number;
+	kind?: number;
+}
+
+/**
+ * The real API exports a class; this stub keeps the constructor shape with a
+ * plain function so the census does not grow. `new` assigns the returned
+ * object as the instance, so the fields land exactly as the class would set them.
+ */
+const FoldingRange = function FoldingRange(
+	this: FoldingRange,
+	start: number,
+	end: number,
+	kind?: number,
+): FoldingRange {
+	return { start, end, kind };
+} as unknown as new (start: number, end: number, kind?: number) => FoldingRange;
+
+const FoldingRangeKind = { Comment: 1, Imports: 2, Region: 3 };
+
 class Range {
 	[key: string]: unknown;
 	start: Position;
@@ -280,7 +302,7 @@ class EventEmitter<T = unknown> {
 
 	event = (listener: (value: T) => void): StubDisposable => {
 		this.listeners.push(listener);
-		return { dispose: () => {} };
+		return { dispose: () => { this.listeners = this.listeners.filter((entry) => entry !== listener); } };
 	};
 
 	fire(value: T): void {
@@ -614,6 +636,9 @@ const formattingProviders: Array<{ selector: unknown; provider: unknown }> = [];
 /** Document symbol providers currently registered through `languages`, in order. */
 const documentSymbolProviders: Array<{ selector: unknown; provider: unknown }> = [];
 
+/** Folding range providers currently registered through `languages`, in order. */
+const foldingRangeProviders: Array<{ selector: unknown; provider: unknown }> = [];
+
 /** Document drop edit providers currently registered through `languages`, in order. */
 const documentDropEditProviders: Array<{ selector: unknown; provider: unknown }> = [];
 
@@ -652,6 +677,11 @@ const languages = {
 		const entry = { selector, provider };
 		documentSymbolProviders.push(entry);
 		return { dispose: disposeEntry(documentSymbolProviders, entry) };
+	},
+	registerFoldingRangeProvider: (selector: unknown, provider: unknown) => {
+		const entry = { selector, provider };
+		foldingRangeProviders.push(entry);
+		return { dispose: disposeEntry(foldingRangeProviders, entry) };
 	},
 	registerWorkspaceSymbolProvider: () => ({ dispose: () => {} }),
 	registerReferenceProvider: () => ({ dispose: () => {} }),
@@ -795,6 +825,8 @@ const __fireConfigurationChange = fireConfigurationChange;
 const __formattingProviders = formattingProviders;
 /** Document symbol providers a test can inspect after an activation or disposal. */
 const __documentSymbolProviders = documentSymbolProviders;
+/** Folding range providers a test can inspect after an activation or disposal. */
+const __foldingRangeProviders = foldingRangeProviders;
 /** Document drop edit providers a test can inspect after an activation or disposal. */
 const __documentDropEditProviders = documentDropEditProviders;
 
@@ -802,6 +834,8 @@ export {
 	Uri,
 	Position,
 	Range,
+	FoldingRange,
+	FoldingRangeKind,
 	Selection,
 	Location,
 	MarkdownString,
@@ -853,6 +887,8 @@ export {
 	__fireConfigurationChange,
 	__formattingProviders,
 	__documentSymbolProviders,
+	__foldingRangeProviders,
 	__documentDropEditProviders,
 };
+
 export type { StubDisposable, StubTextDocument, UriComponents };

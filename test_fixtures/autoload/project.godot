@@ -1,0 +1,11 @@
+config_version=4
+
+[application]
+config/name="Standalone Autoload LSP Fixture"
+
+[autoload]
+Global="*res://service.gd"
+Other="*res://service.gd"
+Disabled="res://service.gd"
+Scene="*res://main.tscn"
+UI="*res://ui.tscn"

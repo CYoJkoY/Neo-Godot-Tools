@@ -152,6 +152,17 @@ export function project_dir_for(filePath: string): string | undefined {
 }
 
 /**
+ * Project root for a directory a user configured (debugger `project` or a
+ * workspace folder): the nearest project.godot at or above it, else the
+ * directory itself. Unlike `project_dir_for`, a directory outside any project
+ * never resolves to an unrelated workspace folder.
+ */
+export function project_root_for(directory: string): string {
+	const projectFile = find_project_file(path.join(directory, "project.godot"));
+	return projectFile ? path.dirname(projectFile) : directory;
+}
+
+/**
  * Maps a `res://` path onto a file inside the project that owns `filePath`.
  *
  * Godot treats `res://` as the project root, so `res://../outside.gd` is not a
@@ -184,6 +195,34 @@ export async function convert_resource_path_to_uri(resPath: string): Promise<vsc
 		throw new Error("Cannot convert resource path to uri: Could not find project directory");
 	}
 	return vscode.Uri.joinPath(vscode.Uri.file(dir), resPath.substring("res://".length));
+}
+
+/**
+ * Resolves `res://` against a known project directory, refusing paths that
+ * escape it. Debug sessions can target a project other than the workspace's,
+ * so they cannot use the workspace-scoped `convert_resource_path_to_uri`.
+ */
+export function resource_path_to_uri(projectDir: string | undefined, resPath: string): vscode.Uri | undefined {
+	if (!projectDir || !resPath.startsWith("res://")) return undefined;
+	const resolved = path.resolve(projectDir, resPath.slice("res://".length));
+	const relative = path.relative(projectDir, resolved);
+	if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+		return undefined;
+	}
+	return vscode.Uri.file(resolved);
+}
+
+/**
+ * File uri for a debugger-reported source path: `res://` maps into the session
+ * project and absolute paths are kept. A relative engine path (for example
+ * `core/object.cpp`) has no local file, so it yields `undefined` instead of a
+ * bogus file inside the game project.
+ */
+export function debug_source_uri(projectDir: string | undefined, file: string): vscode.Uri | undefined {
+	if (file.length === 0) return undefined;
+	if (file.startsWith("res://")) return resource_path_to_uri(projectDir, file);
+	if (path.isAbsolute(file)) return vscode.Uri.file(file);
+	return undefined;
 }
 
 export async function convert_uri_to_resource_path(uri: vscode.Uri): Promise<string> {

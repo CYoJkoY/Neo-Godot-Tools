@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { InvalidatedEvent } from "@vscode/debugadapter";
 import { DebugProtocol } from "@vscode/debugprotocol";
 import {
@@ -20,7 +21,14 @@ import {
 	window,
 	workspace,
 } from "vscode";
-import { createLogger, get_project_version, register_command, set_context } from "../utils";
+import {
+	createLogger,
+	get_project_dir,
+	project_root_for,
+	project_version_for,
+	register_command,
+	set_context,
+} from "../utils";
 import { type GodotValue, GodotVariable } from "./debug_runtime";
 import { GodotDebugSession as Godot3DebugSession } from "./godot3/debug_session";
 import { GodotDebugSession as Godot4DebugSession } from "./godot4/debug_session";
@@ -131,12 +139,17 @@ export class GodotDebugger implements DebugAdapterDescriptorFactory, DebugConfig
 		);
 	}
 
-	public async createDebugAdapterDescriptor(_session: DebugSession): Promise<DebugAdapterDescriptor> {
+	public async createDebugAdapterDescriptor(session: DebugSession): Promise<DebugAdapterDescriptor> {
 		log.info("Creating debug session");
-		const projectVersion = await get_project_version();
+		const project = (session.configuration as GodotDebugConfiguration).project;
+		const projectVersion = project && (await project_version_for(path.join(project, "project.godot")));
+		if (!projectVersion) {
+			window.showErrorMessage("Can't start Godot debugging: the debug project must contain a project.godot file.");
+			return Promise.reject(new Error("The debug project must contain a project.godot file."));
+		}
 		log.info(`Project version identified as ${projectVersion}`);
 
-		if (projectVersion?.startsWith("4")) {
+		if (projectVersion.startsWith("4")) {
 			this.session = new Godot4DebugSession(projectVersion);
 		} else {
 			this.session = new Godot3DebugSession();
@@ -162,7 +175,6 @@ export class GodotDebugger implements DebugAdapterDescriptorFactory, DebugConfig
 		if (!config.request) {
 			config.request = "launch";
 		}
-
 		if (config.request === "launch") {
 			if (!config.address) {
 				config.address = "127.0.0.1";
@@ -170,8 +182,13 @@ export class GodotDebugger implements DebugAdapterDescriptorFactory, DebugConfig
 			if (!config.port) {
 				config.port = -1;
 			}
-			if (!config.project) {
-				config.project = "${workspaceFolder}";
+		}
+		if (config.request === "attach") {
+			if (!config.address) {
+				config.address = "127.0.0.1";
+			}
+			if (!config.port) {
+				config.port = 6007;
 			}
 		}
 
@@ -186,6 +203,21 @@ export class GodotDebugger implements DebugAdapterDescriptorFactory, DebugConfig
 		}
 
 		return config;
+	}
+
+	public async resolveDebugConfigurationWithSubstitutedVariables(
+		folder: WorkspaceFolder | undefined,
+		config: GodotDebugConfiguration,
+	): Promise<GodotDebugConfiguration | undefined> {
+		const directory = config.project || folder?.uri.fsPath || (await get_project_dir());
+		if (directory && path.isAbsolute(directory)) {
+			const project = project_root_for(directory);
+			if (await project_version_for(path.join(project, "project.godot"))) {
+				return { ...config, project };
+			}
+		}
+		window.showErrorMessage("Can't start Godot debugging: select a directory inside the target Godot project.");
+		return undefined;
 	}
 
 	public debug_current_file() {

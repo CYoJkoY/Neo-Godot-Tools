@@ -4,288 +4,185 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
 import * as vscode from "vscode";
+import { DefinitionFallback } from "../fallback/definition.js";
+import { ReferencesFallback } from "../fallback/references.js";
+import { RenameFallback } from "../fallback/rename.js";
+import { LanguageService } from "../language/service.js";
 import { SceneParser } from "../scene_tools/index.js";
-import {
-	type InlayHintLsp,
-	type InlayHintSource,
-	createInlayHintsProvider,
-	gdscriptHints,
-	sceneHints,
-} from "./inlay_hints.js";
+import { type InlayHintSource, createInlayHintsProvider, gdscriptHints, sceneHints } from "./inlay_hints.js";
 
-function positionAt(lineStarts: number[], offset: number): vscode.Position {
-	let low = 0;
-	let high = lineStarts.length;
-	while (low < high) {
-		const middle = (low + high) >>> 1;
-		if (lineStarts[middle] <= offset) low = middle + 1;
-		else high = middle;
-	}
-	const line = Math.max(0, low - 1);
-	return new vscode.Position(line, offset - lineStarts[line]);
-}
-
-function offsetAt(lineStarts: number[], position: vscode.Position): number {
-	return lineStarts[position.line] + position.character;
-}
-
-/** Minimal `TextDocument`: uri, text and offset <-> position lookup. */
-function fakeDocument(file: string, source: string): vscode.TextDocument {
+function fakeDocument(file: string, source: string, version = 1): vscode.TextDocument {
 	const lineStarts = [0];
 	for (let index = 0; index < source.length; index++) if (source[index] === "\n") lineStarts.push(index + 1);
+	const offsetAt = (position: vscode.Position): number => lineStarts[position.line] + position.character;
 	return {
-		uri: { fsPath: file, scheme: "file", toString: () => `file://${file}` },
-		fileName: file,
-		languageId: file.endsWith(".gd") ? "gdscript" : "gdscene",
-		getText: (range?: vscode.Range) =>
-			range ? source.slice(offsetAt(lineStarts, range.start), offsetAt(lineStarts, range.end)) : source,
-		offsetAt: (position: vscode.Position) => offsetAt(lineStarts, position),
-		positionAt: (offset: number) => positionAt(lineStarts, offset),
-		lineAt: (lineOrPosition: number | { line: number }) => {
+		uri: vscode.Uri.file(file), fileName: file, languageId: file.endsWith(".gd") ? "gdscript" : "gdscene", version,
+		getText: (range?: vscode.Range) => range ? source.slice(offsetAt(range.start), offsetAt(range.end)) : source,
+		offsetAt,
+		positionAt: (offset: number) => {
+			const line = lineStarts.reduce((found, start, index) => start <= offset ? index : found, 0);
+			return new vscode.Position(line, offset - lineStarts[line]);
+		},
+		lineAt: (lineOrPosition: number | vscode.Position) => {
 			const line = typeof lineOrPosition === "number" ? lineOrPosition : lineOrPosition.line;
 			return { lineNumber: line, text: source.split("\n")[line] ?? "" };
 		},
 	} as unknown as vscode.TextDocument;
 }
 
-/**
- * A document the scene parser accepts: it stats the file behind the uri, so the
- * source is written to a temporary directory first.
- */
-function sceneDocument(source: string, name = "scene.tscn"): { document: vscode.TextDocument; dispose: () => void } {
-	const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ngdt-inlay-")), name);
+function sceneDocument(source: string): { document: vscode.TextDocument; dispose: () => void } {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ngdt-inlay-"));
+	const file = path.join(directory, "scene.tscn");
 	fs.writeFileSync(file, source);
-	return {
-		document: fakeDocument(file, source),
-		dispose: () => fs.rmSync(path.dirname(file), { recursive: true, force: true }),
-	};
+	return { document: fakeDocument(file, source), dispose: () => fs.rmSync(directory, { recursive: true, force: true }) };
 }
 
-const TOKEN: vscode.CancellationToken = { isCancellationRequested: false } as vscode.CancellationToken;
-
-type HoverRequest = { line: number; character: number };
-
-const GDSCRIPT = 'var speed := 10\nconst NAME := "x"\n\nfunc _ready() -> void:\n\tvar tint := Color.RED\n';
-const SYMBOLS = [
-	{ name: "speed", detail: "var speed: int" },
-	{ name: "tint" },
-	{ name: "NAME" },
-] as unknown as vscode.DocumentSymbol[];
-
-/** Answers `documentSymbol` with `symbols` and `hover` through `hoverDetail`. */
-function fakeClient(
-	hoverDetail: (position: HoverRequest) => string | undefined,
-	documentSymbols: vscode.DocumentSymbol[] = SYMBOLS,
-): InlayHintSource & { calls: string[]; hovers: HoverRequest[] } {
-	const calls: string[] = [];
-	const hovers: HoverRequest[] = [];
-	return {
-		calls,
-		hovers,
-		isRunning: () => true,
-		sendRequest: (method: string, params?: unknown): Promise<unknown> => {
-			calls.push(method);
-			if (method === "textDocument/documentSymbol") return Promise.resolve(documentSymbols);
-			const position = (params as { position: HoverRequest }).position;
-			hovers.push(position);
-			return Promise.resolve({ contents: { kind: "markdown", value: hoverDetail(position) ?? "" } });
-		},
-	};
+function localService(): LanguageService {
+	const fallbacks = [new DefinitionFallback(), new ReferencesFallback(), new RenameFallback()] as const;
+	fallbacks.map((fallback) => { fallback.provide = async (): Promise<never> => assert.fail("Godot must not be requested"); });
+	return new LanguageService(...fallbacks);
 }
 
-describe("inlay hints", () => {
-	it("labels inferred variables from the symbol detail, then from hover", async () => {
-		const document = fakeDocument("/game/player.gd", GDSCRIPT);
-		// Only `speed` has a document symbol detail; `tint` is answered by hover.
-		const client = fakeClient((position) => (position.line === 4 ? "var tint: Color" : undefined));
-		const hints = await gdscriptHints(document, GDSCRIPT, 0, TOKEN, client);
+const TOKEN = { isCancellationRequested: false } as vscode.CancellationToken;
 
-		assert.deepEqual(
-			hints.map((hint) => hint.label),
-			["int", "Color"],
-			"`speed` from its symbol detail, `tint` from hover, `NAME` without a type",
-		);
-		assert.deepEqual(
-			hints.map((hint) => [hint.position.line, hint.position.character]),
-			[
-				[0, "var speed :=".length - 1],
-				[4, "\tvar tint =".length],
-			],
-			"the hint sits on the `=`, before the inferred value",
-		);
-		assert.equal(hints[0].textEdits?.[0].newText, " int ");
-		assert.deepEqual(
-			client.hovers,
-			[
-				{ line: 1, character: "const ".length },
-				{ line: 4, character: "\tvar ".length },
-			],
-			"one hover per declaration without a detail, on the declaration keyword",
-		);
-	});
+function whole(document: vscode.TextDocument): vscode.Range {
+	return new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length));
+}
 
-	it("reads the nested document symbols godot 4 returns", async () => {
-		const document = fakeDocument("/game/player.gd", GDSCRIPT);
-		const nested = [{ name: "player.gd", children: SYMBOLS }] as unknown as vscode.DocumentSymbol[];
-		const hints = await gdscriptHints(
-			document,
-			GDSCRIPT,
-			0,
-			TOKEN,
-			fakeClient(() => undefined, nested),
-		);
+async function labels(source: string): Promise<string[]> {
+	const service = localService();
+	const document = fakeDocument("/game/player.gd", source);
+	try {
+		return (await gdscriptHints(document, whole(document), TOKEN, service)).map((hint) => String(hint.label));
+	} finally {
+		service.dispose();
+	}
+}
 
-		assert.deepEqual(
-			hints.map((hint) => hint.label),
-			["int"],
-			"only the declaration with a detail survives",
-		);
-	});
-
-	it("keeps the type arguments of container types", async () => {
-		const source = "var names := []\nvar lookup := {}\n";
+describe("local inlay hints without Godot", () => {
+	it("infers literals and constructors and accepts hints as valid annotations", async () => {
+		const source = 'var speed := 10\r\nconst NAME := "😀 # text"\r\nfunc run():\r\n\tvar direction := Vector2(1, 2)\r\n';
 		const document = fakeDocument("/game/player.gd", source);
-		const detail = (value: string) => () => value;
-		const symbols = [
-			{ name: "names", detail: "var names: Array[String]" },
-			{ name: "lookup", detail: "var lookup: Dictionary[String, int]" },
-		] as unknown as vscode.DocumentSymbol[];
-		const hints = await gdscriptHints(document, source, 0, TOKEN, fakeClient(detail(""), symbols));
-
-		assert.deepEqual(hints.map((hint) => hint.label), ["Array[String]", "Dictionary[String, int]"]);
-		assert.deepEqual(
-			hints.map((hint) => hint.textEdits?.[0].newText),
-			[" Array[String] ", " Dictionary[String, int] "],
-			"accepting the hint writes the full type, not a bare container name",
-		);
+		const service = localService();
+		try {
+			const hints = await gdscriptHints(document, whole(document), TOKEN, service);
+			assert.deepEqual(hints.map((hint) => hint.label), ["int", "String", "Vector2"]);
+			assert.deepEqual(hints.map((hint) => [hint.position.line, hint.position.character]), [[0, 11], [1, 12], [3, 16]]);
+			const annotated = [...hints].reverse().reduce((text, hint) => {
+				const offset = document.offsetAt(hint.position);
+				assert.equal(source[offset - 1], ":");
+				assert.equal(source[offset], "=");
+				return text.slice(0, offset) + hint.textEdits?.[0].newText + text.slice(offset);
+			}, source);
+			assert.ok(annotated.includes("var speed : int = 10"));
+			assert.ok(annotated.includes('const NAME : String = "😀 # text"'));
+		} finally { service.dispose(); }
 	});
 
-	it("drops the script qualifier of a detail and keeps nested arguments", async () => {
-		const source = "var hero := null\nvar party := []\nvar squad := []\n";
-		const document = fakeDocument("/game/player.gd", source);
-		const symbols = [
-			{ name: "hero", detail: "var hero: player.gd.Player" },
-			{ name: "party", detail: "var party: Array[player.gd.Player]" },
-			{ name: "squad", detail: "var squad: Array[res://actors/player.gd.Player]" },
-		] as unknown as vscode.DocumentSymbol[];
-		const hints = await gdscriptHints(
-			document,
-			source,
-			0,
-			TOKEN,
-			fakeClient(() => undefined, symbols),
-		);
-
-		assert.deepEqual(
-			hints.map((hint) => hint.label),
-			["Player", "Array[Player]", "Array[Player]"],
-			"the written type is valid GDScript",
-		);
+	it("agrees with reference type details on the supported expression corpus", async () => {
+		const fixtures = [
+			["42", "int"], ["-42", "int"], ["1.25", "float"], ["true", "bool"],
+			['"hello"', "String"], ["Vector2.ZERO", "Vector2"], ["Color.RED", "Color"], ["[]", "Array"], ["{}", "Dictionary"],
+		];
+		for (const [expression, expected] of fixtures) assert.deepEqual(await labels(`var value := ${expression}\n`), [expected], expression);
 	});
 
-	it("falls back to hover when a detail has no type", async () => {
-		const source = "var value := 1\n";
-		const document = fakeDocument("/game/player.gd", source);
-		const symbols = [{ name: "value", detail: "var value" }] as unknown as vscode.DocumentSymbol[];
-		const hints = await gdscriptHints(
-			document,
-			source,
-			0,
-			TOKEN,
-			fakeClient(() => "var value: int", symbols),
-		);
-
-		assert.deepEqual(hints.map((hint) => hint.label), ["int"]);
-	});
-
-	it("does not touch the server without a client, symbols or a live request", async () => {
-		const document = fakeDocument("/game/player.gd", GDSCRIPT);
-		assert.deepEqual(await gdscriptHints(document, GDSCRIPT, 0, TOKEN, undefined), []);
-
-		const empty = fakeClient(() => undefined, [] as vscode.DocumentSymbol[]);
-		assert.deepEqual(await gdscriptHints(document, GDSCRIPT, 0, TOKEN, empty), []);
-
-		const cancelled = fakeClient(() => undefined);
-		assert.deepEqual(
-			await gdscriptHints(
-				document,
-				GDSCRIPT,
-				0,
-				{ isCancellationRequested: true } as vscode.CancellationToken,
-				cancelled,
-			),
-			[],
-		);
-		assert.deepEqual(
-			cancelled.calls,
-			["textDocument/documentSymbol"],
-			"a cancelled request never asks for a hover",
-		);
-		assert.deepEqual(cancelled.hovers, []);
-	});
-
-	it("labels scene resources and sub-resources", () => {
-		const scene = [
-			"[gd_scene load_steps=3 format=3]",
-			'[ext_resource type="Script" path="res://player.gd" id="1_abc"]',
-			'[sub_resource type="RectangleShape2D" id="RectangleShape2D_1"]',
-			"size = Vector2(32, 32)",
-			'[node name="Player" type="CharacterBody2D"]',
-			'script = ExtResource("1_abc")',
-			'shape = SubResource("RectangleShape2D_1")',
-			"",
+	it("handles annotated, multiline and semicolon declarations without matching strings or comments", async () => {
+		const source = [
+			'# var fake := 1', 'var text := "var fake := 2;"', 'var block := """var fake := 3\nvar other := 4"""',
+			"@export var speed := 1.5; var enabled := true", "var points := [", "\tVector2(1, 2),", "]",
+			'var lookup := {"nested": [1, 2]}', "var typed: int = 1", "var explicit = 1", "",
 		].join("\n");
-		const { document, dispose } = sceneDocument(scene);
-		const hints = sceneHints(document, scene, 0, new SceneParser());
-
-		assert.deepEqual(
-			hints.map((hint) => hint.label),
-			['Script: "res://player.gd"', "RectangleShape2D"],
-		);
-		assert.deepEqual(
-			hints.map((hint) => [hint.position.line, hint.position.character]),
-			[
-				[5, 'script = ExtResource("1_abc")'.length],
-				[6, 'shape = SubResource("RectangleShape2D_1")'.length],
-			],
-		);
-		dispose();
+		assert.deepEqual(await labels(source), ["String", "String", "float", "bool", "Array", "Dictionary"]);
 	});
 
-	it("registers itself and refreshes after the handshake", async () => {
-		const statuses: Array<(status: number) => unknown> = [];
-		const lsp: InlayHintLsp = {
-			client: fakeClient(() => undefined),
-			onStatusChanged: (listener) => {
-				statuses.push(listener);
-				return { dispose: () => {} };
-			},
-		};
-		const context = { subscriptions: [] as Array<{ dispose(): void }> };
-		const provider = createInlayHintsProvider(context as unknown as vscode.ExtensionContext, {
-			lsp: () => lsp,
-			refreshDelayMs: 1,
-		});
-		const changed: string[] = [];
-		provider.onDidChangeInlayHints(() => changed.push(`refresh ${changed.length}`));
+	it("resolves typed containers, scoped aliases and project function returns", async () => {
+		const source = [
+			'var value: String = "global"', "func names() -> Array[String]:", "\treturn []", "func run():",
+			"\tvar value := 1", "\tvar copy := value", "\tvar items := names()",
+			"\tvar lookup: Dictionary[String, Array[int]] = {}", "\tvar alias := lookup", "",
+		].join("\n");
+		assert.deepEqual(await labels(source), ["int", "int", "Array[String]", "Dictionary[String, Array[int]]"]);
+	});
 
-		assert.equal(context.subscriptions.length, 2, "the provider and its registration are tracked");
+	it("resolves indexed classes and excludes anonymous script paths from accepting edits", async () => {
+		const service = localService();
+		try {
+			await service.ensureDocumentIndexed(fakeDocument("/game/actors/player.gd", "class_name Player\nextends Node\n"));
+			await service.ensureDocumentIndexed(fakeDocument("/game/actors/anonymous.gd", "extends Node\n"));
+			const document = fakeDocument("/game/main.gd", 'var hero := preload("res://actors/player.gd").new()\nvar hidden := preload("res://actors/anonymous.gd").new()\n');
+			assert.deepEqual((await gdscriptHints(document, whole(document), TOKEN, service)).map((hint) => hint.label), ["Player"]);
+		} finally { service.dispose(); }
+	});
 
-		const scene = 'x = ExtResource("1_abc")\n';
+	it("omits dynamic, cyclic and unsupported expressions instead of guessing a suffix", async () => {
+		assert.deepEqual(await labels('var missing := unknown()\nvar empty := null\nvar broken := 1 + Vector2.ZERO\nvar first := second\nvar second := first\n'), []);
+	});
+
+	it("uses the requested range even when it starts inside a declaration", async () => {
+		const service = localService();
+		const document = fakeDocument("/game/player.gd", "var first := 1; var second := 2\n");
+		try {
+			const range = new vscode.Range(document.positionAt(document.getText().indexOf("second") + 2), whole(document).end);
+			assert.deepEqual((await gdscriptHints(document, range, TOKEN, service)).map((hint) => hint.position.character), [document.getText().lastIndexOf("=")]);
+		} finally { service.dispose(); }
+	});
+
+	it("does not publish hints after cancellation, version changes or stale indexing", async () => {
+		const service = localService();
+		const document = fakeDocument("/game/player.gd", "var value := 1\n");
+		try {
+			assert.deepEqual(await gdscriptHints(document, whole(document), TOKEN, undefined), []);
+			assert.deepEqual(await gdscriptHints(document, whole(document), { isCancellationRequested: true } as vscode.CancellationToken, service), []);
+			assert.equal(service.files.size, 0);
+			await service.ensureDocumentIndexed(document);
+			const stale: InlayHintSource = { files: service.files, types: service.types, onDidChangeIndex: service.onDidChangeIndex, ensureDocumentIndexed: async () => {} };
+			const edited = fakeDocument(document.fileName, "var value := false\n", 2);
+			assert.deepEqual(await gdscriptHints(edited, whole(edited), TOKEN, stale), []);
+			const mutable = document as unknown as { version: number };
+			const changing: InlayHintSource = { ...stale, ensureDocumentIndexed: async () => { mutable.version++; } };
+			assert.deepEqual(await gdscriptHints(document, whole(document), TOKEN, changing), []);
+			const pending = { isCancellationRequested: false };
+			const cancelling: InlayHintSource = { ...stale, ensureDocumentIndexed: async () => { pending.isCancellationRequested = true; } };
+			assert.deepEqual(await gdscriptHints(document, whole(document), pending as vscode.CancellationToken, cancelling), []);
+		} finally { service.dispose(); }
+	});
+
+	it("reindexes unsaved edits and refreshes after index publication", async () => {
+		const service = localService();
+		const context = { subscriptions: [] as vscode.Disposable[] };
+		const provider = createInlayHintsProvider(context as unknown as vscode.ExtensionContext, { languageService: service, refreshDelayMs: 1 });
+		let refreshes = 0;
+		provider.onDidChangeInlayHints(() => { refreshes++; });
+		try {
+			const document = fakeDocument("/game/player.gd", "var value := 1\n");
+			assert.deepEqual((await provider.provideInlayHints(document, whole(document), TOKEN))?.map((hint) => hint.label), ["int"]);
+			const edited = fakeDocument(document.fileName, 'var value := "now text"\n', 2);
+			assert.deepEqual((await provider.provideInlayHints(edited, whole(edited), TOKEN))?.map((hint) => hint.label), ["String"]);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(refreshes >= 1);
+			const previous = refreshes;
+			await service.ensureDocumentIndexed(edited);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.equal(refreshes, previous, "unchanged source must not trigger refresh loops");
+		} finally {
+			context.subscriptions.map((subscription) => subscription.dispose());
+			service.dispose();
+		}
+	});
+
+	it("labels scene resources without a language service", async () => {
+		const scene = '[gd_scene load_steps=3 format=3]\n[ext_resource type="Script" path="res://player.gd" id="1_abc"]\n[sub_resource type="RectangleShape2D" id="shape"]\n[node name="Player" type="Node"]\nscript = ExtResource("1_abc")\nshape = SubResource("shape")\n';
 		const { document, dispose } = sceneDocument(scene);
-		const hints =
-			(await provider.provideInlayHints(
-				document,
-				new vscode.Range(new vscode.Position(0, 0), new vscode.Position(1, 0)),
-				TOKEN,
-			)) ?? [];
-		assert.equal(hints.length, 1);
-		assert.equal(hints[0].label, 'undefined: "undefined"', "an id without a resource resolves to undefined");
-
-		statuses.map((listener) => listener(5));
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		assert.equal(changed.length, 2, "the connected status fires immediately and once more after the delay");
-		provider.dispose();
-		dispose();
+		const context = { subscriptions: [] as vscode.Disposable[] };
+		try {
+			const hints = sceneHints(document, scene, 0, new SceneParser());
+			assert.deepEqual(hints.map((hint) => hint.label), ['Script: "res://player.gd"', "RectangleShape2D"]);
+			const provider = createInlayHintsProvider(context as unknown as vscode.ExtensionContext);
+			assert.deepEqual(await provider.provideInlayHints(document, whole(document), TOKEN), hints);
+		} finally {
+			context.subscriptions.map((subscription) => subscription.dispose());
+			dispose();
+		}
 	});
 });

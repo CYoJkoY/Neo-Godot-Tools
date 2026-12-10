@@ -450,6 +450,16 @@
 					"default": "1",
 					"description": "Number of spaces before an end-of-line comment"
 				},
+				"neoGodotTools.languageServer.mode": {
+					"type": "string",
+					"enum": ["local", "hybrid"],
+					"default": "local",
+					"enumDescriptions": [
+						"Use local GDScript analysis and syntax diagnostics without connecting to or launching Godot.",
+						"Use local analysis with optional Godot LSP fallbacks, engine diagnostics, native documentation and shader support."
+					],
+					"description": "Language service mode. Reload the extension after changing this setting."
+				},
 				"neoGodotTools.lsp.serverHost": {
 					"type": "string",
 					"default": "127.0.0.1",
@@ -500,6 +510,11 @@
 					"type": "boolean",
 					"default": false,
 					"description": "Whether to enable inlay hints in GDScript files (experimental)"
+				},
+				"neoGodotTools.experimental.nativeDocumentSymbols": {
+					"type": "boolean",
+					"default": false,
+					"description": "Use the Zig sidecar's resident document store for GDScript outlines. Experimental; falls back to local TypeScript analysis when unavailable."
 				},
 				"neoGodotTools.inlayHints.gdresource": {
 					"type": "boolean",
@@ -710,6 +725,11 @@
 					"attach": {
 						"required": [],
 						"properties": {
+							"project": {
+								"type": "string",
+								"description": "Absolute path to a directory with a project.godot file.",
+								"default": "${workspaceFolder}"
+							},
 							"address": {
 								"type": "string",
 								"description": "The IP address for the Godot remote debugger to use.",

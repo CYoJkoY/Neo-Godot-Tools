@@ -31,6 +31,9 @@ export function createCompletionItemProvider(
 			const local = await options.languageService.getCompletionsAsync(document, position, token);
 			if (local) return local;
 			if (token.isCancellationRequested) return undefined;
+			const native = await options.languageService.getNativeCompletions(document, position, token);
+			if (native) return native;
+			if (token.isCancellationRequested) return undefined;
 			return fallback.provide(document, position, completionContext, token);
 		},
 	};

@@ -41,6 +41,25 @@ const SYMBOL = {
 } as unknown as GodotNativeSymbol;
 
 describe("documentation provider", () => {
+	it("renders local builtin documentation without waiting for engine capabilities", async () => {
+		const provider = createDocumentationProvider(fakeContext());
+		const panel = fakePanel();
+		await provider.resolveCustomEditor(
+			{ uri: make_docs_uri("@GlobalScope", "method-abs") } as vscode.CustomDocument,
+			panel,
+			{ isCancellationRequested: false, onCancellationRequested: () => assert.fail("must not wait for Godot") } as unknown as vscode.CancellationToken,
+		);
+		assert.match(panel.webview.html, /method-abs/);
+		assert.match(panel.webview.html, /absolute value/);
+		assert.match(panel.webview.html, /Global scope constants and functions/);
+		const unknown = fakePanel();
+		await provider.resolveCustomEditor(
+			{ uri: make_docs_uri("NotAThing") } as vscode.CustomDocument,
+			unknown,
+			{ isCancellationRequested: false } as vscode.CancellationToken,
+		);
+		assert.match(unknown.webview.html, /Documentation unavailable locally/);
+	});
 	it("indexes the reported classes and their bases", () => {
 		const provider = createDocumentationProvider(fakeContext());
 		const reported = {
@@ -55,15 +74,15 @@ describe("documentation provider", () => {
 		const asSent = JSON.stringify(message);
 		provider.register_capabilities(message);
 
-		assert.deepEqual([...provider.classInfo.keys()].sort(), [
-			"MissingBase",
-			"Node",
-			"Node2D",
-			"NotReported",
-			"Object",
-		]);
-		assert.deepEqual(provider.classInfo.get("Object")?.extended_classes, ["Node"]);
-		assert.deepEqual(provider.classInfo.get("Node")?.extended_classes, ["Node2D"]);
+		// The local catalog seeds the index; reported classes merge into it.
+		for (const name of ["MissingBase", "Node", "Node2D", "NotReported", "Object"])
+			assert.ok(provider.classInfo.has(name), `${name} is indexed`);
+		const objectSubclasses = provider.classInfo.get("Object")?.extended_classes ?? [];
+		const nodeSubclasses = provider.classInfo.get("Node")?.extended_classes ?? [];
+		assert.ok(objectSubclasses.includes("Node"), "Object keeps Node as a subclass");
+		assert.ok(nodeSubclasses.includes("Node2D"), "Node keeps Node2D as a subclass");
+		assert.equal(new Set(objectSubclasses).size, objectSubclasses.length, "no duplicate subclasses");
+		assert.equal(new Set(nodeSubclasses).size, nodeSubclasses.length, "no duplicate subclasses");
 		assert.deepEqual(provider.classInfo.get("MissingBase")?.extended_classes, undefined);
 		assert.equal(JSON.stringify(message), asSent, "the capabilities message of the client is left untouched");
 	});

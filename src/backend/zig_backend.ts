@@ -23,6 +23,28 @@ import type {
 	SourceRange,
 } from "../analyzer/ast.js";
 import type { GDScriptToken, GDScriptTokenKind } from "../analyzer/lexer.js";
+import {
+	createNativeDocumentClient,
+	type NativeDocumentHighlight,
+	type NativeDocumentHighlights,
+	type NativeFoldingRange,
+	type NativeFoldingRanges,
+	type NativeDocumentClient,
+	type NativeDocumentDefinition,
+	type NativeDocumentDefinitions,
+	type NativeDocumentCompletion,
+	type NativeDocumentCompletions,
+	type NativeDocumentHover,
+	type NativeDocumentHovers,
+	type NativeDocumentReference,
+	type NativeDocumentReferences,
+	type NativeDocumentRenameEdit,
+	type NativeDocumentRenames,
+	type NativeDocumentResponse,
+	type NativeDocumentSignature,
+	type NativeDocumentSignatures,
+	type NativeDocumentSymbol,
+} from "./native_documents.js";
 
 const PROTOCOL_VERSION = 1;
 const MAX_RESTART_ATTEMPTS = 3;
@@ -41,6 +63,7 @@ const CARRIAGE_RETURN = 0x0d;
 
 export interface ZigBackendOptions {
 	readonly onDiagnostic?: (message: string) => void;
+	readonly workspace?: Promise<{ readonly rootUri?: string; readonly godotVersion?: string }>;
 }
 
 export interface ZigBackendTokenOptions {
@@ -105,9 +128,153 @@ export interface ZigBackendCapabilities {
 	readonly parse: boolean;
 	readonly symbols: boolean;
 	readonly status: boolean;
+	readonly documents?: boolean;
+	readonly declarations?: boolean;
+	readonly references?: boolean;
+	readonly rename?: boolean;
+	readonly highlights?: boolean;
+	readonly definition?: boolean;
+	readonly hover?: boolean;
+	readonly signatureHelp?: boolean;
+		readonly completion?: boolean;
+	readonly foldingRange?: boolean;
+	readonly workspace?: boolean;
+	readonly workspaceMetadata?: boolean;
+}
+
+export interface ZigBackendFileChange {
+	readonly uri: string;
+	readonly type: 1 | 2 | 3;
+}
+
+const workspaceFileUri = (uri: string): string => {
+	const url = new URL(uri);
+	if (url.protocol !== "file:" || url.search || url.hash) return uri;
+	const pathname = decodeURIComponent(url.pathname);
+	return `file://${url.host}${encodeURI(pathname).replace(/[#?]/g, encodeURIComponent)}`;
+};
+
+/** One file's utf16 source for the Zig workspace index. */
+export interface ZigWorkspaceFile {
+	readonly uri: string;
+	readonly source: string;
+}
+
+/** A location in the workspace index result set, decoded from the RPC range. */
+export interface ZigWorkspaceLocation {
+	readonly uri: string;
+	readonly offset: number;
+	readonly endOffset: number;
+}
+
+export interface ZigWorkspaceQueryResult {
+	readonly resolved: boolean;
+	readonly locations: readonly ZigWorkspaceLocation[];
 }
 
 export interface ZigBackend {
+	documentSymbols?(
+		uri: string,
+		source: string,
+		version: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentSymbol[]>;
+	queryDeclarations?(
+		uri: string,
+		source: string,
+		version: number,
+		parent: number | null,
+		name?: string,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentSymbol[]>;
+	queryReferences?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		includeDeclaration: boolean,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentReference[]>;
+	renameDocument?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		newName: string,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentRenameEdit[]>;
+	queryHighlights?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentHighlight[]>;
+	queryFoldingRanges?(
+		uri: string,
+		source: string,
+		version: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeFoldingRange[]>;
+	queryDefinition?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<NativeDocumentDefinition | undefined>;
+	queryHover?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<NativeDocumentHover | undefined>;
+	querySignatureHelp?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<NativeDocumentSignature | undefined>;
+	queryCompletion?(
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<readonly NativeDocumentCompletion[]>;
+	/**
+	 * Mirrors the whole workspace into the Zig index at `revision`. Every
+	 * mutation must move the revision forward; a stale revision is rejected.
+	 */
+	syncWorkspaceFiles?(
+		revision: number,
+		files: readonly ZigWorkspaceFile[],
+		options?: ZigBackendTokenOptions,
+	): Promise<void>;
+	/** Removes files from the workspace index; the whole removal shares `revision`. */
+	removeWorkspaceFiles?(
+		revision: number,
+		uris: readonly string[],
+		options?: ZigBackendTokenOptions,
+	): Promise<void>;
+	queryWorkspaceDefinition?(
+		revision: number,
+		uri: string,
+		offset: number,
+		options?: ZigBackendTokenOptions,
+	): Promise<ZigWorkspaceQueryResult>;
+	queryWorkspaceReferences?(
+		revision: number,
+		uri: string,
+		offset: number,
+		includeDeclaration: boolean,
+		options?: ZigBackendTokenOptions & { readonly newName?: string },
+	): Promise<ZigWorkspaceQueryResult>;
+	readEmbeddedScript?(uri: string, options?: ZigBackendTokenOptions): Promise<string | undefined>;
+	notifyWorkspaceFiles?(changes: readonly ZigBackendFileChange[]): Promise<void>;
+	closeDocument?(uri: string): Promise<void>;
 	lex(source: string, options?: ZigBackendTokenOptions): Promise<GDScriptToken[]>;
 	parse(source: string, options?: ZigBackendTokenOptions): Promise<GDScriptParseResult>;
 	readonly capabilities: ZigBackendCapabilities;
@@ -161,6 +328,7 @@ interface ProcessListeners {
 
 interface BackendProcess {
 	readonly child: ChildProcessWithoutNullStreams;
+	lspInitialized?: boolean;
 	finalized: boolean;
 	stdoutChunks: Buffer[];
 	stdoutBytes: number;
@@ -443,6 +611,11 @@ const writeFramedBody = (stream: Writable, body: Buffer, onWriteError: (error: E
 	}
 };
 
+const sendNotification = (state: BackendProcess, method: string, params?: object): void => {
+	const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method, params }), "utf8");
+	writeFramedBody(state.child.stdin, body, (error) => state.child.stdin.destroy(error));
+};
+
 const takePending = (lifecycle: Lifecycle, id: number): PendingRequest | undefined => {
 	const entry = lifecycle.pending.get(id);
 	if (entry === undefined) return undefined;
@@ -655,6 +828,257 @@ const decodeRange = (value: unknown): SourceRange | undefined => {
 	return { start, end };
 };
 
+const decodeDocumentSymbol = (entry: unknown, index: number): NativeDocumentSymbol | undefined => {
+	if (!isRecord(entry)) return undefined;
+	const name = decodeBase64Utf16(entry["nameBase64"]);
+	const detail = decodeBase64Utf16(entry["detailBase64"]);
+	const kind = entry["kind"];
+	const range = decodeRange(entry["range"]);
+	const nameOffset = readOffset(entry, "nameOffset");
+	const parent = entry["parent"] === null ? null : readOffset(entry, "parent");
+	if (name === undefined || detail === undefined || range === undefined || nameOffset === undefined) return undefined;
+	if (kind !== "enum_member" && (!isNodeKind(kind) || kind === "script" || kind === "extends")) return undefined;
+	if (parent === undefined || (parent !== null && parent >= index)) return undefined;
+	if (
+		range.start.offset > range.end.offset ||
+		nameOffset < range.start.offset ||
+		nameOffset + name.length > range.end.offset
+	)
+		return undefined;
+	return { name, detail, kind, range, nameOffset, parent };
+};
+
+export const decodeDocumentResult = (value: unknown): NativeDocumentResponse | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	if (version === undefined) return undefined;
+	if (value["indices"] !== undefined) {
+		if (!Array.isArray(value["indices"]) || value["symbols"] !== undefined || value["changes"] !== undefined) {
+			return undefined;
+		}
+		const indices = value["indices"];
+		if (indices.some((index: unknown) => typeof index !== "number" || !Number.isSafeInteger(index) || index < 0)) {
+			return undefined;
+		}
+		return { version, indices: indices as number[] };
+	}
+	if (Array.isArray(value["symbols"]) && value["changes"] === undefined) {
+		const symbols = value["symbols"].map((entry: unknown, index: number) => decodeDocumentSymbol(entry, index));
+		if (symbols.includes(undefined)) return undefined;
+		return { version, symbols: symbols.filter(isDefined) };
+	}
+	const baseVersion = readOffset(value, "baseVersion");
+	if (
+		baseVersion === undefined ||
+		version <= baseVersion ||
+		!Array.isArray(value["changes"]) ||
+		value["symbols"] !== undefined
+	)
+		return undefined;
+	const changes = value["changes"].map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const index = readOffset(entry, "index");
+		if (index === undefined) return undefined;
+		const symbol = decodeDocumentSymbol(entry["symbol"], index);
+		if (symbol === undefined) return undefined;
+		return { index, symbol };
+	});
+	if (changes.includes(undefined)) return undefined;
+	const decoded = changes.filter(isDefined);
+	if (new Set(decoded.map((change) => change.index)).size !== decoded.length) return undefined;
+	return { version, baseVersion, changes: decoded };
+};
+
+export const decodeReferenceResult = (value: unknown): NativeDocumentReferences | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	const references = value["references"];
+	if (version === undefined || typeof resolved !== "boolean" || !Array.isArray(references)) return undefined;
+	const decoded = references.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const name = decodeBase64Utf16(entry["nameBase64"]);
+		const range = decodeRange(entry["range"]);
+		if (name === undefined || range === undefined) return undefined;
+		return { name, range };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { version, resolved, references: decoded.filter(isDefined) };
+};
+
+export const decodeRenameResult = (value: unknown): NativeDocumentRenames | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	const edits = value["edits"];
+	if (version === undefined || typeof resolved !== "boolean" || !Array.isArray(edits)) return undefined;
+	const decoded = edits.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const newName = decodeBase64Utf16(entry["newNameBase64"]);
+		const range = decodeRange(entry["range"]);
+		if (newName === undefined || range === undefined) return undefined;
+		return { newName, range };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { version, resolved, edits: decoded.filter(isDefined) };
+};
+
+export const decodeHighlightResult = (value: unknown): NativeDocumentHighlights | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	const highlights = value["highlights"];
+	if (version === undefined || typeof resolved !== "boolean" || !Array.isArray(highlights)) return undefined;
+	const decoded = highlights.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const range = decodeRange(entry["range"]);
+		if (range === undefined) return undefined;
+		return { range };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { version, resolved, highlights: decoded.filter(isDefined) };
+};
+
+export const decodeFoldingResult = (value: unknown): NativeFoldingRanges | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const ranges = value["ranges"];
+	if (version === undefined || !Array.isArray(ranges)) return undefined;
+	const decoded = ranges.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const startLine = readOffset(entry, "startLine");
+		const endLine = readOffset(entry, "endLine");
+		const kind = entry["kind"];
+		if (startLine === undefined || endLine === undefined || endLine < startLine) return undefined;
+		if (kind !== undefined && kind !== "region" && kind !== "comment" && kind !== "imports") return undefined;
+		return { startLine, endLine };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { version, ranges: decoded.filter(isDefined) };
+};
+
+export const decodeDefinitionResult = (value: unknown): NativeDocumentDefinitions | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	if (version === undefined || typeof resolved !== "boolean") return undefined;
+	const definition = value["definition"];
+	if (definition === null) return { version, resolved, definition: null };
+	if (!isRecord(definition)) return undefined;
+	const name = decodeBase64Utf16(definition["nameBase64"]);
+	const range = decodeRange(definition["range"]);
+	if (name === undefined || range === undefined) return undefined;
+	return { version, resolved, definition: { name, range } };
+};
+
+export const decodeHoverResult = (value: unknown): NativeDocumentHovers | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	if (version === undefined || typeof resolved !== "boolean") return undefined;
+	const hover = value["hover"];
+	if (hover === null) return { version, resolved, hover: null };
+	if (!isRecord(hover)) return undefined;
+	const name = decodeBase64Utf16(hover["nameBase64"]);
+	const detail = decodeBase64Utf16(hover["detailBase64"]);
+	const documentation = hover["documentationBase64"] === undefined
+		? ""
+		: decodeBase64Utf16(hover["documentationBase64"]);
+	const kind = hover["kind"];
+	const range = decodeRange(hover["range"]);
+	if (name === undefined || detail === undefined || documentation === undefined || typeof kind !== "string" || range === undefined) return undefined;
+	return { version, resolved, hover: { name, detail, documentation, kind, range } };
+};
+
+/**
+ * Decodes a workspace definition/references response. Locations keep the
+ * identifier's full UTF-16 offset range; the editor maps it back to lines
+ * through the target file's own text.
+ */
+export const decodeWorkspaceQueryResult = (value: unknown): ZigWorkspaceQueryResult | undefined => {
+	if (!isRecord(value)) return undefined;
+	const resolved = value["resolved"];
+	const locations = value["locations"];
+	if (typeof resolved !== "boolean" || !Array.isArray(locations)) return undefined;
+	const decoded = locations.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const uri = entry["uri"];
+		const range = decodeRange(entry["range"]);
+		if (typeof uri !== "string" || range === undefined || range.end.offset < range.start.offset) return undefined;
+		return { uri, offset: range.start.offset, endOffset: range.end.offset };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { resolved, locations: decoded.filter(isDefined) };
+};
+
+export const decodeSignatureResult = (value: unknown): NativeDocumentSignatures | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	if (version === undefined || typeof resolved !== "boolean") return undefined;
+	const signature = value["signature"];
+	if (signature === null) return { version, resolved, signature: null };
+	if (!isRecord(signature)) return undefined;
+	const label = decodeBase64Utf16(signature["labelBase64"]);
+	const activeParameter = readOffset(signature, "activeParameter");
+	const returnType = signature["returnTypeBase64"] === null ? undefined : decodeBase64Utf16(signature["returnTypeBase64"]);
+	const parameters = signature["parameters"];
+	if (label === undefined || activeParameter === undefined || !Array.isArray(parameters)) return undefined;
+	const decoded = parameters.map((parameter: unknown) => decodeBase64Utf16(parameter));
+	if (decoded.includes(undefined)) return undefined;
+	return {
+		version,
+		resolved,
+		signature: {
+			label,
+			parameters: decoded.filter(isDefined),
+			activeParameter,
+			...(returnType === undefined ? {} : { returnType }),
+		},
+	};
+};
+
+export const decodeCompletionResult = (value: unknown): NativeDocumentCompletions | undefined => {
+	if (!isRecord(value)) return undefined;
+	const version = readOffset(value, "version");
+	const resolved = value["resolved"];
+	const completions = value["completions"];
+	if (version === undefined || typeof resolved !== "boolean" || !Array.isArray(completions)) return undefined;
+	const decoded = completions.map((entry: unknown) => {
+		if (!isRecord(entry)) return undefined;
+		const name = decodeBase64Utf16(entry["nameBase64"]);
+		const detail = decodeBase64Utf16(entry["detailBase64"]);
+		const kind = entry["kind"];
+		if (name === undefined || detail === undefined || typeof kind !== "string") return undefined;
+		return { name, detail, kind };
+	});
+	if (decoded.includes(undefined)) return undefined;
+	return { version, resolved, completions: decoded.filter(isDefined) };
+};
+
+const decodeDocumentMethod = (method: string, result: unknown): NativeDocumentResponse | undefined => {
+	switch (method) {
+		case "documents/references":
+			return decodeReferenceResult(result);
+		case "documents/rename":
+			return decodeRenameResult(result);
+		case "documents/highlights":
+			return decodeHighlightResult(result);
+		case "documents/foldingRange":
+			return decodeFoldingResult(result);
+		case "documents/definition":
+			return decodeDefinitionResult(result);
+		case "documents/hover":
+			return decodeHoverResult(result);
+		case "documents/signatureHelp":
+			return decodeSignatureResult(result);
+		case "documents/completion":
+			return decodeCompletionResult(result);
+		default:
+			return decodeDocumentResult(result);
+	}
+};
+
 const decodeStringTable = (value: unknown): string[] | undefined => {
 	if (!Array.isArray(value)) return undefined;
 	const strings = value.map((entry: unknown) => decodeBase64Utf16(entry));
@@ -757,12 +1181,25 @@ const decodeDeclarationFields = (value: unknown, reader: StringTableReader): GDS
 			const declarationValue = reader.readOrNull(value["value"]);
 			if (name === undefined) return undefined;
 			if (type === undefined || declarationValue === undefined) return undefined;
+			if (kind === "constant") {
+				return {
+					kind,
+					name,
+					nameOffset,
+					type: type ?? undefined,
+					value: declarationValue ?? undefined,
+					range: declarationRange,
+				};
+			}
+			const encodedStatic = value["static"];
+			if (typeof encodedStatic !== "boolean") return undefined;
 			return {
 				kind,
 				name,
 				nameOffset,
 				type: type ?? undefined,
 				value: declarationValue ?? undefined,
+				static: encodedStatic,
 				range: declarationRange,
 			};
 		}
@@ -796,7 +1233,14 @@ const decodeDeclarationFields = (value: unknown, reader: StringTableReader): GDS
 			const declarations = decodeDeclarations(value["declarations"], reader);
 			if (name === undefined || declarations === undefined) return undefined;
 			if (extendsName === undefined) return undefined;
-			return { kind, name, nameOffset, extendsName: extendsName ?? undefined, declarations, range: declarationRange };
+			return {
+				kind,
+				name,
+				nameOffset,
+				extendsName: extendsName ?? undefined,
+				declarations,
+				range: declarationRange,
+			};
 		}
 		default:
 			return undefined;
@@ -893,10 +1337,7 @@ const parseIngestedFile = (expected: string, entry: unknown): ZigBackendIngested
 	return { uri: expected, ids };
 };
 
-const parseIngestResult = (
-	expectedUris: readonly string[],
-	value: unknown,
-): ZigBackendIngestResult | undefined => {
+const parseIngestResult = (expectedUris: readonly string[], value: unknown): ZigBackendIngestResult | undefined => {
 	if (!isRecord(value)) return undefined;
 	const revision = readOffset(value, "revision");
 	if (revision === undefined) return undefined;
@@ -996,7 +1437,24 @@ export const readZigBackendCapabilities = (health: unknown): ZigBackendCapabilit
 	const declared = health["capabilities"];
 	if (!Array.isArray(declared)) return undefined;
 	const supports = (name: string): boolean => declared.some((entry: unknown) => entry === name);
-	return { lex: supports("lex"), parse: supports("parse"), symbols: supports("symbols"), status: supports("status") };
+	return {
+		lex: supports("lex"),
+		parse: supports("parse"),
+		symbols: supports("symbols"),
+		status: supports("status"),
+		...(supports("documents") ? { documents: true } : {}),
+		...(supports("declarations") ? { declarations: true } : {}),
+		...(supports("references") ? { references: true } : {}),
+		...(supports("rename") ? { rename: true } : {}),
+		...(supports("highlights") ? { highlights: true } : {}),
+		...(supports("definition") ? { definition: true } : {}),
+		...(supports("hover") ? { hover: true } : {}),
+		...(supports("signatureHelp") ? { signatureHelp: true } : {}),
+		...(supports("completion") ? { completion: true } : {}),
+		...(supports("foldingRange") ? { foldingRange: true } : {}),
+		...(supports("workspace") ? { workspace: true } : {}),
+		...(supports("workspaceMetadata") ? { workspaceMetadata: true } : {}),
+	};
 };
 
 const recordCapabilities = (lifecycle: Lifecycle, health: unknown): void => {
@@ -1274,6 +1732,8 @@ const runStartup = async (lifecycle: Lifecycle, options: ZigBackendOptions, rest
 		terminateProcess(lifecycle, options, state, handshakeError.message, !lifecycle.disposed);
 		return Promise.reject(handshakeError);
 	}
+	const metadataFailure = await initializeWorkspaceMetadata(lifecycle, options, state);
+	if (metadataFailure !== undefined) return Promise.reject(metadataFailure);
 	if (lifecycle.disposed) {
 		terminateProcess(lifecycle, options, state, createShutdownError().message, false);
 		return Promise.reject(createShutdownError());
@@ -1283,6 +1743,37 @@ const runStartup = async (lifecycle: Lifecycle, options: ZigBackendOptions, rest
 
 const releaseStartup = (lifecycle: Lifecycle, startup: Promise<void>): void => {
 	if (lifecycle.startup === startup) lifecycle.startup = undefined;
+};
+
+/**
+ * Runs the workspace-metadata LSP handshake when the backend supports it.
+ * Returns the error to reject with after terminating the process, or
+ * `undefined` on success or when the capability is absent.
+ */
+const initializeWorkspaceMetadata = async (
+	lifecycle: Lifecycle,
+	options: ZigBackendOptions,
+	state: BackendProcess,
+): Promise<Error | undefined> => {
+	if (options.workspace === undefined || !lifecycle.capabilities.workspaceMetadata) return undefined;
+	const { rootUri, godotVersion } = await options.workspace;
+	const result = await sendRequestOnProcess(lifecycle, state, "initialize", {
+		rootUri: rootUri === undefined ? null : workspaceFileUri(rootUri),
+		capabilities: {},
+		initializationOptions: { godotVersion, workspaceMode: "mirror" },
+	}, HEALTH_TIMEOUT_MS, undefined).catch(asError);
+	const failure = result instanceof Error
+		? result
+		: isRecord(result) && isRecord(result["capabilities"])
+			? undefined
+			: new Error("Zig backend returned a malformed LSP initialize result.");
+	if (failure !== undefined) {
+		terminateProcess(lifecycle, options, state, failure.message, !lifecycle.disposed);
+		return failure;
+	}
+	state.lspInitialized = true;
+	sendNotification(state, "initialized", {});
+	return undefined;
 };
 
 const beginStartup = (lifecycle: Lifecycle, options: ZigBackendOptions): Promise<void> => {
@@ -1302,12 +1793,19 @@ const beginStartup = (lifecycle: Lifecycle, options: ZigBackendOptions): Promise
 
 const ensureProcess = (lifecycle: Lifecycle, options: ZigBackendOptions): Promise<void> => {
 	if (lifecycle.disposed) return Promise.reject(createShutdownError());
-	if (lifecycle.child !== undefined && !lifecycle.child.finalized) return Promise.resolve();
 	if (lifecycle.startup !== undefined) return lifecycle.startup;
+	if (lifecycle.child !== undefined && !lifecycle.child.finalized) return Promise.resolve();
 	return beginStartup(lifecycle, options);
 };
 
 const sendShutdownRequest = (lifecycle: Lifecycle, state: BackendProcess): void => {
+	if (state.lspInitialized) {
+		void sendRequestOnProcess(lifecycle, state, "shutdown", undefined, SHUTDOWN_GRACE_MS, undefined)
+			.then(() => sendNotification(state, "exit"))
+			.catch(() => undefined)
+			.finally(() => state.child.stdin.end());
+		return;
+	}
 	const id = allocateRequestId(lifecycle);
 	const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method: "shutdown" }), "utf8");
 	writeFramedBody(state.child.stdin, body, () => {
@@ -1317,6 +1815,7 @@ const sendShutdownRequest = (lifecycle: Lifecycle, state: BackendProcess): void 
 };
 
 export const createZigBackend = (options: ZigBackendOptions = {}): ZigBackend => {
+	const documentClients = new WeakMap<BackendProcess, NativeDocumentClient>();
 	const lifecycle: Lifecycle = {
 		disposed: false,
 		child: undefined,
@@ -1384,6 +1883,326 @@ export const createZigBackend = (options: ZigBackendOptions = {}): ZigBackend =>
 	};
 
 	const start = (): Promise<void> => ensureProcess(lifecycle, options);
+	const documentsFor = (state: BackendProcess): NativeDocumentClient => {
+		const existing = documentClients.get(state);
+		if (existing !== undefined) return existing;
+		const client = createNativeDocumentClient(async (method, params) => {
+			const result = await sendRequestOnProcess(lifecycle, state, method, params, HEALTH_TIMEOUT_MS, undefined);
+			if (method === "documents/close" && result === null) return null;
+			const decoded = decodeDocumentMethod(method, result);
+			if (decoded !== undefined) return decoded;
+			return Promise.reject(new Error("Zig backend returned a malformed document result."));
+		});
+		documentClients.set(state, client);
+		return client;
+	};
+	const documentSymbols = (
+		uri: string,
+		source: string,
+		version: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentSymbol[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.documents)
+				return Promise.reject(new Error("Zig backend does not advertise the documents capability."));
+			return documentsFor(state)
+				.symbols(uri, source, version)
+				.then((symbols) => (tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : symbols));
+		});
+	const closeDocument = (uri: string): Promise<void> => {
+		const state = lifecycle.child;
+		if (state === undefined || !lifecycle.capabilities.documents) return Promise.resolve();
+		return documentsFor(state).close(uri);
+	};
+	const queryDeclarations = (
+		uri: string,
+		source: string,
+		version: number,
+		parent: number | null,
+		name?: string,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentSymbol[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.declarations) {
+				return Promise.reject(new Error("Zig backend does not advertise the declarations capability."));
+			}
+			const client = documentsFor(state);
+			return client.declarations(uri, source, version, parent, name).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const queryReferences = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		includeDeclaration: boolean,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentReference[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.references) {
+				return Promise.reject(new Error("Zig backend does not advertise the references capability."));
+			}
+			const client = documentsFor(state);
+			return client.references(uri, source, version, offset, includeDeclaration).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const renameDocument = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		newName: string,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentRenameEdit[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.rename) {
+				return Promise.reject(new Error("Zig backend does not advertise the rename capability."));
+			}
+			const client = documentsFor(state);
+			return client.rename(uri, source, version, offset, newName).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+	const queryHighlights = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentHighlight[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.highlights) {
+				return Promise.reject(new Error("Zig backend does not advertise the highlights capability."));
+			}
+			const client = documentsFor(state);
+			return client.highlights(uri, source, version, offset).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const queryFoldingRanges = (
+		uri: string,
+		source: string,
+		version: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeFoldingRange[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.foldingRange) {
+				return Promise.reject(new Error("Zig backend does not advertise the foldingRange capability."));
+			}
+			const client = documentsFor(state);
+			return client.folding(uri, source, version).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const queryDefinition = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<NativeDocumentDefinition | undefined> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.definition) {
+				return Promise.reject(new Error("Zig backend does not advertise the definition capability."));
+			}
+			const client = documentsFor(state);
+			return client.definition(uri, source, version, offset).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const queryHover = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<NativeDocumentHover | undefined> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.hover) {
+				return Promise.reject(new Error("Zig backend does not advertise the hover capability."));
+			}
+			const client = documentsFor(state);
+			return client.hover(uri, source, version, offset).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const querySignatureHelp = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<NativeDocumentSignature | undefined> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.signatureHelp) {
+				return Promise.reject(new Error("Zig backend does not advertise the signatureHelp capability."));
+			}
+			const client = documentsFor(state);
+			return client.signature(uri, source, version, offset).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const queryCompletion = (
+		uri: string,
+		source: string,
+		version: number,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<readonly NativeDocumentCompletion[]> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.completion) {
+				return Promise.reject(new Error("Zig backend does not advertise the completion capability."));
+			}
+			const client = documentsFor(state);
+			return client.completion(uri, source, version, offset).then((outcome) => {
+				if (outcome.kind === "error") return Promise.reject(new Error(outcome.message));
+				return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : outcome.value;
+			});
+		});
+
+	const encodeSource = (source: string): string => Buffer.from(source, "utf16le").toString("base64");
+
+	const workspaceUnavailable = (): Promise<never> =>
+		Promise.reject(new Error("Zig backend does not advertise the workspace capability."));
+
+	/**
+	 * Pushes the given files into the Zig workspace index. The index upserts by
+	 * URI, so a caller may send one changed file or a full mirror; unchanged
+	 * sources are cheap no-ops that only advance the revision. Each file
+	 * consumes one revision in input order, starting at the supplied revision;
+	 * the index rejects stale revisions, so the caller owns ordering and must
+	 * reserve a range past every attempted batch.
+	 */
+	const syncWorkspaceFiles = (
+		revision: number,
+		files: readonly ZigWorkspaceFile[],
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<void> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.workspace) return workspaceUnavailable();
+			return sendRequestOnProcess(
+				lifecycle,
+				state,
+				"workspace/updateBatch",
+				{
+					revision,
+					files: files.map((file) => ({
+						uri: state.lspInitialized ? workspaceFileUri(file.uri) : file.uri,
+						encoding: "utf16le",
+						sourceBase64: encodeSource(file.source),
+					})),
+				},
+				HEALTH_TIMEOUT_MS,
+				tokenOptions.signal,
+			).then(() => undefined);
+		});
+
+	const queryWorkspace = (
+		method: "workspace/definition" | "workspace/references" | "workspace/rename",
+		revision: number,
+		uri: string,
+		offset: number,
+		includeDeclaration: boolean | undefined,
+		tokenOptions: ZigBackendTokenOptions & { readonly newName?: string },
+	): Promise<ZigWorkspaceQueryResult> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.workspace) return workspaceUnavailable();
+			const params: Record<string, unknown> = {
+				revision, uri: state.lspInitialized ? workspaceFileUri(uri) : uri, offset,
+			};
+			if (includeDeclaration !== undefined) params["includeDeclaration"] = includeDeclaration;
+			if (tokenOptions.newName !== undefined) params["newName"] = tokenOptions.newName;
+			return sendRequestOnProcess(lifecycle, state, method, params, HEALTH_TIMEOUT_MS, tokenOptions.signal).then(
+				(result) => {
+					const decoded = decodeWorkspaceQueryResult(result);
+					if (decoded === undefined) {
+						return Promise.reject(new Error("Zig backend returned a malformed workspace result."));
+					}
+					return tokenOptions.signal?.aborted ? Promise.reject(createAbortError()) : decoded;
+				},
+			);
+		});
+
+	const queryWorkspaceDefinition = (
+		revision: number,
+		uri: string,
+		offset: number,
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<ZigWorkspaceQueryResult> =>
+		queryWorkspace("workspace/definition", revision, uri, offset, undefined, tokenOptions);
+
+	/**
+	 * Removes files under one revision. The protocol removes one uri per
+	 * request, so this sends `revision, revision + 1, ...` in order; the last
+	 * written revision is the requested one.
+	 */
+	const removeWorkspaceFiles = (
+		revision: number,
+		uris: readonly string[],
+		tokenOptions: ZigBackendTokenOptions = {},
+	): Promise<void> =>
+		withProcess(tokenOptions.signal, (state) => {
+			if (!lifecycle.capabilities.workspace) return workspaceUnavailable();
+			const send = (index: number): Promise<void> => {
+				const uri = uris[index];
+				if (uri === undefined) return Promise.resolve();
+				return sendRequestOnProcess(
+					lifecycle,
+					state,
+					"workspace/remove",
+					{ revision: revision + index, uri: state.lspInitialized ? workspaceFileUri(uri) : uri },
+					HEALTH_TIMEOUT_MS,
+					tokenOptions.signal,
+				).then(() => send(index + 1));
+			};
+			return send(0);
+		});
+
+	const queryWorkspaceReferences = (
+		revision: number,
+		uri: string,
+		offset: number,
+		includeDeclaration: boolean,
+		tokenOptions: ZigBackendTokenOptions & { readonly newName?: string } = {},
+	): Promise<ZigWorkspaceQueryResult> =>
+		queryWorkspace(tokenOptions.newName === undefined ? "workspace/references" : "workspace/rename", revision, uri, offset, includeDeclaration, tokenOptions);
+
+	const readEmbeddedScript = (uri: string, tokenOptions: ZigBackendTokenOptions = {}): Promise<string | undefined> =>
+		withProcess(tokenOptions.signal, (state): Promise<string | undefined> => {
+			if (!state.lspInitialized) return Promise.resolve(undefined);
+			return sendRequestOnProcess(
+				lifecycle, state, "gdscript/embeddedScript", { textDocument: { uri } }, HEALTH_TIMEOUT_MS, tokenOptions.signal,
+			).then((result) => {
+				if (result === null) return undefined;
+				if (isRecord(result) && typeof result["text"] === "string") return result["text"];
+				return Promise.reject(new Error("Zig backend returned a malformed embedded script result."));
+			});
+		});
+
+	const notifyWorkspaceFiles = (changes: readonly ZigBackendFileChange[]): Promise<void> =>
+		withProcess(undefined, async (state) => {
+			if (!state.lspInitialized || changes.length === 0) return;
+			sendNotification(state, "workspace/didChangeWatchedFiles", {
+				changes: changes.map(({ uri, type }) => ({ uri: workspaceFileUri(uri), type })),
+			});
+		});
 
 	const parse = (source: string, tokenOptions: ZigBackendTokenOptions = {}): Promise<GDScriptParseResult> => {
 		const signal = tokenOptions.signal;
@@ -1476,10 +2295,7 @@ export const createZigBackend = (options: ZigBackendOptions = {}): ZigBackend =>
 		);
 	};
 
-	const clearSymbols = (
-		revision: number,
-		tokenOptions: ZigBackendTokenOptions = {},
-	): Promise<number> => {
+	const clearSymbols = (revision: number, tokenOptions: ZigBackendTokenOptions = {}): Promise<number> => {
 		if (!lifecycle.capabilities.symbols) return symbolsUnavailable();
 		return withProcess(tokenOptions.signal, (state) =>
 			requestSymbols(
@@ -1527,6 +2343,23 @@ export const createZigBackend = (options: ZigBackendOptions = {}): ZigBackend =>
 	return {
 		lex,
 		parse,
+		documentSymbols,
+		queryDeclarations,
+		queryReferences,
+		renameDocument,
+		queryHighlights,
+		queryFoldingRanges,
+		queryDefinition,
+		queryHover,
+		querySignatureHelp,
+		queryCompletion,
+		syncWorkspaceFiles,
+		removeWorkspaceFiles,
+		queryWorkspaceDefinition,
+		queryWorkspaceReferences,
+		readEmbeddedScript,
+		notifyWorkspaceFiles,
+		closeDocument,
 		get capabilities(): ZigBackendCapabilities {
 			return { ...lifecycle.capabilities };
 		},

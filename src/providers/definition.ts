@@ -15,7 +15,7 @@ import { make_docs_uri } from "../utils";
 import { doc_symbol_anchor } from "../utils/doc_anchor";
 import type { GodotNativeClassInfo } from "./documentation_types";
 import type { NativeSymbolInspectParams } from "./documentation_types";
-import { RESOURCE_SELECTOR } from "./selectors";
+import { EMBEDDED_SCRIPT_SELECTOR } from "./selectors";
 
 const BUILTIN_DOCUMENTATION_CLASSES = ["@GDScript", "@GlobalScope"] as const;
 const DOC_POSITION = new vscode.Position(0, 0);
@@ -376,6 +376,7 @@ export function createDefinitionProvider(
 			position: Position,
 			token: CancellationToken,
 		): Promise<Definition | undefined> {
+			if (token.isCancellationRequested) return undefined;
 			if (["gdresource", "gdscene"].includes(document.languageId))
 				return sceneDefinition(document, position, source);
 
@@ -384,6 +385,10 @@ export function createDefinitionProvider(
 			const functionCall = isFunctionCall(document, range);
 			const memberAccess = hasMemberReceiver(document, range);
 			const word = document.getText(range);
+			const localDefinition = source.languageService.getLocalDefinition(document, position);
+			if (localDefinition) return localDefinition;
+			const nativeDefinition = await source.languageService.getNativeDefinition(document, position, token);
+			if (nativeDefinition) return nativeDefinition;
 
 			// Engine members of a native receiver (`node.get_class()`) are documented
 			// by Godot, not by the project index.
@@ -391,12 +396,6 @@ export function createDefinitionProvider(
 				const nativeMember = await nativeMemberFromReceiver(document, range, token, source);
 				if (nativeMember) return nativeMember;
 			}
-
-			// Project symbols come first: a script may declare a function, an inner
-			// class or an inner class *method* whose name is also a builtin, and
-			// Ctrl+Click must reach the declaration the project actually calls.
-			const local = source.languageService.getLocalDefinition(document, position);
-			if (local) return local;
 
 			if (functionCall && !memberAccess) {
 				const builtin = resolveBuiltinSymbol(word);
@@ -410,6 +409,6 @@ export function createDefinitionProvider(
 			return builtinSymbolDefinition(document, position, token, range, source);
 		},
 	};
-	context.subscriptions.push(vscode.languages.registerDefinitionProvider(RESOURCE_SELECTOR, provider));
+	context.subscriptions.push(vscode.languages.registerDefinitionProvider(EMBEDDED_SCRIPT_SELECTOR, provider));
 	return provider;
 }

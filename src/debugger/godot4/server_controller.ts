@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as path from "node:path";
 import { StoppedEvent, TerminatedEvent } from "@vscode/debugadapter";
 import { DebugProtocol } from "@vscode/debugprotocol";
 import BBCodeToAnsi from "bbcode-to-ansi";
@@ -7,11 +8,11 @@ import { debug, window } from "vscode";
 import {
 	VERIFY_RESULT,
 	ansi,
-	convert_resource_path_to_uri,
 	createLogger,
+	debug_source_uri,
 	get_configuration,
 	get_free_port,
-	get_project_version,
+	project_version_for,
 	verify_godot_version,
 } from "../../utils";
 import { prompt_for_godot_executable } from "../../utils/prompts";
@@ -188,7 +189,7 @@ export class ServerController {
 
 			switch (result.status) {
 				case "WRONG_VERSION": {
-					const projectVersion = await get_project_version();
+					const projectVersion = (await project_version_for(path.join(args.project, "project.godot"))) ?? "4.x";
 					const message = `Cannot launch debug session: The current project uses Godot v${projectVersion}, but the specified Godot executable is v${result.version}`;
 					log.warn(message);
 					window.showErrorMessage(message, "Ok");
@@ -219,7 +220,7 @@ export class ServerController {
 
 			switch (result.status) {
 				case "WRONG_VERSION": {
-					const projectVersion = await get_project_version();
+					const projectVersion = (await project_version_for(path.join(args.project, "project.godot"))) ?? "4.x";
 					const message = `Cannot launch debug session: The current project uses Godot v${projectVersion}, but the specified Godot executable is v${result.version}`;
 					log.warn(message);
 					prompt_for_godot_executable(message, settingName);
@@ -641,7 +642,7 @@ export class ServerController {
 		}
 	}
 
-	async handle_error(command: Command) {
+	handle_error(command: Command) {
 		const params = command.parameters;
 		const e = {
 			hr: as_number(params[0]),
@@ -662,7 +663,7 @@ export class ServerController {
 			const func = as_string(params[12 + i]);
 			const line = as_number(params[13 + i]);
 			const msg = `${file.slice("res://".length)}:${line} @ ${func}()`;
-			const uri = await convert_resource_path_to_uri(file);
+			const uri = debug_source_uri(this.session.debug_data.projectPath, file);
 			const extras: OutputExtras = {
 				source: { name: uri?.toString() ?? "" },
 				line: line,
@@ -679,7 +680,7 @@ export class ServerController {
 		const color = e.warning ? "yellow" : "red";
 		const lang = e.file.startsWith("res://") ? "GDScript" : "C++";
 
-		const uri = await convert_resource_path_to_uri(e.file);
+		const uri = debug_source_uri(this.session.debug_data.projectPath, e.file);
 		const extras = {
 			source: { name: uri?.toString() ?? "" },
 			line: e.line,
@@ -755,10 +756,10 @@ export class ServerController {
 			return;
 		}
 
-		const file = stackFrames[0].file.replace("res://", `${this.session.debug_data.projectPath}/`);
+		const file = this.session.debug_data.local_path(stackFrames[0].file);
 		const line = stackFrames[0].line;
 
-		if (this.steppingOut) {
+		if (this.steppingOut && file) {
 			const breakpoint = this.session.debug_data.get_breakpoints(file).find((bp) => bp.line === line);
 			if (!breakpoint) {
 				if (this.session.debug_data.stack_count > 1) {

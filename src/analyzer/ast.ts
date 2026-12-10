@@ -94,6 +94,7 @@ export interface GDScriptVariable extends GDScriptNode {
 	name: string;
 	type?: string;
 	value?: string;
+	static?: boolean;
 }
 
 export interface GDScriptFunction extends GDScriptNode {

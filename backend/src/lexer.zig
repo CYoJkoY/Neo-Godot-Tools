@@ -45,7 +45,7 @@ const two_character_operators = [_][]const u8{
     "**", "+=", "-=", "*=", "/=", "%=", "<<", ">>",
 };
 
-const punctuation = "()[]{}:,.=+-*/%<>!&|?@";
+const punctuation = "()[]{}:;,.=+-*/%<>!&|?@^~";
 
 fn isIdentifierStart(code: u16) bool {
     return code == '_' or (code >= 'A' and code <= 'Z') or (code >= 'a' and code <= 'z');
@@ -164,10 +164,16 @@ pub fn lex(allocator: Allocator, source: []const u16) Allocator.Error![]Token {
             continue;
         }
 
-        if (unit >= '0' and unit <= '9') {
+        const next = if (offset + 1 < source.len) source[offset + 1] else 0;
+        if ((unit >= '0' and unit <= '9') or (unit == '.' and next >= '0' and next <= '9')) {
+            const decimal = unit != '0' or (next != 'x' and next != 'X' and next != 'b' and next != 'B');
             offset += 1;
             character += 1;
-            while (offset < source.len and isNumberContinuation(source[offset])) {
+            while (offset < source.len) {
+                const current = source[offset];
+                const previous = source[offset - 1];
+                const exponent_sign = decimal and (current == '+' or current == '-') and (previous == 'e' or previous == 'E');
+                if (!exponent_sign and !isNumberContinuation(current)) break;
                 offset += 1;
                 character += 1;
             }
@@ -184,23 +190,39 @@ pub fn lex(allocator: Allocator, source: []const u16) Allocator.Error![]Token {
 
         if (unit == '"' or unit == '\'') {
             const quote = unit;
-            offset += 1;
-            character += 1;
+            const delimiter_length: usize = if (offset + 2 < source.len and source[offset + 1] == quote and source[offset + 2] == quote) 3 else 1;
+            offset += delimiter_length;
+            character += delimiter_length;
             while (offset < source.len) {
                 const current = source[offset];
                 if (current == '\\') {
                     // The reference skips two code units even when the second
-                    // one is past the end of the source.
+                    // one is past the end of the source. An escaped line break
+                    // still moves the cursor to the next line.
+                    const escaped = if (offset + 1 < source.len) source[offset + 1] else 0;
                     offset += 2;
-                    character += 2;
+                    const continued = escaped == '\n' or (escaped == '\r' and offset < source.len and source[offset] == '\n');
+                    if (continued) {
+                        if (escaped == '\r') offset += 1;
+                        line += 1;
+                        character = 0;
+                    } else {
+                        character += 2;
+                    }
                     continue;
                 }
-                if (current == quote) {
-                    offset += 1;
-                    character += 1;
+                if (current == quote and (delimiter_length == 1 or (offset + 2 < source.len and source[offset + 1] == quote and source[offset + 2] == quote))) {
+                    offset += delimiter_length;
+                    character += delimiter_length;
                     break;
                 }
-                if (current == '\r' or current == '\n') break;
+                if (current == '\r' or current == '\n') {
+                    if (delimiter_length == 1) break;
+                    offset += if (current == '\r' and offset + 1 < source.len and source[offset + 1] == '\n') @as(usize, 2) else @as(usize, 1);
+                    line += 1;
+                    character = 0;
+                    continue;
+                }
                 offset += 1;
                 character += 1;
             }
@@ -337,9 +359,7 @@ test "numbers and three character operators" {
     const source = units("1.2.3 4e+5 0x10 a...b -> ...");
     const expected = [_]Token{
         .{ .kind = .number, .start = 0, .end = 5, .line = 0, .character = 0, .indent = 0 },
-        .{ .kind = .number, .start = 6, .end = 8, .line = 0, .character = 6, .indent = 0 },
-        .{ .kind = .punctuation, .start = 8, .end = 9, .line = 0, .character = 8, .indent = 0 },
-        .{ .kind = .number, .start = 9, .end = 10, .line = 0, .character = 9, .indent = 0 },
+        .{ .kind = .number, .start = 6, .end = 10, .line = 0, .character = 6, .indent = 0 },
         .{ .kind = .number, .start = 11, .end = 15, .line = 0, .character = 11, .indent = 0 },
         .{ .kind = .identifier, .start = 16, .end = 17, .line = 0, .character = 16, .indent = 0 },
         .{ .kind = .operator, .start = 17, .end = 20, .line = 0, .character = 17, .indent = 0 },
@@ -347,6 +367,44 @@ test "numbers and three character operators" {
         .{ .kind = .operator, .start = 22, .end = 24, .line = 0, .character = 22, .indent = 0 },
         .{ .kind = .operator, .start = 25, .end = 28, .line = 0, .character = 25, .indent = 0 },
         .{ .kind = .eof, .start = 28, .end = 28, .line = 0, .character = 28, .indent = 0 },
+    };
+    try expectTokens(&source, &expected);
+}
+
+test "escaped line breaks inside strings advance the token position" {
+    const source = units("\"\"\"a\\\r\nb\"\"\"\nvar after := 1");
+    const expected = [_]Token{
+        .{ .kind = .string, .start = 0, .end = 11, .line = 0, .character = 0, .indent = 0 },
+        .{ .kind = .newline, .start = 11, .end = 12, .line = 1, .character = 4, .indent = 0 },
+        .{ .kind = .identifier, .start = 12, .end = 15, .line = 2, .character = 0, .indent = 0 },
+        .{ .kind = .identifier, .start = 16, .end = 21, .line = 2, .character = 4, .indent = 0 },
+        .{ .kind = .operator, .start = 22, .end = 24, .line = 2, .character = 10, .indent = 0 },
+        .{ .kind = .number, .start = 25, .end = 26, .line = 2, .character = 13, .indent = 0 },
+        .{ .kind = .eof, .start = 26, .end = 26, .line = 2, .character = 14, .indent = 0 },
+    };
+    try expectTokens(&source, &expected);
+
+    const stray = units("\"a\\\rb\"\nvar next := 1");
+    const stray_expected = [_]Token{
+        .{ .kind = .string, .start = 0, .end = 6, .line = 0, .character = 0, .indent = 0 },
+        .{ .kind = .newline, .start = 6, .end = 7, .line = 0, .character = 6, .indent = 0 },
+        .{ .kind = .identifier, .start = 7, .end = 10, .line = 1, .character = 0, .indent = 0 },
+        .{ .kind = .identifier, .start = 11, .end = 15, .line = 1, .character = 4, .indent = 0 },
+        .{ .kind = .operator, .start = 16, .end = 18, .line = 1, .character = 9, .indent = 0 },
+        .{ .kind = .number, .start = 19, .end = 20, .line = 1, .character = 12, .indent = 0 },
+        .{ .kind = .eof, .start = 20, .end = 20, .line = 1, .character = 13, .indent = 0 },
+    };
+    try expectTokens(&stray, &stray_expected);
+}
+
+test "bitwise inversion and xor retain token boundaries" {
+    const source = units("~1 ^ 2");
+    const expected = [_]Token{
+        .{ .kind = .punctuation, .start = 0, .end = 1, .line = 0, .character = 0, .indent = 0 },
+        .{ .kind = .number, .start = 1, .end = 2, .line = 0, .character = 1, .indent = 0 },
+        .{ .kind = .punctuation, .start = 3, .end = 4, .line = 0, .character = 3, .indent = 0 },
+        .{ .kind = .number, .start = 5, .end = 6, .line = 0, .character = 5, .indent = 0 },
+        .{ .kind = .eof, .start = 6, .end = 6, .line = 0, .character = 6, .indent = 0 },
     };
     try expectTokens(&source, &expected);
 }

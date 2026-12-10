@@ -1,0 +1,6 @@
+[gd_resource type="StyleBoxFlat" script_class="IndexedStyle" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://resources/indexed_style.gd" id="1_style"]
+
+[resource]
+script = ExtResource("1_style")

@@ -161,6 +161,8 @@ export function createHoverProvider(
 			if (document.languageId === "gdscript" && options.languageService) {
 				const local = options.languageService.getHover(document, position);
 				if (local) return local;
+				const native = await options.languageService.getNativeHover(document, position, token);
+				if (native) return native;
 				return fallback.provide(document, position, token);
 			}
 			return (await sceneHover(document, position, parser)) ?? pathHover(document, position);

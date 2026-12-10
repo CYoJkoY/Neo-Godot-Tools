@@ -1,0 +1,3615 @@
+const std = @import("std");
+const receiver_expression = @import("receiver_expression.zig");
+const container_literal = @import("container_literal.zig");
+const control_flow = @import("control_flow.zig");
+const scalar_expression = @import("scalar_expression.zig");
+const documents = @import("document_store.zig");
+const bindings = @import("references.zig");
+const parser = @import("parser.zig");
+const workspace_io = @import("workspace_io.zig");
+const project_config = @import("project_config.zig");
+const scene_metadata = @import("scene_metadata.zig");
+const scene_dynamic = @import("scene_dynamic.zig");
+const resource_uid = @import("resource_uid.zig");
+const engine_api = @import("engine_api.zig");
+const Allocator = std.mem.Allocator;
+
+pub const IndexError = documents.StoreError || error{RevisionMismatch};
+const Key = struct { file: u32, offset: usize };
+pub const Location = struct { uri: []const u8, range: parser.Range };
+pub const Query = struct { resolved: bool, locations: []const Location, autoload: ?project_config.Autoload = null };
+const AutoloadTarget = struct { declaration: Key, owner: ?Key, native_type: ?[]const u8 };
+const SceneNode = struct {
+    script_uri: ?[]const u8,
+    script_uid: ?u64,
+    native_type: ?[]const u8,
+    instance: bool,
+    base_uri: ?[]const u8,
+    base_uid: ?u64,
+    overrides_script: bool,
+    owner: ?[]const u8,
+    unique_in_owner: ?bool,
+};
+const SceneTarget = struct {
+    arena: std.heap.ArenaAllocator,
+    root: SceneNode,
+    nodes: SceneNodes = .empty,
+    embedded: std.ArrayList([]const u8) = .empty,
+    packed_scenes: std.ArrayList([]const u8) = .empty,
+};
+const SceneNodes = std.StringHashMapUnmanaged(?SceneNode);
+const SceneOrigin = struct { scene: []const u8, path: []const u8 };
+pub const NativeContext = struct { owner: ?[]const u8, member: bool };
+
+const File = struct {
+    id: u32,
+    uri: []const u8,
+    document: documents.Document,
+    snapshot: bindings.BindingSnapshot,
+};
+
+fn sceneResourceUri(allocator: Allocator, root: []const u8, scene_uri: []const u8, resource: []const u8) ![]const u8 {
+    const relative = try workspace_io.resourcePath(allocator, root, scene_uri, resource);
+    const root_path = try workspace_io.filePath(allocator, root);
+    return workspace_io.fileUri(allocator, try std.fs.path.join(allocator, &.{ root_path, relative }));
+}
+
+fn sceneFileUri(allocator: Allocator, root: []const u8, scene_uri: []const u8, resource: ?[]const u8) Allocator.Error!?[]const u8 {
+    const path = resource orelse return null;
+    if (std.mem.startsWith(u8, path, "#")) {
+        const end = std.mem.indexOfScalar(u8, scene_uri, '#') orelse scene_uri.len;
+        return try embeddedUri(allocator, scene_uri[0..end], path[1..]);
+    }
+    if (std.mem.startsWith(u8, path, "uid://")) return null;
+    return sceneResourceUri(allocator, root, scene_uri, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+fn makeSceneNode(allocator: Allocator, root: []const u8, scene_uri: []const u8, node: scene_metadata.Node) Allocator.Error!SceneNode {
+    return .{
+        .script_uri = if (node.embedded_id) |id| try embeddedUri(allocator, scene_uri, id) else try sceneFileUri(allocator, root, scene_uri, node.script),
+        .script_uid = if (node.script_uid orelse node.script) |path| resource_uid.parse(path) else null,
+        .native_type = if (node.native_type) |name| try allocator.dupe(u8, name) else null,
+        .instance = node.instance,
+        .base_uri = try sceneFileUri(allocator, root, scene_uri, node.base),
+        .base_uid = if (node.base_uid orelse node.base) |path| resource_uid.parse(path) else null,
+        .overrides_script = node.overrides_script,
+        .owner = if (node.parent == null) null else if (node.owner) |owner| try allocator.dupe(u8, if (std.mem.eql(u8, owner, ".")) "" else owner) else null,
+        .unique_in_owner = node.unique_in_owner,
+    };
+}
+
+fn embeddedUri(allocator: Allocator, scene_uri: []const u8, id: []const u8) Allocator.Error![]const u8 {
+    const fragment: std.Uri.Component = .{ .raw = id };
+    const end = std.mem.indexOfScalar(u8, scene_uri, '#') orelse scene_uri.len;
+    return allocator.print("{s}#{f}", .{ scene_uri[0..end], std.fmt.alt(fragment, .formatFragment) });
+}
+
+fn sceneJoin(allocator: Allocator, base: []const u8, path: []const u8) Allocator.Error![]const u8 {
+    if (base.len == 0) return path;
+    if (path.len == 0) return base;
+    return allocator.print("{s}/{s}", .{ base, path });
+}
+
+fn simpleScenePath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 1024 or std.mem.indexOfAny(u8, path, ":%\\\x00\r\n") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+const ResourceLiteral = struct { type_name: []const u8, script: ?Key = null };
+const ResourceTarget = struct {
+    type_name: []const u8,
+    script: ?union(enum) { external: scene_metadata.ScriptReference, embedded: []const u8 } = null,
+};
+
+pub const Store = struct {
+    allocator: Allocator,
+    files: std.StringHashMap(File),
+    classes: std.StringHashMap(?Key),
+    autoloads: std.StringHashMap(AutoloadTarget),
+    scenes: std.StringHashMap(SceneTarget),
+    scene_origins: std.StringHashMap(std.ArrayList(SceneOrigin)),
+    scene_graphs: std.StringHashMap(?SceneNodes),
+    scene_links: std.heap.ArenaAllocator,
+    resource_uids: resource_uid.Registry,
+    resource_types: std.StringHashMap(ResourceTarget),
+    project: project_config.Config,
+    project_uri: ?[]const u8 = null,
+    reverse: std.AutoHashMap(Key, std.ArrayList(Location)),
+    scripts: std.AutoHashMap(Key, Key),
+    resource_literals: std.AutoHashMap(Key, ResourceLiteral),
+    root_uri: ?[]const u8 = null,
+    links: std.heap.ArenaAllocator,
+    queries: std.heap.ArenaAllocator,
+    revision: u64 = 0,
+    next_id: u32 = 1,
+    lookup_ready: bool = false,
+    references_ready: bool = false,
+    scene_origins_ready: bool = false,
+    parses: usize = 0,
+    link_builds: usize = 0,
+    source_units: usize = 0,
+    godot3: bool = false,
+    catalog_cache: ?std.json.Parsed(engine_api.Api) = null,
+
+    pub fn init(allocator: Allocator) Store {
+        return .{
+            .allocator = allocator,
+            .files = std.StringHashMap(File).init(allocator),
+            .classes = std.StringHashMap(?Key).init(allocator),
+            .autoloads = std.StringHashMap(AutoloadTarget).init(allocator),
+            .scenes = std.StringHashMap(SceneTarget).init(allocator),
+            .scene_origins = std.StringHashMap(std.ArrayList(SceneOrigin)).init(allocator),
+            .scene_graphs = std.StringHashMap(?SceneNodes).init(allocator),
+            .scene_links = std.heap.ArenaAllocator.init(allocator),
+            .resource_uids = resource_uid.Registry.init(allocator),
+            .resource_types = std.StringHashMap(ResourceTarget).init(allocator),
+            .project = project_config.Config.init(allocator),
+            .reverse = std.AutoHashMap(Key, std.ArrayList(Location)).init(allocator),
+            .scripts = std.AutoHashMap(Key, Key).init(allocator),
+            .resource_literals = std.AutoHashMap(Key, ResourceLiteral).init(allocator),
+            .links = std.heap.ArenaAllocator.init(allocator),
+            .queries = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Store) void {
+        if (self.catalog_cache) |catalog| catalog.deinit();
+        self.clearScenes();
+        self.clearResourceTypes();
+        var iterator = self.files.iterator();
+        while (iterator.next()) |entry| {
+            entry.value_ptr.document.arena.deinit();
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.files.deinit();
+        self.classes.deinit();
+        self.autoloads.deinit();
+        self.scenes.deinit();
+        self.scene_origins.deinit();
+        self.scene_graphs.deinit();
+        self.scene_links.deinit();
+        self.resource_uids.deinit();
+        self.resource_types.deinit();
+        self.project.deinit();
+        self.reverse.deinit();
+        self.scripts.deinit();
+        self.resource_literals.deinit();
+        if (self.root_uri) |uri| self.allocator.free(uri);
+        self.links.deinit();
+        self.queries.deinit();
+    }
+
+    pub fn setRoot(self: *Store, uri: []const u8) Allocator.Error!void {
+        const owned = try self.allocator.dupe(u8, uri);
+        if (self.root_uri) |previous| self.allocator.free(previous);
+        self.root_uri = owned;
+        self.invalidateScenes();
+        self.project.deinit();
+        self.project = project_config.Config.init(self.allocator);
+        self.clearScenes();
+        self.resource_uids.deinit();
+        self.resource_uids = resource_uid.Registry.init(self.allocator);
+        self.clearResourceTypes();
+    }
+
+    pub fn setGodot3(self: *Store, godot3: bool) void {
+        if (self.godot3 == godot3) return;
+        if (self.catalog_cache) |catalog| catalog.deinit();
+        self.catalog_cache = null;
+        self.godot3 = godot3;
+        self.invalidateScenes();
+    }
+
+    pub fn setProject(self: *Store, source: []const u8) !void {
+        const generation: project_config.Generation = if (self.godot3) .godot3 else .godot4;
+        var project = try project_config.Config.create(self.allocator, source, generation);
+        errdefer project.deinit();
+        self.invalidate();
+        self.project.deinit();
+        self.project = project;
+    }
+
+    pub fn setScene(self: *Store, uri: []const u8, source: []const u8) !void {
+        var metadata = try scene_metadata.Metadata.create(self.allocator, source);
+        defer metadata.deinit();
+        try self.setSceneMetadata(uri, metadata);
+    }
+
+    pub fn setSceneBinary(self: *Store, uri: []const u8, source: []const u8) !void {
+        var metadata = try @import("scene_binary.zig").create(self.allocator, source);
+        defer metadata.deinit();
+        try self.setSceneMetadata(uri, metadata);
+    }
+
+    fn setSceneMetadata(self: *Store, uri: []const u8, metadata: scene_metadata.Metadata) !void {
+        if (self.scenes.count() >= 8192 and !self.scenes.contains(uri)) return error.CapacityExceeded;
+        const root = self.root_uri orelse return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const retained = arena.allocator();
+        const owned_uri = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(owned_uri);
+        var target: SceneTarget = .{
+            .arena = undefined,
+            .root = try makeSceneNode(retained, root, uri, metadata.root),
+        };
+        for (metadata.packed_scenes) |subscene| {
+            const packed_uri = try embeddedUri(retained, uri, subscene.id);
+            try self.setSceneMetadata(packed_uri, .{ .arena = undefined, .root = subscene.root, .nodes = subscene.nodes });
+            try target.packed_scenes.append(retained, packed_uri);
+        }
+        for (metadata.nodes) |node| {
+            const name = node.name.?;
+            const parent = node.parent.?;
+            if (!simpleScenePath(name) or std.mem.indexOfScalar(u8, name, '/') != null) continue;
+            const root_child = std.mem.eql(u8, parent, ".");
+            if (!root_child and (!simpleScenePath(parent) or parent.len + name.len + 1 > 1024)) continue;
+            const path = if (root_child) try retained.dupe(u8, name) else try retained.print("{s}/{s}", .{ parent, name });
+            const slot = try target.nodes.getOrPut(retained, path);
+            slot.value_ptr.* = if (slot.found_existing) null else try makeSceneNode(retained, root, uri, node);
+        }
+        try self.scenes.ensureUnusedCapacity(1);
+        var embedded_sources = std.StringHashMap([]const u8).init(retained);
+        if (std.mem.indexOfScalar(u8, uri, '#') == null) {
+            for (metadata.nodes) |node| try collectEmbedded(retained, uri, &embedded_sources, node);
+            try collectEmbedded(retained, uri, &embedded_sources, metadata.root);
+            for (metadata.packed_scenes) |subscene| {
+                try collectEmbedded(retained, uri, &embedded_sources, subscene.root);
+                for (subscene.nodes) |node| try collectEmbedded(retained, uri, &embedded_sources, node);
+            }
+        }
+        try target.embedded.ensureTotalCapacity(retained, embedded_sources.count());
+        self.invalidateScenes();
+        var scripts = embedded_sources.iterator();
+        while (scripts.next()) |entry| {
+            const units = try std.unicode.utf8ToUtf16LeAlloc(retained, entry.value_ptr.*);
+            try self.putFile(self.revision, entry.key_ptr.*, units);
+            target.embedded.appendAssumeCapacity(entry.key_ptr.*);
+        }
+        try self.resource_uids.set(uri, metadata.binary_uid orelse if (metadata.uid) |uid| resource_uid.parse(uid) else null);
+        if (self.scenes.fetchRemove(uri)) |removed| {
+            var previous = removed;
+            for (previous.value.embedded.items) |prior| if (!embedded_sources.contains(prior)) self.removeFile(prior);
+            for (previous.value.packed_scenes.items) |prior| {
+                var present = false;
+                for (target.packed_scenes.items) |current| {
+                    if (std.mem.eql(u8, prior, current)) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) self.removeScene(prior);
+            }
+            self.allocator.free(previous.key);
+            previous.value.arena.deinit();
+        }
+        target.arena = arena;
+        self.scenes.putAssumeCapacity(owned_uri, target);
+    }
+
+    fn collectEmbedded(allocator: Allocator, scene: []const u8, sources: *std.StringHashMap([]const u8), node: scene_metadata.Node) Allocator.Error!void {
+        const source = node.embedded_source orelse return;
+        try sources.put(try embeddedUri(allocator, scene, node.embedded_id.?), source);
+    }
+
+    pub fn removeScene(self: *Store, uri: []const u8) void {
+        self.removeResourceUid(uri);
+        if (self.scenes.fetchRemove(uri)) |removed| {
+            var previous = removed;
+            for (previous.value.embedded.items) |script| self.removeFile(script);
+            for (previous.value.packed_scenes.items) |subscene| self.removeScene(subscene);
+            self.allocator.free(previous.key);
+            previous.value.arena.deinit();
+        }
+    }
+
+    fn clearScenes(self: *Store) void {
+        var scenes = self.scenes.iterator();
+        while (scenes.next()) |entry| {
+            for (entry.value_ptr.embedded.items) |script| self.removeFile(script);
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.arena.deinit();
+        }
+        self.scenes.clearRetainingCapacity();
+    }
+
+    pub fn setResourceUid(self: *Store, uri: []const u8, id: ?u64) !void {
+        try self.resource_uids.set(uri, id);
+        self.invalidateScenes();
+    }
+
+    pub fn setResource(self: *Store, uri: []const u8, info: scene_metadata.ResourceHeader) !void {
+        const previous = self.resource_types.getPtr(uri);
+        const key = if (previous == null) blk: {
+            if (self.resource_types.count() >= 8192) return error.CapacityExceeded;
+            try self.resource_types.ensureUnusedCapacity(1);
+            break :blk try self.allocator.dupe(u8, uri);
+        } else null;
+        errdefer if (key) |owned| self.allocator.free(owned);
+        var value: ResourceTarget = .{ .type_name = try self.allocator.dupe(u8, info.type_name) };
+        errdefer self.freeResource(value);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        var source: ?[]const u16 = null;
+        if (info.script) |script| switch (script) {
+            .external => |external| value.script = .{ .external = .{ .path = try self.allocator.dupe(u8, external.path), .uid = external.uid } },
+            .embedded => |embedded| {
+                if (std.unicode.utf8ValidateSlice(embedded.source)) {
+                    source = try std.unicode.utf8ToUtf16LeAlloc(scratch.allocator(), embedded.source);
+                    value.script = .{ .embedded = try embeddedUri(self.allocator, uri, embedded.id) };
+                }
+            },
+        };
+        try self.setResourceUid(uri, if (self.godot3) null else info.uid);
+        errdefer self.removeResource(uri);
+        if (source) |units| try self.putFile(self.revision, value.script.?.embedded, units);
+        if (previous) |slot| {
+            if (embeddedResourceUri(slot.*)) |old_uri| {
+                const new_uri = embeddedResourceUri(value);
+                if (new_uri == null or !std.mem.eql(u8, new_uri.?, old_uri)) self.removeFile(old_uri);
+            }
+            self.freeResource(slot.*);
+            slot.* = value;
+        } else {
+            self.resource_types.putAssumeCapacity(key.?, value);
+        }
+    }
+
+    pub fn removeResource(self: *Store, uri: []const u8) void {
+        self.removeResourceUid(uri);
+        if (self.resource_types.fetchRemove(uri)) |removed| {
+            if (embeddedResourceUri(removed.value)) |script_uri| self.removeFile(script_uri);
+            self.allocator.free(removed.key);
+            self.freeResource(removed.value);
+        }
+    }
+
+    fn embeddedResourceUri(info: ResourceTarget) ?[]const u8 {
+        const script = info.script orelse return null;
+        return if (script == .embedded) script.embedded else null;
+    }
+
+    fn freeResource(self: *Store, info: ResourceTarget) void {
+        self.allocator.free(info.type_name);
+        if (info.script) |script| self.allocator.free(switch (script) {
+            .external => |external| external.path,
+            .embedded => |uri| uri,
+        });
+    }
+
+    fn clearResourceTypes(self: *Store) void {
+        var iterator = self.resource_types.iterator();
+        while (iterator.next()) |entry| {
+            if (embeddedResourceUri(entry.value_ptr.*)) |script_uri| self.removeFile(script_uri);
+            self.allocator.free(entry.key_ptr.*);
+            self.freeResource(entry.value_ptr.*);
+        }
+        self.resource_types.clearRetainingCapacity();
+    }
+
+    pub fn removeResourceUid(self: *Store, uri: []const u8) void {
+        self.resource_uids.remove(uri);
+        self.invalidateScenes();
+    }
+
+    pub fn resolveResourceUri(self: *Store, arena: Allocator, document_uri: []const u8, literal: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, literal, "uid://")) {
+            if (self.godot3) return error.InvalidUri;
+            const id = resource_uid.parse(literal) orelse return error.InvalidUri;
+            return self.resource_uids.resolve(id) orelse error.InvalidUri;
+        }
+        const end = std.mem.indexOfScalar(u8, document_uri, '#') orelse document_uri.len;
+        return sceneResourceUri(arena, self.root_uri orelse return error.InvalidUri, document_uri[0..end], literal);
+    }
+
+    fn externalScriptUri(self: *Store, arena: Allocator, uri: []const u8, script: scene_metadata.ScriptReference) Allocator.Error!?[]const u8 {
+        const by_uid = if (self.godot3) null else if (script.uid) |id| self.resource_uids.resolve(id) else null;
+        return by_uid orelse self.resolveResourceUri(arena, uri, script.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+
+    fn resourceScript(self: *Store, arena: Allocator, uri: []const u8, info: ResourceTarget) Allocator.Error!?Key {
+        const script = info.script orelse return null;
+        const target_uri = switch (script) {
+            .external => |external| try self.externalScriptUri(arena, uri, external) orelse return null,
+            .embedded => |embedded| embedded,
+        };
+        const target = self.files.getPtr(target_uri) orelse return null;
+        _ = try self.cachedCatalog();
+        return rootClass(target);
+    }
+
+    fn cachedCatalog(self: *Store) Allocator.Error!engine_api.Api {
+        if (self.catalog_cache == null) self.catalog_cache = try engine_api.load(self.allocator, self.godot3);
+        return self.catalog_cache.?.value;
+    }
+
+    fn invalidateScenes(self: *Store) void {
+        self.resetSceneLinks();
+        self.invalidate();
+    }
+
+    fn resetSceneLinks(self: *Store) void {
+        self.scene_origins.clearRetainingCapacity();
+        self.scene_graphs.clearRetainingCapacity();
+        _ = self.scene_links.reset(.free_all);
+        self.scene_origins_ready = false;
+    }
+
+    fn invalidate(self: *Store) void {
+        self.classes.clearRetainingCapacity();
+        self.autoloads.clearRetainingCapacity();
+        self.project_uri = null;
+        self.reverse.clearRetainingCapacity();
+        self.scripts.clearRetainingCapacity();
+        self.resource_literals.clearRetainingCapacity();
+        _ = self.links.reset(.free_all);
+        _ = self.queries.reset(.free_all);
+        self.lookup_ready = false;
+        self.references_ready = false;
+    }
+
+    pub fn put(self: *Store, revision: u64, uri: []const u8, source: []const u16) IndexError!void {
+        if (revision <= self.revision) return error.RevisionMismatch;
+        try self.putFile(revision, uri, source);
+        self.revision = revision;
+    }
+
+    fn putFile(self: *Store, revision: u64, uri: []const u8, source: []const u16) IndexError!void {
+        const old = self.files.getPtr(uri);
+        const old_length = if (old) |file| file.document.source.len else 0;
+        if (source.len > 128 * 1024 * 1024 - (self.source_units - old_length)) return error.CapacityExceeded;
+        if (old == null and self.files.count() >= 8192) return error.CapacityExceeded;
+        if (old) |file| {
+            if (std.mem.eql(u16, source, file.document.source)) {
+                return;
+            }
+        }
+        var document = try documents.Document.create(self.allocator, source, revision);
+        errdefer document.arena.deinit();
+        const snapshot = try bindings.bindingSnapshot(document.arena.allocator(), &document);
+        if (old) |file| {
+            self.invalidate();
+            file.document.arena.deinit();
+            file.document = document;
+            file.snapshot = snapshot;
+        } else {
+            const owned_uri = try self.allocator.dupe(u8, uri);
+            errdefer self.allocator.free(owned_uri);
+            try self.files.put(owned_uri, .{ .id = self.next_id, .uri = owned_uri, .document = document, .snapshot = snapshot });
+            self.next_id += 1;
+            self.invalidate();
+        }
+        self.source_units = self.source_units - old_length + source.len;
+        self.parses += 1;
+    }
+
+    pub fn remove(self: *Store, revision: u64, uri: []const u8) IndexError!void {
+        if (revision <= self.revision) return error.RevisionMismatch;
+        self.removeFile(uri);
+        self.revision = revision;
+    }
+
+    fn removeFile(self: *Store, uri: []const u8) void {
+        if (self.files.fetchRemove(uri)) |removed| {
+            self.invalidate();
+            var file = removed.value;
+            self.source_units -= file.document.source.len;
+            file.document.arena.deinit();
+            self.allocator.free(removed.key);
+        }
+    }
+
+    pub fn clear(self: *Store, revision: u64) IndexError!void {
+        if (revision <= self.revision) return error.RevisionMismatch;
+        const allocator = self.allocator;
+        const root = self.root_uri;
+        const project = self.project;
+        const godot3 = self.godot3;
+        self.root_uri = null;
+        self.project = project_config.Config.init(allocator);
+        self.deinit();
+        self.* = Store.init(allocator);
+        self.root_uri = root;
+        self.project = project;
+        self.godot3 = godot3;
+        self.revision = revision;
+    }
+
+    fn fileFor(self: *Store, id: u32) ?*File {
+        var iterator = self.files.valueIterator();
+        while (iterator.next()) |file| if (file.id == id) return file;
+        return null;
+    }
+
+    fn text(file: *const File, index: usize) []const u16 {
+        const token = file.snapshot.tokens[index];
+        return file.document.source[@min(token.start, file.document.source.len)..@min(token.end, file.document.source.len)];
+    }
+
+    fn is(file: *const File, index: usize, ascii: []const u8) bool {
+        if (index >= file.snapshot.tokens.len) return false;
+        const value = text(file, index);
+        if (value.len != ascii.len) return false;
+        for (value, ascii) |unit, byte| if (unit != byte) return false;
+        return true;
+    }
+
+    fn namedClass(self: *Store, name: []const u16) ?Key {
+        return self.classes.get(std.mem.sliceAsBytes(name)) orelse null;
+    }
+
+    fn globalBinding(self: *Store, name: []const u16) ?Key {
+        const bytes = std.mem.sliceAsBytes(name);
+        if (self.autoloads.get(bytes)) |autoload| {
+            if (self.classes.contains(bytes)) return null;
+            return autoload.declaration;
+        }
+        return self.namedClass(name);
+    }
+
+    fn globalOwner(self: *Store, name: []const u16) ?Key {
+        const bytes = std.mem.sliceAsBytes(name);
+        if (self.autoloads.get(bytes)) |autoload| {
+            if (self.classes.contains(bytes)) return null;
+            return autoload.owner;
+        }
+        return self.namedClass(name);
+    }
+
+    fn rootClass(file: *const File) Key {
+        for (file.document.symbols) |symbol| {
+            if (symbol.parent == null and std.mem.eql(u8, symbol.kind, "class_name"))
+                return .{ .file = file.id, .offset = symbol.name_offset };
+        }
+        return .{ .file = file.id, .offset = std.math.maxInt(usize) };
+    }
+
+    fn findDeclaration(declarations: []const parser.Declaration, offset: usize) ?parser.Declaration {
+        for (declarations) |declaration| {
+            if (declaration.name_offset == offset) return declaration;
+            if (declaration.kind == .class and declaration.range.start.offset <= offset and offset < declaration.range.end.offset) {
+                if (findDeclaration(declaration.declarations, offset)) |nested| return nested;
+            }
+        }
+        return null;
+    }
+
+    const ClassScope = struct { symbol: ?usize };
+    const MemberLookup = union(enum) {
+        missing,
+        ambiguous,
+        found: usize,
+    };
+
+    fn classScope(file: *const File, owner: Key) ?ClassScope {
+        if (std.meta.eql(rootClass(file), owner)) return .{ .symbol = null };
+        for (file.document.symbols, 0..) |symbol, index| {
+            if (symbol.name_offset == owner.offset and std.mem.eql(u8, symbol.kind, "class")) return .{ .symbol = index };
+        }
+        var inner: ?usize = null;
+        for (file.document.symbols, 0..) |symbol, index| {
+            if (symbol.parent == null or !std.mem.eql(u8, symbol.kind, "class")) continue;
+            if (symbol.name_offset != owner.offset) continue;
+            if (inner != null) return null;
+            inner = index;
+        }
+        if (inner) |index| return .{ .symbol = index };
+        return null;
+    }
+
+    fn directMember(file: *const File, scope: ClassScope, name: []const u16) MemberLookup {
+        var found: MemberLookup = .missing;
+        for (file.document.symbols, 0..) |symbol, index| {
+            if (symbol.parent != scope.symbol or std.mem.eql(u8, symbol.kind, "class_name")) continue;
+            if (!std.mem.eql(u16, symbol.name, name)) continue;
+            if (found == .found) return .ambiguous;
+            found = .{ .found = index };
+        }
+        return found;
+    }
+
+    fn lexicalMember(file: *const File, scope: ClassScope, name: []const u16) MemberLookup {
+        var current = scope;
+        while (true) {
+            const match = directMember(file, current, name);
+            if (match != .missing) return match;
+            const index = current.symbol orelse return .missing;
+            current = .{ .symbol = file.document.symbols[index].parent };
+        }
+    }
+
+    fn enclosingClass(file: *const File, offset: usize) Key {
+        var result = rootClass(file);
+        var result_start: usize = 0;
+        var result_end: usize = std.math.maxInt(usize);
+        for (file.document.symbols) |symbol| {
+            if (!std.mem.eql(u8, symbol.kind, "class") or symbol.range.start.offset > offset or offset >= symbol.range.end.offset) continue;
+            const start = symbol.range.start.offset;
+            const end = symbol.range.end.offset;
+            if (start > result_start or (start == result_start and end < result_end)) {
+                result = .{ .file = file.id, .offset = symbol.name_offset };
+                result_start = start;
+                result_end = end;
+            }
+        }
+        return result;
+    }
+
+    fn nestedClassChain(self: *Store, initial: Key, chain: *std.mem.SplitIterator(u16, .scalar)) ?Key {
+        const file = self.fileFor(initial.file) orelse return null;
+        var owner = initial;
+        while (chain.next()) |part| {
+            const scope = classScope(file, owner) orelse return null;
+            const match = directMember(file, scope, part);
+            if (match != .found) return null;
+            const symbol = file.document.symbols[match.found];
+            if (!std.mem.eql(u8, symbol.kind, "class")) return null;
+            owner = .{ .file = file.id, .offset = symbol.name_offset };
+        }
+        return owner;
+    }
+
+    fn baseSpec(file: *const File, scope: ClassScope) ?struct { name: []const u16, start: usize } {
+        if (scope.symbol) |index| {
+            const symbol = file.document.symbols[index];
+            const declaration = findDeclaration(file.document.parsed.script.declarations, symbol.name_offset) orelse return null;
+            return .{ .name = declaration.extends_name orelse return null, .start = symbol.name_offset };
+        }
+        for (file.document.parsed.script.declarations) |declaration| {
+            if (declaration.kind == .extends) return .{ .name = declaration.name orelse return null, .start = declaration.range.start.offset };
+        }
+        return null;
+    }
+
+    fn baseClass(self: *Store, file: *const File, scope: ClassScope) ?Key {
+        const spec = baseSpec(file, scope) orelse return null;
+        if (spec.name.len == 0) return null;
+        if (spec.name[0] == '"' or spec.name[0] == '\'') {
+            for (file.snapshot.tokens) |token| {
+                if (token.start <= spec.start) continue;
+                if (token.kind == .newline) break;
+                if (token.kind != .string) continue;
+                const base = self.scripts.get(.{ .file = file.id, .offset = token.start }) orelse return null;
+                const path_len = token.end - token.start;
+                if (spec.name.len == path_len) return base;
+                if (spec.name.len < path_len or spec.name[path_len] != '.') return null;
+                var chain = std.mem.splitScalar(u16, spec.name[path_len + 1 ..], '.');
+                return self.nestedClassChain(base, &chain);
+            }
+            return null;
+        }
+        var chain = std.mem.splitScalar(u16, spec.name, '.');
+        const first = chain.next() orelse return null;
+        const match = lexicalMember(file, scope, first);
+        if (match != .missing) {
+            if (match != .found or scope.symbol == match.found) return null;
+            const base = file.document.symbols[match.found];
+            if (!std.mem.eql(u8, base.kind, "class")) return null;
+            return self.nestedClassChain(.{ .file = file.id, .offset = base.name_offset }, &chain);
+        }
+        if (self.namedClass(first)) |base| return self.nestedClassChain(base, &chain);
+        return null;
+    }
+
+    fn member(self: *Store, owner: Key, name: []const u16, depth: usize) ?Key {
+        if (depth >= 32) return null;
+        const file = self.fileFor(owner.file) orelse return null;
+        const scope = classScope(file, owner) orelse return null;
+        switch (directMember(file, scope, name)) {
+            .ambiguous => return null,
+            .found => |index| return .{ .file = file.id, .offset = file.document.symbols[index].name_offset },
+            .missing => {},
+        }
+        return self.member(self.baseClass(file, scope) orelse return null, name, depth + 1);
+    }
+
+    fn resolve(self: *Store, file: *const File, index: usize) ?Key {
+        const token = file.snapshot.tokens[index];
+        if (token.kind != .identifier) return null;
+        if (receiver_expression.isNodePathSegment(file.document.source, file.snapshot.tokens, index)) return null;
+        if (index > 0 and is(file, index - 1, ".")) {
+            if (self.memberOwner(file, index - 1)) |owner| return self.member(owner, text(file, index), 0);
+            if (!self.godot3 and index >= 2 and is(file, index - 2, "super")) return null;
+        }
+        if (file.snapshot.declarations[index]) |offset| return .{ .file = file.id, .offset = offset };
+        if (index > 0 and is(file, index - 1, ".")) return null;
+        if (self.globalBinding(text(file, index))) |key| return key;
+        const scope = classScope(file, enclosingClass(file, token.start)) orelse return null;
+        return self.member(self.baseClass(file, scope) orelse return null, text(file, index), 0);
+    }
+
+    fn memberOwner(self: *Store, file: *const File, dot: usize) ?Key {
+        const tree = receiver_expression.endingAt(file.document.source, file.snapshot.tokens, dot) orelse return null;
+        return (self.expressionValue(file, &tree, tree.root, null, 0) orelse return null).script;
+    }
+
+    fn returnTypeToken(file: *const File, declaration: parser.Declaration) ?usize {
+        _ = declaration.return_type orelse return null;
+        const offset = declaration.name_offset orelse return null;
+        for (file.snapshot.tokens, 0..) |token, index| {
+            if (token.start <= offset or token.start >= declaration.range.end.offset) continue;
+            if (!is(file, index, "->") or index + 1 >= file.snapshot.tokens.len) continue;
+            const annotation = typeAnnotation(file, index + 1) orelse return null;
+            return if (is(file, annotation.end, ":")) index + 1 else null;
+        }
+        return null;
+    }
+
+    fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32) return null;
+        const body = declaration.body_range orelse return null;
+        const flow = control_flow.analyze(.{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
+        if (!flow.always_returns or flow.count == 0) return null;
+        var inferred: ?Value = null;
+        for (flow.returns[0..flow.count]) |index| {
+            const tree = receiver_expression.initializer(file.document.source, file.snapshot.tokens, index + 1) orelse return null;
+            const value = self.expressionValue(file, &tree, tree.root, api, depth + 1) orelse return null;
+            if (inferred) |previous| {
+                if (!std.meta.eql(previous, value)) return null;
+            } else {
+                inferred = value;
+            }
+        }
+        return inferred;
+    }
+
+    fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32) return null;
+        const file = self.fileFor(target.file) orelse return null;
+        const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
+        if (called) {
+            if (declaration.kind != .function) return null;
+            if (returnTypeToken(file, declaration)) |return_type| return self.annotationValue(file, return_type, api, depth + 1);
+            return self.inferredFunctionValue(file, declaration, api, depth + 1);
+        }
+        if (declaration.kind == .class) return self.valueForScript(target, api, depth + 1);
+        if (declaration.kind != .variable and declaration.kind != .constant) return null;
+        for (file.snapshot.tokens, 0..) |token, index| {
+            if (token.start == target.offset) return self.valueReceiver(file, index, api, depth + 1);
+        }
+        return null;
+    }
+
+    pub fn completions(self: *Store, uri: []const u8, offset: usize) IndexError![]const bindings.Completion {
+        const file = self.files.getPtr(uri) orelse return error.MissingDocument;
+        if (offset > file.document.source.len) return error.InvalidEdit;
+        try self.ensureLookup();
+        _ = self.queries.reset(.free_all);
+        var owner: ?Key = null;
+        var member_access = false;
+        for (file.snapshot.tokens, 0..) |token, index| {
+            if (is(file, index, ".") and token.end == offset) {
+                member_access = true;
+                owner = self.memberOwner(file, index);
+                break;
+            }
+            if (token.kind == .identifier and token.start <= offset and offset <= token.end and index > 0 and is(file, index - 1, ".")) {
+                member_access = true;
+                owner = self.memberOwner(file, index - 1);
+                break;
+            }
+        }
+        var results: std.ArrayList(bindings.Completion) = .empty;
+        var seen = std.StringHashMap(void).init(self.queries.allocator());
+        if (!member_access) {
+            var iterator = self.classes.iterator();
+            while (iterator.next()) |entry| {
+                if (self.autoloads.contains(entry.key_ptr.*)) continue;
+                const key = entry.value_ptr.* orelse continue;
+                const declaring = self.fileFor(key.file).?;
+                for (declaring.document.symbols) |symbol| {
+                    if (symbol.name_offset == key.offset) try results.append(self.queries.allocator(), .{ .name = symbol.name, .detail = symbol.detail, .kind = symbol.kind, .declaration_offset = symbol.name_offset, .declaration_uri = declaring.uri });
+                }
+            }
+            var autoloads = self.autoloads.iterator();
+            while (autoloads.next()) |entry| {
+                if (self.classes.contains(entry.key_ptr.*)) continue;
+                const autoload = self.project.autoloads[entry.value_ptr.declaration.offset];
+                try results.append(self.queries.allocator(), .{ .name = autoload.name, .detail = autoload.detail, .kind = "constant" });
+            }
+            owner = self.baseClass(file, classScope(file, enclosingClass(file, offset)) orelse return results.items);
+        }
+        var depth: usize = 0;
+        while (owner) |key| : (depth += 1) {
+            if (depth >= 32) break;
+            const declaring = self.fileFor(key.file) orelse break;
+            const scope = classScope(declaring, key) orelse break;
+            for (declaring.document.symbols) |symbol| {
+                if (symbol.parent != scope.symbol or std.mem.eql(u8, symbol.kind, "class_name")) continue;
+                const name = std.mem.sliceAsBytes(symbol.name);
+                if (seen.contains(name)) continue;
+                try seen.put(name, {});
+                try results.append(self.queries.allocator(), .{ .name = symbol.name, .detail = symbol.detail, .kind = symbol.kind, .declaration_offset = symbol.name_offset, .declaration_uri = declaring.uri });
+            }
+            owner = self.baseClass(declaring, scope);
+        }
+        return results.items;
+    }
+
+    fn location(file: *const File, index: usize) Location {
+        const token = file.snapshot.tokens[index];
+        return .{ .uri = file.uri, .range = .{
+            .start = .{ .offset = token.start, .line = token.line, .character = token.character },
+            .end = .{ .offset = token.end, .line = token.line, .character = token.character + token.end - token.start },
+        } };
+    }
+
+    fn ensureLookup(self: *Store) Allocator.Error!void {
+        if (self.lookup_ready) return;
+        errdefer self.invalidate();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        var iterator = self.files.valueIterator();
+        while (iterator.next()) |file| {
+            if (self.root_uri != null) {
+                for (file.snapshot.tokens, 0..) |token, index| {
+                    if (token.kind != .string or token.end > file.document.source.len or token.end <= token.start + 2) continue;
+                    const literal = file.document.source[token.start..token.end];
+                    if ((literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) continue;
+                    if (std.mem.indexOfAny(u16, literal, &.{ '\\', '\r', '\n' }) != null) continue;
+                    _ = scratch.reset(.retain_capacity);
+                    var value = std.unicode.utf16LeToUtf8Alloc(scratch.allocator(), literal[1 .. literal.len - 1]) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        continue;
+                    };
+                    const standalone_call = index >= 2 and is(file, index - 1, "(") and is(file, index + 1, ")") and
+                        (index == 2 or !is(file, index - 3, "."));
+                    const runtime_load = standalone_call and is(file, index - 2, "load") and file.snapshot.declarations[index - 2] == null;
+                    if (runtime_load and !std.mem.startsWith(u8, value, "res://") and !std.mem.startsWith(u8, value, "uid://")) {
+                        value = try scratch.allocator().print("res://{s}", .{value});
+                    }
+                    const uri = self.resolveResourceUri(scratch.allocator(), file.uri, value) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        continue;
+                    };
+                    const key: Key = .{ .file = file.id, .offset = token.start };
+                    if (self.files.getPtr(uri)) |target| {
+                        try self.scripts.put(key, rootClass(target));
+                    } else if (standalone_call and (runtime_load or is(file, index - 2, "preload"))) {
+                        const info = self.resource_types.get(uri) orelse if (self.scenes.contains(uri)) ResourceTarget{ .type_name = "PackedScene" } else continue;
+                        const script = try self.resourceScript(scratch.allocator(), uri, info);
+                        try self.resource_literals.put(key, .{ .type_name = info.type_name, .script = script });
+                    }
+                }
+            }
+            for (file.document.symbols) |symbol| {
+                if (symbol.parent != null or !std.mem.eql(u8, symbol.kind, "class_name")) continue;
+                const entry = try self.classes.getOrPut(std.mem.sliceAsBytes(symbol.name));
+                entry.value_ptr.* = if (entry.found_existing) null else .{ .file = file.id, .offset = symbol.name_offset };
+            }
+        }
+        try self.ensureSceneOrigins();
+        if (self.root_uri) |root| {
+            const path = workspace_io.filePath(self.links.allocator(), root) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (path) |root_path| {
+                self.project_uri = try workspace_io.fileUri(self.links.allocator(), try std.fs.path.join(self.links.allocator(), &.{ root_path, "project.godot" }));
+                for (self.project.autoloads, 0..) |autoload, entry_index| {
+                    if (!autoload.singleton or (!std.mem.startsWith(u8, autoload.path, "res://") and !std.mem.startsWith(u8, autoload.path, "uid://"))) continue;
+                    const uri = self.resolveResourceUri(self.links.allocator(), self.project_uri.?, autoload.path) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        continue;
+                    };
+                    const target = self.files.getPtr(uri);
+                    var owner: ?Key = if (target) |script| rootClass(script) else null;
+                    const scene = if (self.scene_graphs.get(uri) orelse null) |graph| graph.get("") orelse null else null;
+                    if (owner == null) if (scene) |node| if (self.sceneScript(node)) |script| {
+                        owner = rootClass(script);
+                    };
+                    try self.autoloads.put(std.mem.sliceAsBytes(autoload.name), .{
+                        .declaration = .{ .file = 0, .offset = entry_index },
+                        .owner = owner,
+                        .native_type = if (scene) |node| node.native_type else null,
+                    });
+                }
+            }
+        }
+        self.lookup_ready = true;
+    }
+
+    fn ensureReferences(self: *Store) Allocator.Error!void {
+        if (self.references_ready) return;
+        try self.ensureLookup();
+        errdefer self.invalidate();
+        var iterator = self.files.valueIterator();
+        while (iterator.next()) |file| {
+            for (0..file.snapshot.tokens.len) |index| {
+                const target = self.resolve(file, index) orelse continue;
+                const entry = try self.reverse.getOrPut(target);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(self.links.allocator(), location(file, index));
+            }
+        }
+        self.references_ready = true;
+        self.link_builds += 1;
+    }
+
+    fn sceneUri(self: *Store, uid: ?u64, fallback: ?[]const u8) ?[]const u8 {
+        if (!self.godot3) if (uid) |id| if (self.resource_uids.resolve(id)) |uri| return uri;
+        return fallback;
+    }
+
+    fn sceneScript(self: *Store, node: SceneNode) ?*const File {
+        return self.files.getPtr(self.sceneUri(node.script_uid, node.script_uri) orelse return null);
+    }
+
+    fn ensureSceneOrigins(self: *Store) Allocator.Error!void {
+        if (self.scene_origins_ready) return;
+        errdefer self.resetSceneLinks();
+        var scenes = self.scenes.iterator();
+        while (scenes.next()) |scene| {
+            const uri = scene.key_ptr.*;
+            if (std.mem.indexOfScalar(u8, uri, '#') != null) continue;
+            const graph = (try self.sceneGraph(uri, 0)) orelse continue;
+            var nodes = graph.iterator();
+            while (nodes.next()) |entry| {
+                if (entry.value_ptr.*) |node| try self.recordSceneOrigin(uri, entry.key_ptr.*, node);
+            }
+        }
+        self.scene_origins_ready = true;
+    }
+
+    fn recordSceneOrigin(self: *Store, uri: []const u8, path: []const u8, node: SceneNode) Allocator.Error!void {
+        const script_uri = self.sceneUri(node.script_uid, node.script_uri) orelse return;
+        const slot = try self.scene_origins.getOrPut(script_uri);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.scene_links.allocator(), .{ .scene = uri, .path = path });
+    }
+
+    fn sceneGraph(self: *Store, uri: []const u8, depth: usize) Allocator.Error!?SceneNodes {
+        if (self.scene_graphs.get(uri)) |graph| return graph;
+        if (depth >= 32) return null;
+        const scene = self.scenes.getPtr(uri) orelse return null;
+        try self.scene_graphs.put(uri, null);
+        var graph: SceneNodes = .empty;
+        try self.expandSceneNode(&graph, .{ .path = "", .node = scene.root, .depth = depth });
+        var nodes = scene.nodes.iterator();
+        while (nodes.next()) |entry| {
+            const path = entry.key_ptr.*;
+            const node = entry.value_ptr.* orelse continue;
+            if (node.base_uri != null or node.base_uid != null) try self.copySceneBranch(&graph, path, node, depth);
+        }
+        nodes = scene.nodes.iterator();
+        while (nodes.next()) |entry| {
+            const path = entry.key_ptr.*;
+            if (entry.value_ptr.*) |node| {
+                try self.overlaySceneNode(&graph, path, node);
+            } else if (graph.count() < 8193 or graph.contains(path)) try graph.put(self.scene_links.allocator(), path, null);
+        }
+        self.scene_graphs.getPtr(uri).?.* = graph;
+        return graph;
+    }
+
+    fn expandSceneNode(self: *Store, graph: *SceneNodes, input: struct { path: []const u8, node: SceneNode, depth: usize }) Allocator.Error!void {
+        try self.copySceneBranch(graph, input.path, input.node, input.depth);
+        try self.overlaySceneNode(graph, input.path, input.node);
+    }
+
+    fn copySceneBranch(self: *Store, graph: *SceneNodes, path: []const u8, node: SceneNode, depth: usize) Allocator.Error!void {
+        const uri = self.sceneUri(node.base_uid, node.base_uri) orelse return;
+        const base = (try self.sceneGraph(uri, depth + 1)) orelse return;
+        const arena = self.scene_links.allocator();
+        var children = base.iterator();
+        while (children.next()) |entry| {
+            const child_path = entry.key_ptr.*;
+            if (child_path.len + path.len > 1023) continue;
+            if (graph.count() >= 8193) return;
+            var child = entry.value_ptr.*;
+            if (child) |*value| if (value.owner) |owner| {
+                value.owner = try sceneJoin(arena, path, owner);
+            };
+            try graph.put(arena, try sceneJoin(arena, path, child_path), child);
+        }
+    }
+
+    fn overlaySceneNode(self: *Store, graph: *SceneNodes, path: []const u8, node: SceneNode) Allocator.Error!void {
+        if (graph.count() >= 8193 and !graph.contains(path)) return;
+        var effective = node;
+        const previous = graph.get(path) orelse null;
+        if (previous) |prior| {
+            if (!node.overrides_script) {
+                effective.script_uri = prior.script_uri;
+                effective.script_uid = prior.script_uid;
+            }
+            effective.native_type = node.native_type orelse prior.native_type;
+            effective.owner = node.owner orelse prior.owner;
+            effective.unique_in_owner = node.unique_in_owner orelse prior.unique_in_owner;
+        }
+        if (path.len != 0 and effective.owner == null) effective.owner = "";
+        try graph.put(self.scene_links.allocator(), path, effective);
+    }
+
+    fn sceneUnique(graph: SceneNodes, owner: []const u8, name: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        var nodes = graph.iterator();
+        while (nodes.next()) |entry| {
+            const node = entry.value_ptr.* orelse continue;
+            if (node.unique_in_owner != true or !std.mem.eql(u8, node.owner orelse continue, owner)) continue;
+            const path = entry.key_ptr.*;
+            if (!std.mem.eql(u8, sceneName(path), name)) continue;
+            if (found != null) return null;
+            found = path;
+        }
+        return found;
+    }
+
+    fn sceneName(path: []const u8) []const u8 {
+        return if (std.mem.lastIndexOfScalar(u8, path, '/')) |end| path[end + 1 ..] else path;
+    }
+
+    fn sceneParent(path: []const u8) []const u8 {
+        return if (std.mem.lastIndexOfScalar(u8, path, '/')) |end| path[0..end] else "";
+    }
+
+    fn followScenePath(graph: SceneNodes, from: []const u8, path: []const u8, buffer: *[1024]u8) ?[]const u8 {
+        if (path.len == 0 or path[0] == '/' or std.mem.indexOfAny(u8, path, ":\\\x00\r\n") != null) return null;
+        @memcpy(buffer[0..from.len], from);
+        var current = from.len;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            const current_path = buffer[0..current];
+            if (std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) {
+                if (current == 0) return null;
+                current = sceneParent(current_path).len;
+            } else if (part[0] == '%') {
+                const node = (graph.get(current_path) orelse return null) orelse return null;
+                const found = sceneUnique(graph, current_path, part[1..]) orelse if (node.owner) |owner| sceneUnique(graph, owner, part[1..]) orelse return null else return null;
+                @memcpy(buffer[0..found.len], found);
+                current = found.len;
+            } else {
+                const separator: usize = if (current > 0) 1 else 0;
+                if (part.len > buffer.len - current -| separator) return null;
+                if (separator != 0) buffer[current] = '/';
+                current += separator;
+                @memcpy(buffer[current..][0..part.len], part);
+                current += part.len;
+            }
+            const reached = (graph.get(buffer[0..current]) orelse null) orelse return null;
+            if (reached.instance and reached.base_uri == null and reached.base_uid == null) return null;
+        }
+        return buffer[0..current];
+    }
+
+    fn scenePathValue(self: *Store, file: *const File, start: usize, units: []const u16, api: ?engine_api.Api) ?Value {
+        if (!std.meta.eql(enclosingClass(file, start), rootClass(file))) return null;
+        if (units.len == 0 or units.len > 1024) return null;
+        const autoload_prefix = std.unicode.utf8ToUtf16LeStringLiteral("/root/");
+        if (std.mem.startsWith(u16, units, autoload_prefix)) {
+            const autoload = self.autoloads.get(std.mem.sliceAsBytes(units[autoload_prefix.len..])) orelse return null;
+            var value = if (autoload.owner) |owner| self.valueForScript(owner, api, 0) else Value{};
+            if (api) |catalog| {
+                if (autoload.native_type) |name| if (engine_api.findClass(catalog, name)) |class| {
+                    value.native = class.name;
+                };
+            }
+            return value;
+        }
+        const origins = self.scene_origins.get(file.uri) orelse return null;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const allocator = scratch.allocator();
+        const dynamic = self.analyzeDynamicScene(allocator, file, start) catch return null;
+        var utf8: [3 * 1024]u8 = undefined;
+        const path = utf8[0 .. std.unicode.utf16LeToUtf8(&utf8, units) catch return null];
+        var buffer: [1024]u8 = undefined;
+        var common: ?Value = null;
+        for (origins.items) |origin| {
+            const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return null;
+            const graph = (self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api) catch return null) orelse {
+                if (!dynamic.touched and dynamic.complete) return null;
+                common = .{ .native = "Node" };
+                continue;
+            };
+            const target = followScenePath(graph, origin.path, path, &buffer) orelse {
+                if (!dynamic.touched and dynamic.complete) return null;
+                common = .{ .native = "Node" };
+                continue;
+            };
+            const node = (graph.get(target) orelse null) orelse {
+                if (!dynamic.touched and dynamic.complete) return null;
+                common = .{ .native = "Node" };
+                continue;
+            };
+            const native = if (api) |catalog| if (node.native_type) |name| engine_api.findClass(catalog, name) else null else null;
+            const value: Value = .{ .script = if (self.sceneScript(node)) |script| rootClass(script) else null, .native = if (native) |class| class.name else null };
+            if (common) |previous| {
+                common = .{
+                    .script = if (std.meta.eql(previous.script, value.script)) previous.script else null,
+                    .native = if (optionalTextEqual(previous.native, value.native)) previous.native else if ((std.mem.eql(u8, previous.native orelse "", "Node") or std.mem.eql(u8, value.native orelse "", "Node"))) "Node" else null,
+                };
+            } else common = value;
+        }
+        return common;
+    }
+
+    const DynamicSceneScope = struct {
+        store: *Store,
+        file: *const File,
+
+        fn helper(context: *const anyopaque, call: usize) ?usize {
+            const scope: *const DynamicSceneScope = @ptrCast(@alignCast(context));
+            const file = scope.file;
+            const name = text(file, call);
+            const member_index = switch (directMember(file, .{ .symbol = null }, name)) {
+                .found => |index| index,
+                else => return null,
+            };
+            const symbol = file.document.symbols[member_index];
+            if (!std.mem.eql(u8, symbol.kind, "function")) return null;
+            const target = scope.store.resolve(file, call) orelse return null;
+            if (target.file != file.id or target.offset != symbol.name_offset) return null;
+            for (file.snapshot.tokens, 0..) |token, index| {
+                if (token.start != target.offset) continue;
+                if (index == 0 or !is(file, index - 1, "func")) return null;
+                if (index >= 2 and file.snapshot.tokens[index - 2].line == token.line) return null;
+                return index - 1;
+            }
+            return null;
+        }
+    };
+
+    fn analyzeDynamicScene(self: *Store, allocator: Allocator, file: *const File, offset: usize) Allocator.Error!scene_dynamic.Analysis {
+        const scope = DynamicSceneScope{ .store = self, .file = file };
+        return scene_dynamic.analyze(allocator, file.document.source, file.snapshot.tokens, offset, .{ .context = &scope, .find = DynamicSceneScope.helper });
+    }
+
+    /// Resolves `preload("res://child.tscn").instantiate()` (Godot 4) or
+    /// `.instance()` (Godot 3) to the instantiated scene root. Static
+    /// `load("res://child.tscn")` is accepted the same way; computed paths stay
+    /// unproven.
+    fn sceneConstructorValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, base: receiver_expression.Node, catalog: ?engine_api.Api) Allocator.Error!?Value {
+        if (base.value != .call) return null;
+        if ((!is(file, base.start, "preload") and !is(file, base.start, "load")) or base.end != base.start + 4 or tree.nodes[base.value.call].value != .name or self.resolve(file, base.start) != null) return null;
+        const token = file.snapshot.tokens[base.start + 2];
+        if (token.kind != .string or token.end <= token.start + 2 or token.end > file.document.source.len) return null;
+        const literal = file.document.source[token.start..token.end];
+        if ((literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
+        if (std.mem.indexOfAny(u16, literal, &.{ '\\', '\r', '\n' }) != null) return null;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const allocator = scratch.allocator();
+        var buffer: [1024]u8 = undefined;
+        if (literal.len - 2 > buffer.len) return null;
+        const path = buffer[0 .. std.unicode.utf16LeToUtf8(&buffer, literal[1 .. literal.len - 1]) catch return null];
+        const uri = self.resolveResourceUri(allocator, file.uri, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const graph = (try self.sceneGraph(uri, 0)) orelse return null;
+        const node = (graph.get("") orelse null) orelse return null;
+        if (self.sceneScript(node)) |script| return self.valueForScript(rootClass(script), catalog, 1);
+        const native = node.native_type orelse return null;
+        const class = engine_api.findClass(catalog orelse return null, native) orelse return null;
+        return .{ .native = class.name };
+    }
+
+    fn dynamicSceneConstructor(self: *Store, file: *const File, bounds: receiver_expression.Bounds, catalog: engine_api.Api) Allocator.Error!?Value {
+        const tree = receiver_expression.between(file.document.source, file.snapshot.tokens, bounds) orelse return null;
+        const root = tree.nodes[tree.root].value;
+        if (root != .call) return null;
+        const callee = tree.nodes[root.call].value;
+        if (callee != .member) return null;
+        const constructs_script = is(file, callee.member.name, "new");
+        const scene_method = if (self.godot3) "instance" else "instantiate";
+        if (!constructs_script and !is(file, callee.member.name, scene_method)) return null;
+        const base = tree.nodes[callee.member.base];
+        if (!constructs_script) return self.sceneConstructorValue(file, &tree, base, catalog);
+        const value = switch (base.value) {
+            .name, .member => value: {
+                if (is(file, base.start, "self") or is(file, base.start, "super")) return null;
+                if (typeNameEnd(file, base.start, base.end) != base.end) return null;
+                break :value self.resolveTypeName(file, base.start, base.end, catalog, 1) orelse return null;
+            },
+            .call => |index| value: {
+                if (!is(file, base.start, "preload") or base.end != base.start + 4 or tree.nodes[index].value != .name or self.resolve(file, base.start) != null) return null;
+                const owner = self.scripts.get(.{ .file = file.id, .offset = file.snapshot.tokens[base.start + 2].start }) orelse return null;
+                break :value self.valueForScript(owner, catalog, 1);
+            },
+            else => return null,
+        };
+        if (value.script) |script| {
+            const declaring = self.fileFor(script.file) orelse return null;
+            if (!std.meta.eql(script, rootClass(declaring))) return null;
+            if (self.member(script, text(file, callee.member.name), 0) != null) return null;
+        }
+        return value;
+    }
+
+    fn dynamicSceneGraph(self: *Store, allocator: Allocator, file: *const File, origin: SceneOrigin, base: SceneNodes, analysis: scene_dynamic.Analysis, api: ?engine_api.Api) Allocator.Error!?SceneNodes {
+        if (analysis.count == 0 and !analysis.touched) return base;
+        if (!analysis.complete) return null;
+        const catalog = api orelse try self.cachedCatalog();
+        for (analysis.calls[0..analysis.call_count]) |call| {
+            if (self.resolve(file, call) != null or self.member(rootClass(file), text(file, call), 0) != null) return null;
+        }
+        var graph = base;
+        if (analysis.touched) graph = try base.clone(allocator);
+        for (analysis.nodes[0..analysis.count]) |node| {
+            const relative = node.path orelse continue;
+            // `var parent = $Path` aliases an existing scene node; it only
+            // supplies the parent path for `parent.add_child(child)`.
+            if (node.path_alias) continue;
+            const path = std.unicode.utf16LeToUtf8Alloc(allocator, relative) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            var buffer: [1024]u8 = undefined;
+            const absolute = (try dynamicScenePath(allocator, graph, origin, path, self.godot3, &buffer)) orelse return null;
+            if (absolute.len > 1023 or graph.contains(absolute)) return null;
+            const value = (try self.dynamicSceneConstructor(file, node.initializer orelse return null, catalog)) orelse return null;
+            if (value.script) |script| {
+                if (node.calls_set_name and self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("set_name"), 0) != null) return null;
+            }
+            const annotation = if (node.annotation) |bounds| self.resolveTypeName(file, bounds.start, bounds.end, catalog, 0) orelse return null else null;
+            if (annotation) |expected| {
+                if (expected.script != null and !std.meta.eql(expected.script, value.script)) return null;
+            }
+            const expected_native = if (annotation) |expected| expected.native orelse return null else "Node";
+            var class = engine_api.findClass(catalog, value.native orelse return null) orelse return null;
+            var depth: usize = 0;
+            var matches_annotation = std.mem.eql(u8, expected_native, "Node");
+            while (!std.mem.eql(u8, class.name, "Node")) {
+                matches_annotation = matches_annotation or std.mem.eql(u8, class.name, expected_native);
+                depth += 1;
+                if (depth >= 32) return null;
+                class = engine_api.findClass(catalog, class.inherits) orelse return null;
+            }
+            while (!matches_annotation and class.inherits.len != 0) {
+                depth += 1;
+                if (depth >= 32) return null;
+                class = engine_api.findClass(catalog, class.inherits) orelse return null;
+                matches_annotation = std.mem.eql(u8, class.name, expected_native);
+            }
+            if (!matches_annotation) return null;
+            try graph.put(allocator, absolute, .{
+                .script_uri = if (value.script) |script| (self.fileFor(script.file) orelse return null).uri else null,
+                .script_uid = null,
+                .native_type = value.native,
+                .instance = false,
+                .base_uri = null,
+                .base_uid = null,
+                .overrides_script = true,
+                .owner = null,
+                .unique_in_owner = false,
+            });
+        }
+        return graph;
+    }
+
+    /// Resolves the parent part of a dynamically added node path so that
+    /// aliases such as `$Child`, `%Unique` or `$"../Inherited"` are expanded
+    /// against the scene before the new node name is appended.
+    fn dynamicScenePath(allocator: Allocator, graph: SceneNodes, origin: SceneOrigin, path: []const u8, godot3: bool, buffer: *[1024]u8) Allocator.Error!?[]const u8 {
+        if (godot3 and std.mem.indexOfScalar(u8, path, '%') != null) return null;
+        if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| {
+            // A path such as `$Child/NewNode` expands its parent against the
+            // scene. When the parent cannot be followed statically, the path is
+            // still a plain relative path whose leading segments may name
+            // dynamically attached nodes, so keep it relative to the origin.
+            if (followScenePath(graph, origin.path, path[0..index], buffer)) |parent| {
+                if (parent.len == 0) return path[index + 1 ..];
+                return try allocator.print("{s}/{s}", .{ parent, path[index + 1 ..] });
+            }
+            return try sceneJoin(allocator, origin.path, path);
+        }
+        if (path.len != 0 and (path[0] == '%' or std.mem.startsWith(u8, path, "../") or std.mem.startsWith(u8, path, "./") or std.mem.eql(u8, path, "..") or std.mem.eql(u8, path, "."))) {
+            return followScenePath(graph, origin.path, path, buffer) orelse null;
+        }
+        return try sceneJoin(allocator, origin.path, path);
+    }
+
+    fn optionalTextEqual(left: ?[]const u8, right: ?[]const u8) bool {
+        return if (left) |name| std.mem.eql(u8, name, right orelse return false) else right == null;
+    }
+
+    const PathItem = struct { label: []const u8, text: []const u8 };
+    pub const PathCompletion = struct {
+        start: usize,
+        end: usize,
+        items: []const PathItem,
+    };
+
+    const PathContext = struct { start: usize, end: usize, unique: bool = false, quote: ?u16 = null };
+
+    fn pathContext(self: *Store, file: *const File, offset: usize) ?PathContext {
+        const source = file.document.source;
+        const tokens = file.snapshot.tokens;
+        if (offset > source.len) return null;
+        for (tokens, 0..) |token, index| {
+            if (token.kind != .string or offset <= token.start or offset > @min(token.end, source.len)) continue;
+            if (token.start + 2 < source.len and source[token.start + 1] == source[token.start] and source[token.start + 2] == source[token.start]) return null;
+            var before = index;
+            const quote = source[token.start];
+            var context = PathContext{ .start = token.start + 1, .end = @min(token.end, source.len), .quote = quote };
+            if (context.end > context.start and source[context.end - 1] == quote) context.end -= 1;
+            if (offset > context.end or std.mem.indexOfAny(u16, source[context.start..offset], &.{ '\\', '\n', '\r' }) != null) return null;
+            if (token.start > 0 and source[token.start - 1] == '$') return context;
+            if (before > 0 and is(file, before - 1, "%") and tokens[before - 1].end == token.start) {
+                if (!self.godot3) {
+                    if (!pathUnary(file, before - 1)) return null;
+                    context.unique = true;
+                    return context;
+                }
+            }
+            if (before > 0 and tokens[before - 1].end == token.start and (is(file, before - 1, "^") or is(file, before - 1, "@"))) {
+                if (!is(file, before - 1, if (self.godot3) "@" else "^")) return null;
+                before -= 1;
+            }
+            if (before < 2 or !is(file, before - 1, "(")) return null;
+            const name = before - 2;
+            if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
+            if (self.resolve(file, name) != null) return null;
+            if (name > 0 and is(file, name - 1, ".") and (name < 2 or !is(file, name - 2, "self"))) return null;
+            return context;
+        }
+        var start = offset;
+        while (start > 0) {
+            const unit = source[start - 1];
+            if (unit == '$' or unit == '%') break;
+            if (unit == '.') {
+                const before = if (start >= 2) source[start - 2] else 0;
+                const after = if (start < source.len) source[start] else 0;
+                if (before != '.' and after != '.') return null;
+            }
+            if (unit < 0x80 and !std.ascii.isAlphanumeric(@intCast(unit)) and unit != '_' and unit != '/' and unit != '.') return null;
+            start -= 1;
+        }
+        if (start == 0) return null;
+        const unique = source[start - 1] == '%';
+        if (unique) {
+            if (self.godot3) return null;
+            for (tokens, 0..) |token, index| if (token.start == start - 1 and !pathUnary(file, index)) return null;
+        }
+        var end = offset;
+        while (end < source.len) : (end += 1) {
+            const unit = source[end];
+            if (unit < 0x80 and !std.ascii.isAlphanumeric(@intCast(unit)) and unit != '_' and unit != '/') break;
+        }
+        return .{ .start = start, .end = end, .unique = unique };
+    }
+
+    fn pathUnary(file: *const File, index: usize) bool {
+        if (index == 0) return true;
+        const previous = file.snapshot.tokens[index - 1];
+        if (previous.kind == .newline) return true;
+        inline for (.{ "=", ":=", "(", "[", ",", ":", "return" }) |operator| if (is(file, index - 1, operator)) return true;
+        return false;
+    }
+
+    fn relativeScenePath(allocator: Allocator, from: []const u8, to: []const u8) Allocator.Error![]const u8 {
+        var base = from;
+        var prefix: std.ArrayList(u8) = .empty;
+        while (base.len != 0 and !std.mem.eql(u8, base, to) and !(std.mem.startsWith(u8, to, base) and to.len > base.len and to[base.len] == '/')) {
+            try prefix.appendSlice(allocator, "../");
+            base = sceneParent(base);
+        }
+        const suffix = if (base.len == 0) to else if (base.len == to.len) "" else to[base.len + 1 ..];
+        try prefix.appendSlice(allocator, suffix);
+        if (prefix.items.len == 0) return ".";
+        return std.mem.trimEnd(u8, prefix.items, "/");
+    }
+
+    pub fn scenePathCompletions(self: *Store, allocator: Allocator, uri: []const u8, offset: usize, api: ?engine_api.Api) Allocator.Error!?PathCompletion {
+        try self.ensureLookup();
+        const file = self.files.getPtr(uri) orelse return null;
+        const context = self.pathContext(file, offset) orelse return null;
+        var items: std.ArrayList(PathItem) = .empty;
+        var result = PathCompletion{ .start = context.start, .end = context.end, .items = &.{} };
+        const origins = self.scene_origins.get(uri) orelse return result;
+        if (origins.items.len == 0 or !std.meta.eql(enclosingClass(file, offset), rootClass(file))) return result;
+        const prefix = std.unicode.utf16LeToUtf8Alloc(allocator, file.document.source[context.start..offset]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return result,
+        };
+        const origin = origins.items[0];
+        const dynamic = try self.analyzeDynamicScene(allocator, file, offset);
+        const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return result;
+        const graph = (try self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api)) orelse return result;
+        var candidates = std.StringHashMap(void).init(allocator);
+        var nodes = graph.iterator();
+        while (nodes.next()) |entry| {
+            const node = entry.value_ptr.* orelse continue;
+            if (!context.unique) try candidates.put(try relativeScenePath(allocator, origin.path, entry.key_ptr.*), {});
+            if (node.unique_in_owner == true) {
+                const name = sceneName(entry.key_ptr.*);
+                try candidates.put(if (context.unique) name else try allocator.print("%{s}", .{name}), {});
+            }
+        }
+        var paths = candidates.keyIterator();
+        while (paths.next()) |candidate| {
+            if (!std.mem.startsWith(u8, candidate.*, prefix)) continue;
+            const path = if (context.unique) try allocator.print("%{s}", .{candidate.*}) else candidate.*;
+            var valid = true;
+            for (origins.items) |attachment| {
+                const attached_base = (self.scene_graphs.get(attachment.scene) orelse null) orelse {
+                    valid = false;
+                    break;
+                };
+                const attached_graph = (try self.dynamicSceneGraph(allocator, file, attachment, attached_base, dynamic, api)) orelse {
+                    valid = false;
+                    break;
+                };
+                var buffer: [1024]u8 = undefined;
+                if (followScenePath(attached_graph, attachment.path, path, &buffer) == null) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+            var inserted = candidate.*;
+            if (context.quote) |quote| {
+                var escaped: std.ArrayList(u8) = .empty;
+                for (inserted) |byte| {
+                    if (byte == quote or byte == '\\') try escaped.append(allocator, '\\');
+                    try escaped.append(allocator, byte);
+                }
+                inserted = escaped.items;
+            } else {
+                var needs_quote = inserted.len == 0;
+                for (inserted) |byte| if (byte < 0x80 and !std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "_/.", byte) == null) {
+                    needs_quote = true;
+                };
+                if (needs_quote) inserted = try std.json.Stringify.valueAlloc(allocator, inserted, .{});
+            }
+            try items.append(allocator, .{ .label = candidate.*, .text = inserted });
+        }
+        std.mem.sort(PathItem, items.items, {}, struct {
+            fn less(_: void, left: PathItem, right: PathItem) bool {
+                return std.mem.lessThan(u8, left.label, right.label);
+            }
+        }.less);
+        result.items = items.items;
+        return result;
+    }
+
+    fn quotedScenePath(literal: []const u16) ?[]const u16 {
+        if (literal.len < 3 or (literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
+        const path = literal[1 .. literal.len - 1];
+        if (std.mem.indexOfAny(u16, path, &.{ '\\', '\n', '\r', literal[0] }) != null) return null;
+        return path;
+    }
+
+    fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) ?Value {
+        if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
+        var argument = name + 2;
+        const tokens = file.snapshot.tokens;
+        const argument_start = argument;
+        if (end == argument + 3) {
+            if (!is(file, argument, if (self.godot3) "@" else "^") or tokens[argument].end != tokens[argument + 1].start) return null;
+            argument += 1;
+        }
+        if (end != argument + 2 or tokens[argument].kind != .string) return null;
+        const source = file.document.source;
+        if (!is(file, name + 1, "(") or !is(file, end - 1, ")")) return null;
+        for (source[tokens[name + 1].end..tokens[argument_start].start]) |unit| if (unit != ' ' and unit != '\t') return null;
+        for (source[tokens[argument].end..tokens[end - 1].start]) |unit| if (unit != ' ' and unit != '\t') return null;
+        const literal = text(file, argument);
+        const value = self.scenePathValue(file, tokens[name].start, quotedScenePath(literal) orelse return null, api) orelse return null;
+        return if (value.script != null or value.native != null) value else null;
+    }
+
+    fn nativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) ?[]const u8 {
+        if (depth >= 32) return null;
+        const file = self.fileFor(owner.file) orelse return null;
+        const scope = classScope(file, owner) orelse return null;
+        const spec = baseSpec(file, scope) orelse return if (std.mem.startsWith(u8, api.version, "3.")) "Reference" else "RefCounted";
+        if (self.baseClass(file, scope)) |base| return self.nativeBase(base, api, depth + 1);
+        const key = std.mem.sliceAsBytes(spec.name);
+        if (self.classes.contains(key) or self.autoloads.contains(key)) return null;
+        if (spec.name.len > 0 and (spec.name[0] == '"' or spec.name[0] == '\'')) return null;
+        for (api.classes) |class| if (equalName(spec.name, class.name)) return class.name;
+        return null;
+    }
+
+    fn equalName(name: []const u16, ascii: []const u8) bool {
+        if (name.len != ascii.len) return false;
+        for (name, ascii) |unit, byte| if (unit != byte) return false;
+        return true;
+    }
+
+    const TypeReference = union(enum) {
+        annotation: struct { file: u32, index: usize },
+        catalog: []const u8,
+    };
+
+    const Value = struct {
+        native: ?[]const u8 = null,
+        script: ?Key = null,
+        element: ?TypeReference = null,
+        literal: ?struct { file: u32, bounds: receiver_expression.Bounds } = null,
+    };
+
+    fn valueForScript(self: *Store, owner: Key, api: ?engine_api.Api, depth: usize) Value {
+        return .{ .script = owner, .native = if (api) |catalog| self.nativeBase(owner, catalog, depth + 1) else null };
+    }
+
+    fn valueForResource(self: *Store, literal: ResourceLiteral, api: ?engine_api.Api, depth: usize) ?Value {
+        if (literal.script) |script| {
+            const catalog = api orelse self.catalog_cache.?.value;
+            if (self.nativeBase(script, catalog, depth + 1)) |base| {
+                var ancestor = literal.type_name;
+                var matches_base = false;
+                var is_resource = false;
+                for (0..32) |_| {
+                    const class = engine_api.findClass(catalog, ancestor) orelse break;
+                    matches_base = matches_base or std.mem.eql(u8, class.name, base);
+                    is_resource = is_resource or std.mem.eql(u8, class.name, "Resource");
+                    if (matches_base and is_resource) {
+                        return .{ .script = script, .native = literal.type_name };
+                    }
+                    ancestor = class.inherits;
+                }
+            }
+        }
+        return catalogValue(literal.type_name, api orelse return null);
+    }
+
+    fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32 or index >= file.snapshot.tokens.len) return null;
+        if (file.snapshot.declarations[index]) |offset| {
+            const target: Key = .{ .file = file.id, .offset = offset };
+            if (classScope(file, target) != null) return self.valueForScript(target, api, depth + 1);
+            for (file.snapshot.tokens, 0..) |token, declaration_index| {
+                if (token.start != offset) continue;
+                if (is(file, declaration_index + 1, ":")) {
+                    return self.annotationValue(file, declaration_index + 2, api, depth + 1);
+                }
+                if (!is(file, declaration_index + 1, "=") and !is(file, declaration_index + 1, ":=")) return null;
+                const value_start = declaration_index + 2;
+                const tree = receiver_expression.initializer(file.document.source, file.snapshot.tokens, value_start) orelse return null;
+                return self.expressionValue(file, &tree, tree.root, api, depth + 1);
+            }
+            return null;
+        }
+        const scope_owner = enclosingClass(file, file.snapshot.tokens[index].start);
+        if (is(file, index, "self")) return self.valueForScript(scope_owner, api, depth + 1);
+        if (!self.godot3 and is(file, index, "super")) {
+            if (self.baseClass(file, classScope(file, scope_owner) orelse return null)) |base| return self.valueForScript(base, api, depth + 1);
+            const catalog = api orelse return null;
+            return .{ .native = self.nativeBase(scope_owner, catalog, depth + 1) orelse return null };
+        }
+        const name = text(file, index);
+        const key = std.mem.sliceAsBytes(name);
+        if (scopeBaseMember(self, file, scope_owner, name)) |target| return self.scriptMemberValue(target, false, api, depth + 1);
+        if (self.globalOwner(name)) |owner| return self.valueForScript(owner, api, depth + 1);
+        if (self.classes.contains(key)) return null;
+        const catalog = api orelse return null;
+        if (self.autoloads.get(key)) |autoload| {
+            const native_type = autoload.native_type orelse return null;
+            return if (engine_api.findClass(catalog, native_type)) |class| .{ .native = class.name } else null;
+        }
+        if (equalName(name, "Variant")) return null;
+        for (catalog.classes) |class| if (equalName(name, class.name)) return .{ .native = class.name };
+        return null;
+    }
+
+    fn scopeBaseMember(self: *Store, file: *const File, owner: Key, name: []const u16) ?Key {
+        const scope = classScope(file, owner) orelse return null;
+        return self.member(self.baseClass(file, scope) orelse return null, name, 0);
+    }
+
+    fn simpleTypeValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32 or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
+        const name = text(file, index);
+        const binding: ?Key = if (file.snapshot.declarations[index]) |offset|
+            .{ .file = file.id, .offset = offset }
+        else
+            self.member(enclosingClass(file, file.snapshot.tokens[index].start), name, 0) orelse
+                self.member(rootClass(file), name, 0);
+        if (binding) |target| {
+            const declaring = self.fileFor(target.file) orelse return null;
+            if (classScope(declaring, target) != null) return self.valueForScript(target, api, depth + 1);
+            for (declaring.snapshot.tokens, 0..) |token, declaration_index| {
+                if (token.start != target.offset) continue;
+                if (declaration_index == 0 or !is(declaring, declaration_index - 1, "const")) return null;
+                if (!is(declaring, declaration_index + 1, "=") and !is(declaring, declaration_index + 1, ":=")) return null;
+                const start = declaration_index + 2;
+                const tree = receiver_expression.initializer(declaring.document.source, declaring.snapshot.tokens, start) orelse return null;
+                switch (tree.nodes[tree.root].value) {
+                    .name => |alias| return self.simpleTypeValue(declaring, alias, api, depth + 1),
+                    .member => return self.typeNameValue(declaring, start, api, depth + 1),
+                    .call => |callee| {
+                        if (tree.nodes[callee].value != .name or !is(declaring, tree.nodes[callee].value.name, "preload") or tree.nodes[tree.root].end != start + 4) return null;
+                        const owner = self.scripts.get(.{ .file = declaring.id, .offset = declaring.snapshot.tokens[start + 2].start }) orelse return null;
+                        return self.valueForScript(owner, api, depth + 1);
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+        const key = std.mem.sliceAsBytes(name);
+        if (self.autoloads.contains(key)) return null;
+        if (self.namedClass(name)) |owner| return self.valueForScript(owner, api, depth + 1);
+        if (self.classes.contains(key) or equalName(name, "Variant")) return null;
+        const catalog = api orelse return null;
+        for (catalog.classes) |class| if (equalName(name, class.name)) return .{ .native = class.name };
+        return null;
+    }
+
+    fn typeNameEnd(file: *const File, start: usize, limit: usize) ?usize {
+        if (start >= limit or file.snapshot.tokens[start].kind != .identifier) return null;
+        var end = start + 1;
+        while (end < limit and is(file, end, ".")) : (end += 2) {
+            if (end + 1 >= limit or file.snapshot.tokens[end + 1].kind != .identifier) return null;
+        }
+        return end;
+    }
+
+    fn typeNameValue(self: *Store, file: *const File, start: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        const end = typeNameEnd(file, start, file.snapshot.tokens.len) orelse return null;
+        return self.resolveTypeName(file, start, end, api, depth);
+    }
+
+    fn resolveTypeName(self: *Store, file: *const File, start: usize, end: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        var value = self.simpleTypeValue(file, start, api, depth) orelse return null;
+        var index = start + 2;
+        while (index < end) : (index += 2) {
+            const target = self.member(value.script orelse return null, text(file, index), 0) orelse return null;
+            const declaring = self.fileFor(target.file) orelse return null;
+            if (classScope(declaring, target) == null) return null;
+            value = self.valueForScript(target, api, depth + 1);
+        }
+        return value;
+    }
+
+    const TypeAnnotation = struct { end: usize, element: ?usize = null };
+
+    fn typeAnnotation(file: *const File, start: usize) ?TypeAnnotation {
+        const limit = file.snapshot.tokens.len;
+        var end = typeNameEnd(file, start, limit) orelse return null;
+        var element: ?usize = null;
+        if (is(file, end, "[")) {
+            if (end != start + 1 or (!is(file, start, "Array") and !is(file, start, "Dictionary"))) return null;
+            element = end + 1;
+            end = typeNameEnd(file, end + 1, limit) orelse return null;
+            if (is(file, start, "Dictionary")) {
+                if (!is(file, end, ",")) return null;
+                element = end + 1;
+                end = typeNameEnd(file, end + 1, limit) orelse return null;
+            }
+            if (!is(file, end, "]")) return null;
+            end += 1;
+        }
+        if (end >= file.snapshot.tokens.len) return null;
+        const kind = file.snapshot.tokens[end].kind;
+        if (kind != .newline and kind != .eof and !is(file, end, "=") and !is(file, end, ":=") and !is(file, end, ":") and !is(file, end, ",") and !is(file, end, ")") and !is(file, end, ";")) return null;
+        return .{ .end = end, .element = element };
+    }
+
+    fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32) return null;
+        const annotation = typeAnnotation(file, index) orelse return null;
+        if (annotation.element) |element| {
+            const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
+            if (godot3) return null;
+            return .{ .native = if (is(file, index, "Array")) "Array" else "Dictionary", .element = .{ .annotation = .{ .file = file.id, .index = element } } };
+        }
+        return self.typeNameValue(file, index, api, depth + 1);
+    }
+
+    fn catalogValue(name: []const u8, api: engine_api.Api) ?Value {
+        if (std.mem.eql(u8, name, "Variant")) return null;
+        if (!std.mem.startsWith(u8, api.version, "3.") and std.mem.endsWith(u8, name, "[]")) {
+            const element = name[0 .. name.len - 2];
+            if (engine_api.findClass(api, element) == null) return null;
+            return .{ .native = "Array", .element = .{ .catalog = element } };
+        }
+        const class = engine_api.findClass(api, name) orelse return null;
+        return .{ .native = class.name };
+    }
+
+    fn memberValue(self: *Store, base: Value, name: []const u16, called: bool, api: ?engine_api.Api, recursion: usize) ?Value {
+        if (!called and base.literal != null) {
+            if (self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
+        }
+        if (called) if (self.genericArrayMember(base, name, api)) |value| return value;
+        if (base.script) |script| if (self.member(script, name, 0)) |target| return self.scriptMemberValue(target, called, api, recursion + 1);
+        const catalog = api orelse return null;
+        var current = base.native orelse return null;
+        var depth: usize = 0;
+        while (depth < 128) : (depth += 1) {
+            const class = engine_api.findClass(catalog, current) orelse return null;
+            for (class.members) |entry| {
+                if (!equalName(name, entry.name)) continue;
+                if (called != std.mem.eql(u8, entry.kind, "function")) return null;
+                const result = (if (called) entry.returnType else entry.type) orelse return null;
+                return catalogValue(result, catalog);
+            }
+            current = class.inherits;
+        }
+        return null;
+    }
+
+    fn genericArrayMember(self: *Store, base: Value, name: []const u16, api: ?engine_api.Api) ?Value {
+        const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
+        if (godot3) return null;
+        const element = base.element orelse return null;
+        if (base.native == null or !std.mem.eql(u8, base.native.?, "Array")) return null;
+        inline for (.{ "back", "front", "get", "max", "min", "pick_random", "pop_at", "pop_back", "pop_front" }) |method| {
+            if (std.mem.eql(u16, name, std.unicode.utf8ToUtf16LeStringLiteral(method))) {
+                return switch (element) {
+                    .annotation => |reference| self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, 0),
+                    .catalog => |type_name| catalogValue(type_name, api orelse return null),
+                };
+            }
+        }
+        return null;
+    }
+
+    fn literalValue(file: *const File, index: usize, api: engine_api.Api) ?Value {
+        if (is(file, index, "true") or is(file, index, "false")) return catalogValue("bool", api);
+        const token = file.snapshot.tokens[index];
+        const value = text(file, index);
+        if (token.kind == .string) {
+            if (value.len < 2 or token.end > file.document.source.len) return null;
+            var flavor: []const u8 = "String";
+            if (token.start > 0) {
+                const preceding = file.document.source[token.start - 1];
+                const godot3 = std.mem.startsWith(u8, api.version, "3.");
+                switch (preceding) {
+                    '^' => {
+                        if (godot3) return null;
+                        flavor = "NodePath";
+                    },
+                    '&' => {
+                        if (godot3) return null;
+                        flavor = "StringName";
+                    },
+                    '@' => {
+                        if (!godot3) return null;
+                        flavor = "NodePath";
+                    },
+                    'r' => if (godot3) return null,
+                    else => {},
+                }
+            }
+            const quote = value[0];
+            const delimiter: usize = if (value.len >= 3 and value[1] == quote and value[2] == quote) 3 else 1;
+            var cursor = delimiter;
+            while (cursor < value.len) : (cursor += 1) {
+                if (value[cursor] == '\\') {
+                    cursor += 1;
+                    continue;
+                }
+                if (value[cursor] != quote) continue;
+                if (delimiter == 3 and (cursor + 3 > value.len or value[cursor + 1] != quote or value[cursor + 2] != quote)) continue;
+                return if (cursor + delimiter == value.len) catalogValue(flavor, api) else null;
+            }
+            return null;
+        }
+        if (token.kind != .number or value.len == 0) return null;
+        const kind = container_literal.numberKind(value, std.mem.startsWith(u8, api.version, "3.")) orelse return null;
+        return catalogValue(if (kind == .float) "float" else "int", api);
+    }
+
+    fn nativeOperand(operand: ?Value) ?[]const u8 {
+        const value = operand orelse return null;
+        return if (value.script == null) value.native else null;
+    }
+
+    fn equalityOperand(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: engine_api.Api, depth: usize) ?[]const u8 {
+        var index = node_index;
+        while (tree.nodes[index].value == .group) index = tree.nodes[index].value.group;
+        const expression = tree.nodes[index].value;
+        if (expression == .literal and is(file, expression.literal, "null")) return "Nil";
+        const value = self.expressionValue(file, tree, node_index, api, depth) orelse return null;
+        if (value.script != null) return "Object";
+        const name = value.native orelse return null;
+        if (engine_api.builtinType(api, name) != null) return name;
+        var base = name;
+        for (0..128) |_| {
+            if (std.mem.eql(u8, base, "Object")) return "Object";
+            base = (engine_api.findClass(api, base) orelse break).inherits;
+            if (base.len == 0) break;
+        }
+        return null;
+    }
+
+    const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
+
+    fn literalMember(self: *Store, base: Value, access: LiteralAccess) ?Value {
+        if (access.depth >= 32) return null;
+        const literal = base.literal orelse return null;
+        const file = self.fileFor(literal.file) orelse return null;
+        const tree = receiver_expression.between(file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
+        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (access.api) |api| std.mem.startsWith(u8, api.version, "3.") else false };
+        const index = contents.select(tree.root, access.key) orelse return null;
+        return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
+    }
+
+    fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+        if (depth >= 32) return null;
+        switch (tree.nodes[node_index].value) {
+            .name => |index| return self.valueReceiver(file, index, api, depth + 1),
+            .literal => |index| return literalValue(file, index, api orelse return null),
+            .node_path => |bounds| {
+                if (bounds.end > file.document.source.len) return null;
+                const raw = file.document.source[bounds.start..bounds.end];
+                if (raw[0] == '%') {
+                    if (self.godot3) return null;
+                    if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
+                        const unique = quotedScenePath(raw[1..]) orelse return null;
+                        var path: [1024]u16 = undefined;
+                        if (unique.len >= path.len) return null;
+                        path[0] = '%';
+                        @memcpy(path[1 .. unique.len + 1], unique);
+                        return self.scenePathValue(file, bounds.start, path[0 .. unique.len + 1], api);
+                    }
+                }
+                const path = if (raw[0] == '"' or raw[0] == '\'') quotedScenePath(raw) orelse return null else raw;
+                return self.scenePathValue(file, bounds.start, path, api);
+            },
+            .unary => |operation| {
+                const value = self.expressionValue(file, tree, operation.operand, api, depth + 1) orelse return null;
+                if (value.script != null) return null;
+                const catalog = api orelse return null;
+                const name = scalar_expression.unary(.{ .source = file.document.source, .tokens = file.snapshot.tokens }, .{ .index = operation.operator, .operand = value.native orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
+                return catalogValue(name, catalog);
+            },
+            .binary => |operation| {
+                const catalog = api orelse return null;
+                const context: scalar_expression.Context = .{ .source = file.document.source, .tokens = file.snapshot.tokens };
+                const equal = scalar_expression.isEquality(context, operation.operator);
+                const left = if (equal)
+                    self.equalityOperand(file, tree, operation.left, catalog, depth + 1)
+                else
+                    nativeOperand(self.expressionValue(file, tree, operation.left, catalog, depth + 1));
+                const right = if (equal)
+                    self.equalityOperand(file, tree, operation.right, catalog, depth + 1)
+                else
+                    nativeOperand(self.expressionValue(file, tree, operation.right, catalog, depth + 1));
+                const name = scalar_expression.binary(context, .{ .index = operation.operator, .left = left orelse return null, .right = right orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
+                return catalogValue(name, catalog);
+            },
+            .conditional => |operation| {
+                const left = self.expressionValue(file, tree, operation.when_true, api, depth + 1) orelse return null;
+                const right = self.expressionValue(file, tree, operation.when_false, api, depth + 1) orelse return null;
+                return if (std.meta.eql(left, right)) left else null;
+            },
+            .cast => |cast| {
+                const annotation = typeAnnotation(file, cast.target) orelse return null;
+                if (annotation.end != tree.nodes[node_index].end) return null;
+                return self.annotationValue(file, cast.target, api, depth + 1);
+            },
+            .group => |value| return self.expressionValue(file, tree, value, api, depth + 1),
+            .container => |value| return .{ .native = if (value.kind == .array) "Array" else "Dictionary", .literal = .{ .file = file.id, .bounds = .{ .start = tree.nodes[node_index].start, .end = tree.nodes[node_index].end } } },
+            .subscript => |access| {
+                const value = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
+                if (value.literal != null) {
+                    const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false };
+                    return self.literalMember(value, .{ .key = contents.key(access.index) orelse return null, .api = api, .depth = depth + 1 });
+                }
+                if (value.element) |element| {
+                    return switch (element) {
+                        .annotation => |reference| self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
+                        .catalog => |name| catalogValue(name, api orelse return null),
+                    };
+                }
+                if (value.script != null) return null;
+                const catalog = api orelse return null;
+                if (engine_api.subscriptElement(catalog, value.native orelse return null)) |element| return catalogValue(element, catalog);
+                const element = engine_api.packedArrayElement(catalog, value.native orelse return null) orelse return null;
+                return catalogValue(element, catalog);
+            },
+            .member => |access| {
+                const base = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
+                return self.memberValue(base, text(file, access.name), false, api, depth + 1);
+            },
+            .call => |callee| switch (tree.nodes[callee].value) {
+                .member => |access| {
+                    const base_node = tree.nodes[access.base];
+                    const scene_method = if (self.godot3) "instance" else "instantiate";
+                    if (is(file, access.name, scene_method) and base_node.value == .call) {
+                        if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |value| return value;
+                    }
+                    const base = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
+                    if (tree.nodes[access.base].value == .name and is(file, tree.nodes[access.base].value.name, "self")) {
+                        if (base.script) |script| {
+                            if (self.member(script, text(file, access.name), 0) == null) {
+                                if (self.sceneCallValue(file, access.name, tree.nodes[node_index].end, api)) |value| return value;
+                            }
+                        }
+                    }
+                    if (is(file, access.name, "new")) {
+                        if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
+                        return if (base.element == null) base else null;
+                    }
+                    return self.memberValue(base, text(file, access.name), true, api, depth + 1);
+                },
+                .name => |index| {
+                    const script = enclosingClass(file, file.snapshot.tokens[index].start);
+                    if (self.member(script, text(file, index), 0)) |target| {
+                        if (file.snapshot.declarations[index]) |binding| if (target.file != file.id or binding != target.offset) return null;
+                        return self.scriptMemberValue(target, true, api, depth + 1);
+                    }
+                    if (file.snapshot.declarations[index] != null) return null;
+                    if ((is(file, index, "preload") or is(file, index, "load")) and tree.nodes[node_index].end == index + 4) {
+                        const literal_index = index + 2;
+                        const key: Key = .{ .file = file.id, .offset = file.snapshot.tokens[literal_index].start };
+                        if (self.scripts.get(key)) |target| {
+                            return self.valueForScript(target, api, depth + 1);
+                        }
+                        if (self.resource_literals.get(key)) |resource| return self.valueForResource(resource, api, depth + 1);
+                    }
+                    if (self.classes.contains(std.mem.sliceAsBytes(text(file, index))) or self.autoloads.contains(std.mem.sliceAsBytes(text(file, index)))) return null;
+                    if (self.sceneCallValue(file, index, tree.nodes[node_index].end, api)) |value| return value;
+                    if (api) |catalog| {
+                        for (catalog.classes) |class| {
+                            if (!equalName(text(file, index), class.name)) continue;
+                            if (engine_api.builtinType(catalog, class.name) != null) {
+                                if (!self.constructorAccepts(file, tree, node_index, class, catalog, depth + 1)) return null;
+                                return .{ .native = class.name };
+                            }
+                            return null;
+                        }
+                        for ([_][]const u8{ "@GDScript", "@GlobalScope" }) |owner| {
+                            const class = engine_api.findClass(catalog, owner) orelse continue;
+                            for (class.members) |entry| {
+                                if (!equalName(text(file, index), entry.name) or !std.mem.eql(u8, entry.kind, "function")) continue;
+                                return catalogValue(entry.returnType orelse return null, catalog);
+                            }
+                        }
+                    }
+                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), true, api, depth + 1);
+                },
+                else => return null,
+            },
+        }
+    }
+
+    /// Bounded, conservative constructor check. It only rejects an argument list
+    /// when every argument has a known type and no official constructor overload
+    /// accepts it, mirroring the GDScript parser's own overload matching.
+    fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) bool {
+        if (depth >= 32) return true;
+        const call = tree.nodes[node_index];
+        const callee = call.value.call;
+        const open = tree.nodes[callee].end;
+        if (open >= call.end or !is(file, open, "(") or !is(file, call.end - 1, ")")) return true;
+        const explicit = class.constructors orelse blk: {
+            var legacy: [64]engine_api.Member = undefined;
+            var count: usize = 0;
+            for (class.members) |entry| {
+                if (!std.mem.eql(u8, entry.name, class.name)) continue;
+                if (!std.mem.eql(u8, entry.kind, "function")) continue;
+                if (count == legacy.len) break :blk null;
+                legacy[count] = entry;
+                count += 1;
+            }
+            break :blk if (count == 0) null else legacy[0..count];
+        };
+        var arguments: [16][]const u8 = undefined;
+        var count: usize = 0;
+        var all_known = true;
+        var cursor = open + 1;
+        const last = call.end - 1;
+        while (true) {
+            while (cursor < last and file.snapshot.tokens[cursor].kind == .newline) cursor += 1;
+            if (cursor >= last) break;
+            var end = cursor;
+            var nesting: usize = 0;
+            while (end < last) : (end += 1) {
+                if (is(file, end, "(") or is(file, end, "[") or is(file, end, "{")) nesting += 1;
+                if (is(file, end, ")") or is(file, end, "]") or is(file, end, "}")) {
+                    if (nesting == 0) return true;
+                    nesting -= 1;
+                }
+                if (nesting == 0 and is(file, end, ",")) break;
+            }
+            if (end < last and !is(file, end, ",")) return true;
+            if (count == arguments.len) return true;
+            arguments[count] = self.argumentType(file, cursor, end, api, depth + 1) orelse "";
+            all_known = all_known and arguments[count].len > 0;
+            count += 1;
+            cursor = end + 1;
+        }
+        if (!all_known) {
+            // An unknown argument type can only be rejected when no overload
+            // accepts the argument count at all.
+            if (count <= 1) return true;
+            const constructors = explicit orelse return count <= 1;
+            for (constructors) |constructor| {
+                const required = requiredCount(constructor);
+                if (count >= required and count <= constructor.parameters.len) return true;
+            }
+            return false;
+        }
+        // Every builtin type is default-constructible.
+        if (count == 0) return true;
+        const constructors = explicit orelse {
+            // Godot 3's constructor list also contains one implicit conversion
+            // constructor per convertible source type even when the type itself
+            // declares no custom constructors.
+            if (count > 1) return false;
+            if (std.mem.eql(u8, arguments[0], class.name)) return true;
+            return std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name);
+        };
+        if (count == 1) {
+            if (std.mem.eql(u8, arguments[0], class.name)) return true;
+            // Godot 3's constructor list also contains one-argument implicit conversions.
+            if (std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name)) return true;
+        }
+        for (constructors) |constructor| {
+            const required = requiredCount(constructor);
+            if (count < required or count > constructor.parameters.len) continue;
+            var matches = true;
+            for (constructor.parameters[0..count], arguments[0..count]) |parameter, argument| {
+                if (!engine_api.convertible(api, argument, parameter.type)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) return true;
+        }
+        return false;
+    }
+
+    fn requiredCount(constructor: engine_api.Member) usize {
+        var required: usize = 0;
+        for (constructor.parameters, 0..) |parameter, index| {
+            if (parameter.defaultValue == null) required = index + 1;
+        }
+        return required;
+    }
+
+    fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) ?[]const u8 {
+        if (depth >= 32 or start >= end) return null;
+        const expression = receiver_expression.between(file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
+        const value = self.expressionValue(file, &expression, expression.root, api, depth + 1) orelse return null;
+        if (value.script != null or value.native == null) return null;
+        return value.native;
+    }
+
+    pub fn nativeContext(self: *Store, uri: []const u8, offset: usize, api: engine_api.Api) IndexError!NativeContext {
+        const file = self.files.getPtr(uri) orelse return error.MissingDocument;
+        if (offset > file.document.source.len) return error.InvalidEdit;
+        try self.ensureLookup();
+        for (file.snapshot.tokens, 0..) |token, index| {
+            const dot = if (is(file, index, ".") and token.end == offset)
+                index
+            else if (token.kind == .identifier and token.start <= offset and offset <= token.end and index > 0 and is(file, index - 1, "."))
+                index - 1
+            else
+                continue;
+            const tree = receiver_expression.endingAt(file.document.source, file.snapshot.tokens, dot) orelse return .{ .member = true, .owner = null };
+            const value = self.expressionValue(file, &tree, tree.root, api, 0);
+            return .{ .member = true, .owner = if (value) |native| native.native else null };
+        }
+        return .{ .member = false, .owner = self.nativeBase(enclosingClass(file, offset), api, 0) };
+    }
+
+    pub fn query(self: *Store, revision: u64, uri: []const u8, offset: usize, definitions: bool, include_declaration: bool) IndexError!Query {
+        if (revision != self.revision) return error.RevisionMismatch;
+        const file = self.files.getPtr(uri) orelse return error.MissingDocument;
+        if (offset > file.document.source.len) return error.InvalidEdit;
+        try self.ensureLookup();
+        _ = self.queries.reset(.free_all);
+        var target: ?Key = null;
+        for (file.snapshot.tokens, 0..) |token, index| {
+            if (definitions and token.kind == .string and token.start <= offset and offset < token.end) {
+                if (self.scripts.get(.{ .file = file.id, .offset = token.start })) |script| {
+                    const declaring = self.fileFor(script.file).?;
+                    const results = try self.queries.allocator().alloc(Location, 1);
+                    var range = declaring.document.parsed.script.range;
+                    range.end = range.start;
+                    for (declaring.document.symbols) |symbol| {
+                        if (symbol.name_offset == script.offset) range = symbol.range;
+                    }
+                    results[0] = .{ .uri = declaring.uri, .range = range };
+                    return .{ .resolved = true, .locations = results };
+                }
+            }
+            if (token.kind == .identifier and token.start <= offset and offset <= token.end) {
+                target = self.resolve(file, index);
+                break;
+            }
+        }
+        const key = target orelse return .{ .resolved = false, .locations = &.{} };
+        var results: std.ArrayList(Location) = .empty;
+        if (key.file == 0) {
+            const autoload = self.project.autoloads[key.offset];
+            if (definitions) {
+                var declaration = Location{ .uri = self.project_uri.?, .range = autoload.range };
+                if (self.autoloads.get(std.mem.sliceAsBytes(autoload.name)).?.owner) |owner| {
+                    const declaring = self.fileFor(owner.file).?;
+                    declaration = .{ .uri = declaring.uri, .range = declaring.document.parsed.script.range };
+                    declaration.range.end = declaration.range.start;
+                    for (declaring.document.symbols) |symbol| {
+                        if (symbol.name_offset == owner.offset) declaration.range = symbol.range;
+                    }
+                }
+                try results.append(self.queries.allocator(), declaration);
+            } else {
+                try self.ensureReferences();
+                if (include_declaration) try results.append(self.queries.allocator(), .{ .uri = self.project_uri.?, .range = autoload.range });
+                if (self.reverse.get(key)) |occurrences| try results.appendSlice(self.queries.allocator(), occurrences.items);
+            }
+            return .{ .resolved = true, .locations = results.items, .autoload = autoload };
+        }
+        const declaring = self.fileFor(key.file).?;
+        if (definitions) {
+            for (declaring.snapshot.tokens, 0..) |token, index| {
+                if (token.start > key.offset) break;
+                if (token.start != key.offset) continue;
+                const declaration = self.resolve(declaring, index) orelse continue;
+                if (!std.meta.eql(declaration, key)) continue;
+                try results.append(self.queries.allocator(), location(declaring, index));
+            }
+            return .{ .resolved = true, .locations = results.items };
+        }
+        try self.ensureReferences();
+        if (self.reverse.get(key)) |occurrences| {
+            for (occurrences.items) |occurrence| {
+                const declaration = std.mem.eql(u8, occurrence.uri, declaring.uri) and occurrence.range.start.offset == key.offset;
+                if (!include_declaration and declaration) continue;
+                try results.append(self.queries.allocator(), occurrence);
+            }
+        }
+        std.mem.sort(Location, results.items, {}, struct {
+            fn less(_: void, left: Location, right: Location) bool {
+                const order = std.mem.order(u8, left.uri, right.uri);
+                return order == .lt or (order == .eq and left.range.start.offset < right.range.start.offset);
+            }
+        }.less);
+        return .{ .resolved = true, .locations = results.items };
+    }
+};
+
+fn expectNativeContext(store: *Store, uri: []const u8, source: []const u16, expression: []const u16, api: engine_api.Api, owner: ?[]const u8, member_access: bool) !void {
+    const offset = std.mem.indexOf(u16, source, expression).? + expression.len;
+    const context = try store.nativeContext(uri, offset, api);
+    try std.testing.expectEqual(member_access, context.member);
+    if (owner) |name| {
+        try std.testing.expectEqualStrings(name, context.owner orelse return error.TestUnexpectedResult);
+    } else try std.testing.expect(context.owner == null);
+}
+
+test "native receiver inference follows script inheritance types and shadowing in both generations" {
+    @setEvalBranchQuota(10000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        const api = catalog.value;
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+        const base_uri = try allocator.print("{s}/base.gd", .{root});
+        const derived_uri = try allocator.print("{s}/derived.gd", .{root});
+        const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+        try store.setRoot(root);
+        const native_type = if (godot3) "Spatial" else "Node3D";
+        try store.put(1, base_uri, try std.unicode.utf8ToUtf16LeAlloc(allocator, try allocator.print("class_name Base\nextends {s}\n", .{native_type})));
+        try store.put(2, derived_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Derived\nextends \"res://base.gd\"\nfunc run():\n\tself.queue_free()\n"));
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, try allocator.print("extends Derived\nconst Alias = preload(\"res://derived.gd\")\nfunc run(typed: {s}, script: Derived):\n\tvar instance = Alias.new()\n\tinstance.queue_free()\n\ttyped.queue_free()\n\tscript.queue_free()\n\tDerived.new().queue_free()\n\tself.queue_free()\n\tsuper.queue_free()\n\tqueue_free()\n\tunknown.queue_free()\nfunc shadow(Derived, Node):\n\tDerived.queue_free()\n\tNode.queue_free()\n", .{native_type}));
+        try store.put(3, caller_uri, source);
+        inline for (.{ "instance.queue_free", "typed.queue_free", "script.queue_free", "Derived.new().queue_free", "self.queue_free", "super.queue_free" }) |expression| {
+            try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), api, native_type, true);
+        }
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("\n\tqueue_free"), api, native_type, false);
+        inline for (.{ "unknown.queue_free", "Derived.queue_free", "Node.queue_free" }) |expression| {
+            try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), api, null, true);
+        }
+        try store.put(4, base_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Control\n"));
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("self.queue_free"), api, "Control", true);
+        try store.put(5, base_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Derived\n"));
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("self.queue_free"), api, null, true);
+        try store.put(6, base_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\n"));
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("self.queue_free"), api, if (godot3) "Reference" else "RefCounted", true);
+        const nested = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nclass Inner extends Resource:\n\tfunc run():\n\t\tself.inner_probe()\n\t\tinner_probe()\nclass Nested:\n\tclass Deep extends Control:\n\t\tfunc run():\n\t\t\tself.deep_probe()\nclass Derived extends Inner:\n\tfunc run():\n\t\tself.derived_probe()\nclass Plain:\n\tfunc run():\n\t\tself.plain_probe()\nclass Base extends Control:\n\tpass\nclass LocalDerived extends Base:\n\tfunc run():\n\t\tself.local_probe()\nclass Twin:\n\tpass\nclass Twin:\n\tpass\nclass Ambiguous extends Twin:\n\tfunc run():\n\t\tself.twin_probe()\nclass CycleA extends CycleB:\n\tfunc run():\n\t\tself.cycle_probe()\nclass CycleB extends CycleA:\n\tpass\nclass HolderA:\n\tclass Shared extends Control:\n\t\tfunc run():\n\t\t\tself.first_shared_probe()\nclass HolderB:\n\tclass Shared extends Node:\n\t\tfunc run():\n\t\t\tself.second_shared_probe()\nclass Same extends Control:\n\tclass Same extends Node:\n\t\tfunc run():\n\t\t\tself.nested_same_probe()\n\tfunc run():\n\t\tself.outer_same_probe()\n");
+        try store.put(7, caller_uri, nested);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.inner_probe"), api, "Resource", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("\n\t\tinner_probe"), api, "Resource", false);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.deep_probe"), api, "Control", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.derived_probe"), api, "Resource", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.plain_probe"), api, if (godot3) "Reference" else "RefCounted", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.local_probe"), api, "Control", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.twin_probe"), api, null, true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.cycle_probe"), api, null, true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.first_shared_probe"), api, "Control", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.second_shared_probe"), api, "Node", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.nested_same_probe"), api, "Node", true);
+        try expectNativeContext(&store, caller_uri, nested, std.unicode.utf8ToUtf16LeStringLiteral("self.outer_same_probe"), api, "Control", true);
+        const changed_nested = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nclass Inner extends Control:\n\tfunc run():\n\t\tself.inner_probe()\n");
+        try store.put(8, caller_uri, changed_nested);
+        try expectNativeContext(&store, caller_uri, changed_nested, std.unicode.utf8ToUtf16LeStringLiteral("self.inner_probe"), api, "Control", true);
+    }
+}
+
+test "native instance inference handles constructors and annotated variables" {
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nfunc run():\n\tvar created := Control.new()\n\tvar annotated: Control\n\tcreated.show()\n\tannotated.show()\n\tControl.new().show()\n");
+    try store.put(1, "caller", source);
+    inline for (.{ "created.show", "annotated.show", "Control.new().show" }) |expression| {
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
+    }
+}
+
+test "builtin constructor calls reject provably invalid argument lists" {
+    @setEvalBranchQuota(20000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(unknown):\n" ++
+                "\tVector2(1, 2).length()\n\tVector2().length()\n\tVector2(Vector2()).length()\n" ++
+                "\tVector2(1).length()\n\tVector2(1, 2, 3).length()\n\tVector2(\"a\").length()\n\tVector2(Vector3()).length()\n" ++
+                "\tVector2(unknown).length()\n\tVector2(unknown, 2).length()\n" ++
+                "\tColor(1, 2, 3).probe\n\tColor(1, 2, 3, 4, 5).probe\n" ++
+                "\tDictionary().size()\n\tDictionary(1).size()\n",
+        );
+        try store.put(1, "caller", source);
+        inline for (.{ "Vector2(1, 2).length", "Vector2().length", "Vector2(Vector2()).length", "Vector2(unknown).length", "Vector2(unknown, 2).length", "Color(1, 2, 3).probe", "Dictionary().size" }) |expression| {
+            errdefer std.debug.print("constructor accept case: {s}, godot3={}\n", .{ expression, godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (std.mem.startsWith(u8, expression, "Vector")) "Vector2" else if (std.mem.startsWith(u8, expression, "Color")) "Color" else "Dictionary", true);
+        }
+        inline for (.{ "Vector2(1).length", "Vector2(1, 2, 3).length", "Vector2(\"a\").length", "Vector2(Vector3()).length", "Color(1, 2, 3, 4, 5).probe", "Dictionary(1).size" }) |expression| {
+            errdefer std.debug.print("constructor reject case: {s}, godot3={}\n", .{ expression, godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+    }
+}
+
+test "native postfix inference follows method returns property chains and grouped initializers in both generations" {
+    @setEvalBranchQuota(20000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(control: Control):\n" ++
+                "\tget_tree().root.get_parent()\n" ++
+                "\tself.get_tree().root.get_parent()\n" ++
+                "\t(Node.new()).get_tree().root.get_parent()\n" ++
+                "\tget_node(nested([1], {\"path\": \"(\"})).get_parent().get_tree()\n" ++
+                "\tvar tree := get_tree()\n\ttree.root.get_parent()\n" ++
+                "\tvar root := (\n\t\tget_tree()\n\t).root\n\troot.get_parent()\n" ++
+                "\tvar children: Array[Node] = []\n\tchildren[0].get_tree()\n" ++
+                "\tvar typed: Array = []\n\ttyped[0].get_tree()\n" ++
+                "\tvar names: Dictionary = {}\n\tnames[\"key\"].get_tree()\n" ++
+                "\tvar invalid := get_tree() if condition else unknown\n\tinvalid.root\n" ++
+                "\t(get_tree() if condition else unknown).root\n" ++
+                "\tget_tree.root\n\tget_tree().root().get_parent()\n" ++
+                "\tunknown.get_tree().root\n\tget_node(\"Child\").missing.get_parent()\n" ++
+                "\tcontrol.position.length()\n\tcontrol.rect_position.length()\n" ++
+                "func shadow(get_tree):\n\tget_tree().root\n",
+        );
+        try store.put(1, "caller", source);
+        const root_type = if (godot3) "Viewport" else "Window";
+        inline for (.{ "get_tree().root.get_parent", "self.get_tree().root.get_parent", "(Node.new()).get_tree().root.get_parent", "tree.root.get_parent", "root.get_parent" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, root_type, true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("get_parent().get_tree"), catalog.value, "Node", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("children[0].get_tree"), catalog.value, if (godot3) null else "Node", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("typed[0].get_tree"), catalog.value, null, true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("names[\"key\"].get_tree"), catalog.value, null, true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("control.position"), catalog.value, "Control", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("control.rect_position"), catalog.value, "Control", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("control.position.length"), catalog.value, if (godot3) null else "Vector2", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("control.rect_position.length"), catalog.value, if (godot3) "Vector2" else null, true);
+        inline for (.{ "invalid.root", "(get_tree() if condition else unknown).root", "get_tree.root", "get_tree().root().get_parent", "unknown.get_tree().root", "missing.get_parent" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        const shadow_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("get_tree().root")).?;
+        try std.testing.expect((try store.nativeContext("caller", shadow_offset + "get_tree().root".len, catalog.value)).owner == null);
+    }
+}
+
+test "script members shadow native method return inference across workspace overlays" {
+    @setEvalBranchQuota(10000);
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    try store.put(1, "base", std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Node\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Base\nfunc run(typed: Base):\n\tself.get_tree().root\n\tget_tree().root\n\ttyped.get_tree().root\n\tvar alias := self\n\talias.get_tree().root\n\tvar invalid := Base.new() if condition else unknown\n\tinvalid.get_tree().root\n");
+    try store.put(2, "caller", source);
+    inline for (.{ "self.get_tree().root", "\n\tget_tree().root", "typed.get_tree().root", "alias.get_tree().root" }) |expression| {
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "SceneTree", true);
+    }
+    try store.put(3, "base", std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Node\nfunc get_tree():\n\treturn null\n"));
+    try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("invalid.get_tree().root"), catalog.value, null, true);
+    inline for (.{ "self.get_tree().root", "\n\tget_tree().root", "typed.get_tree().root", "alias.get_tree().root" }) |expression| {
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+    }
+}
+
+test "script return annotations and typed properties resolve in their declaring file and refresh after edits" {
+    @setEvalBranchQuota(20000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+        const base_uri = try allocator.print("{s}/base.gd", .{root});
+        const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+        const target_uri = try allocator.print("{s}/target.gd", .{root});
+        try store.setRoot(root);
+        try store.put(1, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Target\nextends Control\n"));
+        const base = std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Node\nconst Result = preload(\"res://target.gd\")\nvar target: Result\nfunc make() -> Result:\n\treturn null\nfunc inferred():\n\treturn Result.new()\nfunc consistent(flag):\n\tif flag:\n\t\treturn Result.new()\n\treturn Result.new()\nfunc mixed(flag):\n\tif flag:\n\t\treturn Result.new()\n\treturn Node.new()\nfunc scene() -> SceneTree:\n\treturn null\nfunc unknown():\n\treturn null\nfunc wrong() -> Missing:\n\treturn null\nfunc children() -> Array[Target]:\n\treturn []\n");
+        try store.put(2, base_uri, base);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Base\nfunc run(typed: Base):\n\tmake().show()\n\tself.make().show()\n\ttyped.make().show()\n\ttyped.inferred().show()\n\ttyped.consistent(true).show()\n\tvar inferred := typed.inferred()\n\tinferred.show()\n\ttyped.mixed(true).show()\n\ttyped.target.show()\n\ttyped.scene().root.get_parent()\n\tvar result := typed.make()\n\tresult.show()\n\ttyped.unknown().show()\n\ttyped.wrong().show()\n\ttyped.children().show()\nfunc shadow(make):\n\tmake().show()\n");
+        try store.put(3, caller_uri, source);
+        inline for (.{
+            "\n\tmake().show",             "self.make().show", "typed.make().show", "typed.inferred().show",
+            "typed.consistent(true).show", "inferred.show",    "typed.target.show", "result.show",
+        }) |expression| {
+            try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
+        }
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.mixed(true).show"), catalog.value, null, true);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.scene().root.get_parent"), catalog.value, if (godot3) "Viewport" else "Window", true);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.children().show"), catalog.value, if (godot3) null else "Array", true);
+        inline for (.{ "typed.unknown().show", "typed.wrong().show", "func shadow(make):\n\tmake().show" }) |expression| {
+            try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        try store.put(4, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Target\nextends Resource\n"));
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.make().show"), catalog.value, "Resource", true);
+        try store.put(5, base_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nextends Node\nfunc make():\n\treturn null\n"));
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.make().show"), catalog.value, null, true);
+        try store.put(6, base_uri, base);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.make().show"), catalog.value, "Resource", true);
+        try store.remove(7, target_uri);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.make().show"), catalog.value, null, true);
+    }
+}
+
+test "inferred script returns require coverage and ignore nested or unreachable returns" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const uri = try arena.allocator().print("{s}/factory.gd", .{root});
+        const caller = try arena.allocator().print("{s}/caller.gd", .{root});
+        const factory = std.unicode.utf8ToUtf16LeStringLiteral(
+            "class_name Factory\n" ++
+                "func partial(flag):\n    if flag:\n        return Control.new()\n" ++
+                "func exhaustive(flag):\n    if flag:\n        return Control.new()\n    else:\n        return Control.new()\n" ++
+                "func dead():\n    return Control.new()\n    return Resource.new()\n" ++
+                "func nested():\n    var callback = func():\n        return Resource.new()\n    return Control.new()\n" ++
+                "func loop_only(items):\n    for item in items:\n        return Control.new()\n" ++
+                "func after_loop(items):\n    for item in items:\n        break\n        return Resource.new()\n    return Control.new()\n" ++
+                "func mixed(flag):\n    if flag:\n        return Resource.new()\n    return Control.new()\n",
+        );
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(factory: Factory):\n" ++
+                "    factory.partial(true).show()\n    factory.exhaustive(true).show()\n" ++
+                "    factory.dead().show()\n    factory.nested().show()\n" ++
+                "    factory.loop_only([]).show()\n    factory.after_loop([]).show()\n    factory.mixed(true).show()\n",
+        );
+        try store.setRoot(root);
+        try store.put(1, uri, factory);
+        try store.put(2, caller, source);
+        inline for (.{ "factory.exhaustive(true).show", "factory.dead().show", "factory.nested().show", "factory.after_loop([]).show" }) |expression| {
+            try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
+        }
+        inline for (.{ "factory.partial(true).show", "factory.loop_only([]).show", "factory.mixed(true).show" }) |expression| {
+            try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        try store.put(3, uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nfunc exhaustive(flag):\n    if flag:\n        return Control.new()\n"));
+        try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.exhaustive(true).show"), catalog.value, null, true);
+        try store.put(4, uri, factory);
+        try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.exhaustive(true).show"), catalog.value, "Control", true);
+    }
+}
+
+test "operator and conditional expressions carry only established result types into queries" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        const uri = "file:///expressions.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func make(flag):\n    return Control.new() if flag else Control.new()\n" ++
+                "func run(flag):\n" ++
+                "    (Control.new() if flag else Control.new()).show()\n" ++
+                "    (Control.new() if flag else Node.new()).show()\n" ++
+                "    var choice := Control.new() if flag else Control.new()\n    choice.show()\n" ++
+                "    var message := 'hello' + ' world'\n    message.length()\n" ++
+                "    (1 + 2 * 3).probe\n    (1 + 2.5).probe\n    (-3).probe\n" ++
+                "    (2 / 3).probe\n    (2.0 / 3).probe\n    (2 ** 3).probe\n" ++
+                "    (1 < 2 and not false).probe\n    (1 << 2).probe\n" ++
+                "    ('value %s' % 1).length()\n    (1 + 'text').probe\n" ++
+                "    make(flag).show()\n",
+        );
+        try store.put(1, uri, source);
+        inline for (.{ "(Control.new() if flag else Control.new()).show", "choice.show", "make(flag).show" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
+        }
+        inline for (.{ "message.length", "('value %s' % 1).length" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "String", true);
+        }
+        inline for (.{ "(1 + 2 * 3).probe", "(-3).probe", "(2 / 3).probe", "(1 << 2).probe" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "int", true);
+        }
+        inline for (.{ "(1 + 2.5).probe", "(2.0 / 3).probe" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "float", true);
+        }
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(1 < 2 and not false).probe"), catalog.value, "bool", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(2 ** 3).probe"), catalog.value, if (godot3) null else "int", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(Control.new() if flag else Node.new()).show"), catalog.value, null, true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(1 + 'text').probe"), catalog.value, null, true);
+    }
+}
+
+test "workspace receivers infer booleans only for supported Variant equality pairs" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const uri = "file:///equality.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(unknown):\n" ++
+                "    ([] == []).probe\n    ({} != {}).probe\n    (1 == 2.0).probe\n" ++
+                "    (self != (null)).probe\n    (Node.new() == Control.new()).probe\n" ++
+                "    (NodePath('child') == 'child').probe\n    ('child' != StringName('child')).probe\n" ++
+                "    (PoolIntArray() == PoolIntArray()).probe\n    (PackedInt32Array() == PackedInt32Array()).probe\n" ++
+                "    (1 == 'text').probe\n    (unknown != null).probe\n",
+        );
+        try store.put(1, uri, source);
+        const cases = .{
+            .{ "([] == []).probe", true },
+            .{ "({} != {}).probe", true },
+            .{ "(1 == 2.0).probe", true },
+            .{ "(self != (null)).probe", true },
+            .{ "(Node.new() == Control.new()).probe", true },
+            .{ "(NodePath('child') == 'child').probe", godot3 },
+            .{ "('child' != StringName('child')).probe", !godot3 },
+            .{ "(PoolIntArray() == PoolIntArray()).probe", godot3 },
+            .{ "(PackedInt32Array() == PackedInt32Array()).probe", !godot3 },
+            .{ "(1 == 'text').probe", false },
+            .{ "(unknown != null).probe", false },
+        };
+        inline for (cases) |case| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (case[1]) "bool" else null, true);
+        }
+    }
+}
+
+test "compound expression results follow generation rules through cross file factories and edits" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const factory_uri = "file:///math_factory.gd";
+        const uri = "file:///math_caller.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(factory: MathFactory):\n" ++
+                "    factory.make().length()\n    var alias := factory.make()\n    alias.length()\n" ++
+                "    (Vector2(1, 2) * Transform2D()).length()\n" ++
+                "    (Vector2i(1, 2) * 0.5).length()\n" ++
+                "    (+Color()).probe\n    (-Color()).probe\n" ++
+                "    (Transform2D() + Transform2D()).probe\n    (-Transform2D()).probe\n" ++
+                "    (~1 ^ 2).probe\n    (~1.0).probe\n",
+        );
+        try store.put(1, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name MathFactory\nfunc make():\n    return Transform2D() * Vector2(1, 2)\n"));
+        try store.put(2, uri, source);
+        inline for (.{ "factory.make().length", "alias.length" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Vector2", true);
+        }
+        inline for (.{ "(Vector2(1, 2) * Transform2D()).length", "(Vector2i(1, 2) * 0.5).length" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Vector2", true);
+        }
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(+Color()).probe"), catalog.value, if (godot3) null else "Color", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(-Color()).probe"), catalog.value, "Color", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(~1 ^ 2).probe"), catalog.value, "int", true);
+        inline for (.{ "(Transform2D() + Transform2D()).probe", "(-Transform2D()).probe", "(~1.0).probe" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        try store.put(3, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name MathFactory\nfunc make():\n    return Transform2D() + Transform2D()\n"));
+        inline for (.{ "factory.make().length", "alias.length" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+    }
+}
+
+test "casts constructors utility returns and literal types share the selected generation and respect shadows" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(value):\n" ++
+                "\t(value as Control).show()\n\tvar casted := value as Control\n\tcasted.show()\n" ++
+                "\t(value as Array[Control])[0].show()\n\t(value as Dictionary[String, Control])[0].show()\n" ++
+                "\tVector2(1, 2).length()\n\tvar constructed := String(1)\n\tconstructed.length()\n" ++
+                "\tDictionary().size()\n\tNode().get_tree()\n\tStringName(\"name\").length()\n" ++
+                "\tPoolVector2Array().size()\n\tPackedVector2Array().size()\n" ++
+                "\tstr(value).length()\n\tvar converted := str(value)\n\tconverted.length()\n\tprint(value).show()\n" ++
+                "\t\"text\".length()\n\tvar literal := \"emoji 😀\"\n\tliteral.length()\n" ++
+                "\t(42).probe\n\t(0xFF_FF).probe\n\t(0b10_10).probe\n\t(1.25e2).probe\n\t(true).probe\n" ++
+                "\t(1invalid).probe\n\t(1__2).probe\n\t(1.2.3).probe\n\t(null).probe\n\t(0b12).probe\n" ++
+                "\tvar unfinished := \"missing\n\tunfinished.length()\n\t(^\"Node\").length()\n" ++
+                "\t(^\"Node\").get_name_count()\n\tvar prefixed := &\"name\"\n\tprefixed.length()\n" ++
+                "\t(@\"Node/Child\").get_name_count()\n\tr\"raw\".length()\n" ++
+                "\t(value as Variant).show()\n\t(value as Missing).show()\n\t(value as Control.Invalid).show()\n" ++
+                "\tvar instance := Control.new()\n\t(value as instance).show()\n" ++
+                "func shadow(Control, Vector2, str):\n\t(value as Control).show()\n\tVector2(1, 2).length()\n\tstr(1).length()\n",
+        );
+        try store.put(1, "caller", source);
+        inline for (.{
+            .{ "(value as Control).show", "Control" }, .{ "casted.show", "Control" },
+            .{ "Vector2(1, 2).length", "Vector2" },    .{ "str(value).length", "String" },
+            .{ "converted.length", "String" },         .{ "\"text\".length", "String" },
+            .{ "literal.length", "String" },           .{ "Dictionary().size", "Dictionary" },
+            .{ "(42).probe", "int" },                  .{ "(0xFF_FF).probe", "int" },
+            .{ "(0b10_10).probe", "int" },             .{ "(1.25e2).probe", "float" },
+            .{ "(true).probe", "bool" },
+        }) |case| {
+            errdefer std.debug.print("cast case: {s}, godot3={}\n", .{ case[0], godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, case[1], true);
+        }
+        // Godot 4 rejects String(1); Godot 3 accepts it through an implicit conversion.
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("constructed.length"), catalog.value, if (godot3) "String" else null, true);
+        inline for (.{ "(value as Array[Control])[0].show", "(value as Dictionary[String, Control])[0].show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("StringName(\"name\").length"), catalog.value, if (godot3) null else "StringName", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("PoolVector2Array().size"), catalog.value, if (godot3) "PoolVector2Array" else null, true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("PackedVector2Array().size"), catalog.value, if (godot3) null else "PackedVector2Array", true);
+        inline for (.{ "Node().get_tree", "print(value).show", "(1invalid).probe", "(1.2.3).probe", "(null).probe", "unfinished.length", "(value as Variant).show", "(value as Missing).show", "(value as Control.Invalid).show", "(value as instance).show", "func shadow(Control, Vector2, str):\n\t(value as Control).show", "\n\tVector2(1, 2).length()\n\tstr(1).length" }) |expression| {
+            errdefer std.debug.print("Unresolved expression case: {s}, godot3={}\n", .{ expression, godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("(^\"Node\").get_name_count"), catalog.value, if (godot3) null else "NodePath", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("prefixed.length"), catalog.value, if (godot3) null else "StringName", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("(@\"Node/Child\").get_name_count"), catalog.value, if (godot3) "NodePath" else null, true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("r\"raw\".length"), catalog.value, if (godot3) null else "String", true);
+        inline for (.{ .{ "(1__2).probe", "int" }, .{ "(0b12).probe", "int" } }) |case| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (godot3) case[1] else null, true);
+        }
+        const shadow = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("Vector2(1, 2).length")).? + "Vector2(1, 2).length".len;
+        try std.testing.expect((try store.nativeContext("caller", shadow, catalog.value)).owner == null);
+    }
+}
+
+test "pool and packed array subscripts propagate generation-specific catalog element types" {
+    @setEvalBranchQuota(12000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(legacy: PoolStringArray, modern: PackedStringArray):\n" ++
+                "\tvar alias := legacy\n\talias[0].length()\n\tmodern[0].length()\n" ++
+                "\tPoolVector2Array()[0].length()\n\tPackedVector2Array()[0].length()\n" ++
+                "\tPoolByteArray()[0].probe\n\tPackedInt64Array()[0].probe\n" ++
+                "\tPoolRealArray()[0].probe\n\tPackedFloat64Array()[0].probe\n" ++
+                "\tPackedVector4Array()[0].length()\n\tPackedVector4Array()[0][0].probe\n" ++
+                "\tstr(legacy).split(\",\")[0].length()\n",
+        );
+        try store.put(1, "caller", source);
+        inline for (.{
+            .{ "alias[0].length", "String", true },                  .{ "modern[0].length", "String", false },
+            .{ "PoolVector2Array()[0].length", "Vector2", true },    .{ "PackedVector2Array()[0].length", "Vector2", false },
+            .{ "PoolByteArray()[0].probe", "int", true },            .{ "PackedInt64Array()[0].probe", "int", false },
+            .{ "PoolRealArray()[0].probe", "float", true },          .{ "PackedFloat64Array()[0].probe", "float", false },
+            .{ "PackedVector4Array()[0].length", "Vector4", false }, .{ "PackedVector4Array()[0][0].probe", "float", false },
+        }) |case| {
+            const expected = if (case[1].len != 0 and case[2] == godot3) case[1] else null;
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, expected, true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("str(legacy).split(\",\")[0].length"), catalog.value, "String", true);
+    }
+}
+
+test "scalar builtin subscripts infer stable Godot generation-specific element types" {
+    @setEvalBranchQuota(12000);
+    inline for (.{
+        .{ true, "Vector2(1, 2)[0].probe", "float" },
+        .{ true, "Vector3(1, 2, 3)[0].probe", "float" },
+        .{ false, "Vector2i(1, 2)[0].probe", "int" },
+        .{ false, "Vector3i(1, 2, 3)[0].probe", "int" },
+        .{ false, "Vector4(1, 2, 3, 4)[0].probe", "float" },
+        .{ false, "Vector4i(1, 2, 3, 4)[0].probe", "int" },
+        .{ false, "Color()[0].probe", "" },
+        .{ false, "Transform3D()[0].probe", "" },
+    }) |case| {
+        const catalog = try engine_api.load(std.testing.allocator, case[0]);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\t" ++ case[1] ++ "\n");
+        try store.put(1, "caller", source);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[1]), catalog.value, if (case[2].len == 0) null else case[2], true);
+    }
+}
+
+test "script cast targets follow constant type aliases and invalidate across file changes" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+        const target_uri = try arena.allocator().print("{s}/target.gd", .{root});
+        const caller_uri = try arena.allocator().print("{s}/caller.gd", .{root});
+        try store.setRoot(root);
+        const target = std.unicode.utf8ToUtf16LeStringLiteral("class_name Result\nextends Control\nvar health: int\n");
+        try store.put(1, target_uri, target);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "const Alias = preload(\"res://target.gd\")\nconst Copied = Alias\n" ++
+                "const Instance = Alias.new()\nfunc run(value):\n\t(value as Result).health\n\t(value as Copied).health\n" ++
+                "\tvar casted := value as Alias\n\tcasted.health\n\t(value as Instance).health\n" ++
+                "func shadow(Result):\n\t(value as Result).health\n",
+        );
+        try store.put(2, caller_uri, source);
+        inline for (.{ "(value as Result).health", "(value as Copied).health", "casted.health" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const definition = try store.query(2, caller_uri, offset, true, true);
+            try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
+            try std.testing.expectEqualStrings(target_uri, definition.locations[0].uri);
+            const completions = try store.completions(caller_uri, offset);
+            try std.testing.expectEqual(@as(usize, 1), completions.len);
+        }
+        const health = std.mem.indexOf(u16, target, std.unicode.utf8ToUtf16LeStringLiteral("health")).? + 2;
+        const references = try store.query(2, target_uri, health, false, true);
+        try std.testing.expectEqual(@as(usize, 4), references.locations.len);
+        inline for (.{ "(value as Instance).health", "func shadow(Result):\n\t(value as Result).health" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            try std.testing.expect(!(try store.query(2, caller_uri, offset, true, true)).resolved);
+        }
+        const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("casted.health")).? + "casted.health".len;
+        try store.put(3, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Result\nextends Control\n"));
+        try std.testing.expect(!(try store.query(3, caller_uri, offset, true, true)).resolved);
+        try store.put(4, target_uri, target);
+        try std.testing.expect((try store.query(4, caller_uri, offset, true, true)).resolved);
+        try store.remove(5, target_uri);
+        try std.testing.expect(!(try store.query(5, caller_uri, offset, true, true)).resolved);
+    }
+}
+
+test "typed containers retain element types across annotations native returns and inferred aliases" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nvar nodes: Array[Node]\nvar values: Dictionary[String, Control]\n" ++
+                "func run(parameter: Array[Control]):\n" ++
+                "\tnodes.size()\n\tnodes[0].get_tree()\n\tvalues.size()\n\tvalues[\"key\"].show()\n" ++
+                "\tparameter[0].show()\n\tvar alias := values\n\talias[\"key\"].show()\n" ++
+                "\tget_children().size()\n\tget_children()[0].get_tree()\n" ++
+                "\tvar children := get_children()\n\tchildren[0].get_tree()\n" ++
+                "\tvar first := children[0]\n\tfirst.get_tree()\n" ++
+                "\tparameter.front().show()\n\tparameter.back().show()\n\tget_children().front().get_tree()\n" ++
+                "\tvar picked := parameter.get(1)\n\tpicked.show()\n" ++
+                "\tvar primitive: Array[Vector2]\n\tprimitive[0].length()\n" ++
+                "\tvar unknown: Array[Missing]\n\tunknown[0].show()\n" ++
+                "\tvar dynamic: Array[Variant]\n\tdynamic[0].show()\n" ++
+                "\tvar untyped: Array\n\tuntyped[0].show()\n" ++
+                "\tvar nested: Array[Array[Node]]\n\tnested[0][0].get_tree()\n" ++
+                "\tvar invalid: Dictionary[Node]\n\tinvalid[0].get_tree()\n" ++
+                "\tvar empty: Array[]\n\tempty[0].get_tree()\n" ++
+                "\tvar dotted: Array[Node].Invalid\n\tdotted[0].get_tree()\n" ++
+                "func shadow(nodes):\n\tnodes[0].get_tree()\n",
+        );
+        try store.put(1, "caller", source);
+        inline for (.{ "nodes.size", "get_children().size" }) |expression| {
+            const expected: ?[]const u8 = if (std.mem.eql(u8, expression, "nodes.size") and godot3) null else "Array";
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, expected, true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("values.size"), catalog.value, if (godot3) null else "Dictionary", true);
+        inline for (.{ "nodes[0].get_tree", "get_children()[0].get_tree", "children[0].get_tree", "first.get_tree" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Node", true);
+        }
+        inline for (.{ "values[\"key\"].show", "parameter[0].show", "alias[\"key\"].show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
+        }
+        inline for (.{ "parameter.front().show", "parameter.back().show", "picked.show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("get_children().front().get_tree"), catalog.value, if (godot3) null else "Node", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("primitive[0].length"), catalog.value, if (godot3) null else "Vector2", true);
+        inline for (.{ "unknown[0].show", "dynamic[0].show", "untyped[0].show", "nested[0][0].get_tree", "invalid[0].get_tree", "empty[0].get_tree", "dotted[0].get_tree", "func shadow(nodes):\n\tnodes[0].get_tree" }) |expression| {
+            errdefer std.debug.print("Unresolved container case: {s}, godot3={}\n", .{ expression, godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+    }
+}
+
+test "literal containers select exact elements through aliases nested keys and generation catalogs" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(index):\n" ++
+                "\tvar nodes := [Control.new(), Vector2()]\n\tvar alias := nodes\n" ++
+                "\tvar nested := {name = [Control.new()], other = Vector2()}\n" ++
+                "\tvar cycle := cycle\n" ++
+                "\t[].size\n\t{}.size\n\t[Control.new(), Vector2()][0].show\n" ++
+                "\tnodes[1].length\n\talias[0].show\n\tnested.name[0].show\n" ++
+                "\tnested['other'].length\n\t[[Control.new()]][0][0].show\n" ++
+                "\tnodes[index].show\n\tnodes[2].show\n\tcycle[0].show\n" ++
+                "\t{'key': Control.new(), index: Node.new()}['key'].show\n" ++
+                "\t[Spatial.new()][0].show\n\t[Node3D.new()][0].show\n",
+        );
+        try store.put(1, "caller", source);
+        inline for (.{
+            .{ "[].size", "Array" },                              .{ "{}.size", "Dictionary" },
+            .{ "[Control.new(), Vector2()][0].show", "Control" }, .{ "nodes[1].length", "Vector2" },
+            .{ "alias[0].show", "Control" },                      .{ "nested.name[0].show", "Control" },
+            .{ "nested['other'].length", "Vector2" },             .{ "[[Control.new()]][0][0].show", "Control" },
+        }) |case| {
+            errdefer std.debug.print("literal receiver: {s}\n", .{case[0]});
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, case[1], true);
+        }
+        inline for (.{ "nodes[index].show", "nodes[2].show", "cycle[0].show", "{'key': Control.new(), index: Node.new()}['key'].show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("[Spatial.new()][0].show"), catalog.value, if (godot3) "Spatial" else null, true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("[Node3D.new()][0].show"), catalog.value, if (godot3) null else "Node3D", true);
+    }
+}
+
+test "literal container script origins refresh cross file queries after edits and removal" {
+    @setEvalBranchQuota(30000);
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const result_uri = root ++ "/result.gd";
+    const factory_uri = root ++ "/factory.gd";
+    const caller_uri = root ++ "/caller.gd";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, result_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
+        const factory = std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nconst Local = preload(\"res://result.gd\")\nvar nodes := [Local.new()]\nfunc named():\n\treturn {unit = Local.new()}\n");
+        try store.put(2, factory_uri, factory);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("func run(typed: Factory):\n\ttyped.nodes[0].health\n\ttyped.named().unit.health\n\tvar alias := typed.nodes\n\talias[0].health\n");
+        try store.put(3, caller_uri, source);
+        inline for (.{ "typed.nodes[0].health", "typed.named().unit.health", "alias[0].health" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const definition = try store.query(3, caller_uri, offset, true, true);
+            try std.testing.expect(definition.resolved);
+            try std.testing.expectEqualStrings(result_uri, definition.locations[0].uri);
+            const completions = try store.completions(caller_uri, offset);
+            try std.testing.expectEqual(@as(usize, 1), completions.len);
+            try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("health"), completions[0].name);
+        }
+        const references = try store.query(3, result_uri, 22, false, true);
+        try std.testing.expectEqual(@as(usize, 4), references.locations.len);
+        const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.nodes[0].health")).? + "typed.nodes[0].health".len;
+        try store.put(4, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nvar nodes := [Node.new()]\n"));
+        try std.testing.expect(!(try store.query(4, caller_uri, offset, true, true)).resolved);
+        try store.put(5, factory_uri, factory);
+        try std.testing.expect((try store.query(5, caller_uri, offset, true, true)).resolved);
+        try store.remove(6, result_uri);
+        try std.testing.expect(!(try store.query(6, caller_uri, offset, true, true)).resolved);
+    }
+}
+
+test "container script elements resolve in their declaring file and invalidate across edits deletion and profile changes" {
+    @setEvalBranchQuota(30000);
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const factory_uri = try arena.allocator().print("{s}/factory.gd", .{root});
+    const target_uri = try arena.allocator().print("{s}/target.gd", .{root});
+    const caller_uri = try arena.allocator().print("{s}/caller.gd", .{root});
+    try store.setRoot(root);
+    try store.put(1, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
+    const factory = std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nconst Result = preload(\"res://target.gd\")\nvar nodes: Array[Result]\nfunc many() -> Array[Result]:\n\treturn []\nfunc named() -> Dictionary[String, Result]:\n\treturn {}\n");
+    try store.put(2, factory_uri, factory);
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "extends Factory\nfunc run(typed: Factory):\n" ++
+            "\ttyped.nodes[0].health\n\ttyped.many()[0].health\n\tnamed()[\"key\"].health\n" ++
+            "\tvar results := typed.many()\n\tresults[0].health\n" ++
+            "\tvar first := results[0]\n\tfirst.health\n" ++
+            "\tFactory.new()[0].health\n\ttyped[0].health\n" ++
+            "\ttyped.nodes.front().health\n\ttyped.many().get(0).health\n",
+    );
+    try store.put(3, caller_uri, source);
+    inline for (.{ "typed.nodes[0].health", "typed.many()[0].health", "named()[\"key\"].health", "results[0].health", "first.health", "typed.nodes.front().health", "typed.many().get(0).health" }) |expression| {
+        const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+        const offset = std.mem.indexOf(u16, source, units).? + units.len;
+        const definition = try store.query(3, caller_uri, offset, true, true);
+        try std.testing.expect(definition.resolved);
+        try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
+        try std.testing.expectEqualStrings(target_uri, definition.locations[0].uri);
+        const completions = try store.completions(caller_uri, offset);
+        try std.testing.expectEqual(@as(usize, 1), completions.len);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("health"), completions[0].name);
+        try expectNativeContext(&store, caller_uri, source, units, catalog.value, "Control", true);
+    }
+    const references = try store.query(3, target_uri, 21, false, true);
+    try std.testing.expectEqual(@as(usize, 8), references.locations.len);
+    inline for (.{ "Factory.new()[0].health", "typed[0].health" }) |expression| {
+        const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+        const offset = std.mem.indexOf(u16, source, units).? + units.len;
+        try std.testing.expect(!(try store.query(3, caller_uri, offset, true, true)).resolved);
+        try expectNativeContext(&store, caller_uri, source, units, catalog.value, null, true);
+    }
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("typed.many()[0].health")).? + "typed.many()[0].health".len;
+    store.setGodot3(true);
+    try std.testing.expect(!(try store.query(3, caller_uri, offset, true, true)).resolved);
+    try store.clear(4);
+    try std.testing.expect(store.godot3);
+    store.setGodot3(false);
+    try store.put(5, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
+    try store.put(6, factory_uri, factory);
+    try store.put(7, caller_uri, source);
+    try std.testing.expect((try store.query(7, caller_uri, offset, true, true)).resolved);
+    try store.put(8, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nfunc many() -> Array:\n\treturn []\n"));
+    try std.testing.expect(!(try store.query(8, caller_uri, offset, true, true)).resolved);
+    try store.put(9, factory_uri, factory);
+    try std.testing.expect((try store.query(9, caller_uri, offset, true, true)).resolved);
+    try store.remove(10, target_uri);
+    try std.testing.expect(!(try store.query(10, caller_uri, offset, true, true)).resolved);
+}
+
+test "native scene receiver inference survives script overrides and refreshes without guessing missing types" {
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const scene_uri = try allocator.print("{s}/main.tscn", .{root});
+    const derived_uri = try allocator.print("{s}/derived.tscn", .{root});
+    const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+    try store.setRoot(root);
+    try store.setProject("[autoload]\nScene=\"*res://derived.tscn\"\n");
+    try store.setScene(scene_uri, "[gd_scene format=3]\n[node name=\"Root\" type=\"Control\"]\n");
+    try store.setScene(derived_uri, "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://main.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\nscript = null\n");
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tScene.visible\nfunc shadow(Scene):\n\tScene.show()\n");
+    try store.put(1, caller_uri, source);
+    try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("Scene.visible"), catalog.value, "Control", true);
+    try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("Scene.show"), catalog.value, null, true);
+    try store.setScene(scene_uri, "[gd_scene format=3]\n[node name=\"Root\" type=\"Node3D\"]\n");
+    try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("Scene.visible"), catalog.value, "Node3D", true);
+    store.removeScene(scene_uri);
+    try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("Scene.visible"), catalog.value, null, true);
+}
+
+test "scene paths use unique direct script attachments and track overlays in both generations" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const member_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/main.tscn";
+    const duplicate_uri = root ++ "/duplicate.tscn";
+    const source = try std.unicode.utf8ToUtf16LeAlloc(
+        allocator,
+        "extends Control\nvar Panel: int\nvar Widget: int\nfunc inspect():\n" ++
+            "\t$Panel/Widget.marker\n\t$\"带空格 🐱\".marker\n" ++
+            "\tget_node(\"Panel/Widget\").marker\n\tself.get_node_or_null(\"Panel/Widget\").marker\n" ++
+            "\tget_node(@\"Panel/Widget\").marker\n\tget_node(^\"Panel/Widget\").marker\n" ++
+            "\tget_node($\"Panel/Widget\").marker\n\t$Missing.marker\n\t$Branch/Widget.marker\n" ++
+            "\tget_node(\"../Widget\").marker\n\t$Panel/Widget.show()\n" ++
+            "func shadow(get_node):\n\tget_node(\"Panel/Widget\").absent\n",
+    );
+    defer allocator.free(source);
+    inline for (.{ true, false }) |godot3| {
+        const id = if (godot3) "1" else "\"1_caller\"";
+        const member_id = if (godot3) "2" else "\"2_widget\"";
+        const scene = "[gd_scene format=" ++ (if (godot3) "2" else "3") ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=" ++ id ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=" ++ member_id ++ "]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(" ++ id ++ ")\n";
+        var store = Store.init(allocator);
+        defer store.deinit();
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, source);
+        try store.put(2, member_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\nvar absent: int\n"));
+        try store.setScene(scene_uri, scene ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Widget\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(" ++ member_id ++ ")\n" ++
+            "[node name=\"带空格 🐱\" type=\"Label\" parent=\".\"]\nscript = ExtResource(" ++ member_id ++ ")\n" ++
+            "[node name=\"Branch\" parent=\".\" instance_placeholder=\"res://external.tscn\"]\n" ++
+            "[node name=\"Widget\" type=\"Label\" parent=\"Branch\"]\nscript = ExtResource(" ++ member_id ++ ")\n");
+        const member_name = std.unicode.utf8ToUtf16LeStringLiteral(".marker");
+        const expected = [_]bool{ true, true, true, true, godot3, !godot3, false, false, false, false };
+        var cursor: usize = 0;
+        for (expected) |resolves| {
+            const offset = std.mem.indexOfPos(u16, source, cursor, member_name) orelse return error.TestUnexpectedResult;
+            cursor = offset + member_name.len;
+            const result = try store.query(2, caller_uri, offset + 1, true, true);
+            try std.testing.expectEqual(resolves, result.resolved);
+            if (resolves) try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
+        }
+        const first_member = std.mem.indexOf(u16, source, member_name).? + 1;
+        const first_path = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel/Widget")).?;
+        for ([_]usize{ first_path + 1, first_path + 7 }) |offset| {
+            try std.testing.expect(!(try store.query(2, caller_uri, offset, true, true)).resolved);
+        }
+        const first_query = try store.query(2, caller_uri, first_member, false, true);
+        try std.testing.expectEqual(@as(usize, 6), first_query.locations.len);
+        const shadowed = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral(".absent")).? + 1;
+        try std.testing.expect(!(try store.query(2, caller_uri, shadowed, true, true)).resolved);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel/Widget.show"), catalog.value, "Label", true);
+        try store.setScene(duplicate_uri, scene);
+        try std.testing.expect(!(try store.query(2, caller_uri, first_member, true, true)).resolved);
+        store.removeScene(duplicate_uri);
+        try std.testing.expect((try store.query(2, caller_uri, first_member, true, true)).resolved);
+        try store.remove(3, member_uri);
+        try std.testing.expect(!(try store.query(3, caller_uri, first_member, true, true)).resolved);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel/Widget.show"), catalog.value, "Label", true);
+        store.removeScene(scene_uri);
+        try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel/Widget.show"), catalog.value, null, true);
+    }
+}
+
+test "scene paths resolve parent traversal unique names instances and embedded scripts" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const widget_uri = root ++ "/widget.gd";
+    const base_uri = root ++ "/base.tscn";
+    const scene_uri = root ++ "/main.tscn";
+    const source = try std.unicode.utf8ToUtf16LeAlloc(
+        allocator,
+        "extends Control\nvar Panel: int\nvar Widget: int\nfunc inspect():\n" ++
+            "\t$Panel/Widget.marker\n\t$Panel/Widget/../Widget.marker\n\t$Panel/../../Widget.marker\n\t$%Unique.marker\n\t$%Missing.marker\n" ++
+            "\t$Inherited.marker\n\t$Branch/Inherited.marker\n\t$Embedded.marker\n" ++
+            "\t$Dup.marker\n\t$MainInstance/Inherited.marker\n\t$%Dup.marker\n",
+    );
+    defer allocator.free(source);
+    inline for (.{ true, false }) |godot3| {
+        const id = if (godot3) "1" else "\"1_caller\"";
+        const widget_id = if (godot3) "2" else "\"2_widget\"";
+        const base_id = if (godot3) "3" else "\"3_base\"";
+        const format = if (godot3) "2" else "3";
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, source);
+        try store.put(2, widget_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(base_uri, "[gd_scene format=" ++ format ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=" ++ widget_id ++ "]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\n" ++
+            "[node name=\"Inherited\" type=\"Label\" parent=\".\"]\nscript = ExtResource(" ++ widget_id ++ ")\n");
+        try store.setScene(scene_uri, "[gd_scene format=" ++ format ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=" ++ id ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=" ++ widget_id ++ "]\n" ++
+            "[ext_resource type=\"PackedScene\" path=\"res://base.tscn\" id=" ++ base_id ++ "]\n" ++
+            "[sub_resource type=\"GDScript\" id=\"script_1\"]\nscript/source = \"extends Label\\nvar marker: int\\n\"\n" ++
+            "[node name=\"Root\" instance=ExtResource(" ++ base_id ++ ")]\nscript = ExtResource(" ++ id ++ ")\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Widget\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Unique\" type=\"Label\" parent=\".\"]\nunique_name_in_owner = true\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Embedded\" type=\"Label\" parent=\".\"]\nscript = SubResource(\"script_1\")\n" ++
+            "[node name=\"Dup\" type=\"Label\" parent=\".\"]\nunique_name_in_owner = true\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Dup\" type=\"Label\" parent=\"Panel\"]\nunique_name_in_owner = true\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Branch\" parent=\".\" instance=ExtResource(" ++ base_id ++ ")]\n" ++
+            "[node name=\"MainInstance\" parent=\".\" instance=ExtResource(" ++ base_id ++ ")]\n");
+        const member = std.unicode.utf8ToUtf16LeStringLiteral(".marker");
+        const expected = [_]bool{ true, true, false, !godot3, false, true, true, true, true, true, false };
+        var cursor: usize = 0;
+        for (expected) |resolves| {
+            const offset = std.mem.indexOfPos(u16, source, cursor, member) orelse return error.TestUnexpectedResult;
+            cursor = offset + member.len;
+            const result = try store.query(2, caller_uri, offset + 1, true, true);
+            try std.testing.expectEqual(resolves, result.resolved);
+        }
+    }
+}
+
+test "internal scene replacement retains shared scripts and removes stale subtrees" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const scene_uri = root ++ "/main.scn";
+    const caller_uri = root ++ "/caller.gd";
+    const script_uri = scene_uri ++ "#shared";
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\t$Branch/Leaf.marker\n\t$Leaf.marker\n\t$Embedded.marker\n");
+    const leaf: scene_metadata.Node = .{
+        .name = "Leaf",
+        .parent = ".",
+        .native_type = "Label",
+        .embedded_id = "shared",
+        .embedded_source = "extends Label\nvar marker: int\n",
+    };
+    const embedded: scene_metadata.Node = .{
+        .name = "Embedded",
+        .parent = ".",
+        .native_type = "Label",
+        .embedded_id = "shared",
+        .embedded_source = "extends Label\nvar marker: int\n",
+    };
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, source);
+        const metadata: scene_metadata.Metadata = .{
+            .arena = undefined,
+            .root = .{ .script = "res://caller.gd", .base = "#base", .instance = true, .overrides_script = true },
+            .nodes = &.{ embedded, .{ .name = "Branch", .parent = ".", .instance = true, .base = "#base" } },
+            .packed_scenes = &.{.{ .id = "base", .root = .{ .native_type = "Control" }, .nodes = &.{leaf} }},
+        };
+        for (0..3) |_| {
+            try store.setSceneMetadata(scene_uri, metadata);
+            var cursor: usize = 0;
+            for (0..3) |_| {
+                const offset = std.mem.indexOfPos(u16, source, cursor, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+                cursor = offset + 6;
+                const result = try store.query(store.revision, caller_uri, offset, true, true);
+                try std.testing.expect(result.resolved);
+                try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+                try std.testing.expectEqualStrings(script_uri, result.locations[0].uri);
+            }
+            try store.setSceneMetadata(scene_uri, .{ .arena = undefined, .root = .{ .script = "res://caller.gd", .native_type = "Control" }, .nodes = &.{embedded} });
+            try std.testing.expect(!store.scenes.contains(scene_uri ++ "#base"));
+            try std.testing.expect(store.files.contains(script_uri));
+            const missing = try store.query(store.revision, caller_uri, std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?, true, true);
+            try std.testing.expect(!missing.resolved);
+        }
+        store.removeScene(scene_uri);
+        try std.testing.expect(!store.files.contains(script_uri));
+        try std.testing.expectEqual(@as(u32, 0), store.scenes.count());
+    }
+}
+
+test "scene completion intersects attachments and replaces complete paths with safe quoting" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\t$\n\t$ChZZ\n\tget_node(\"../\")\n\t%\n\tget_node(\"%\")\n");
+        try store.put(1, root ++ "/caller.gd", source);
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\n" ++
+            "[node name=\"A\" type=\"Control\" parent=\".\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"B\" type=\"Control\" parent=\".\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\"A\"]\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\"B\"]\n" ++
+            "[node name=\"OnlyA\" type=\"Label\" parent=\"A\"]\n" ++
+            "[node name=\"Named Widget\" type=\"Label\" parent=\"A\"]\n" ++
+            "[node name=\"Named Widget\" type=\"Label\" parent=\"B\"]\n" ++
+            "[node name=\"Unique\" type=\"Label\" parent=\".\"]\nunique_name_in_owner = true\n");
+        const empty = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$\n")).? + 1;
+        const paths = (try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", empty, null)).?;
+        var child = false;
+        var quoted = false;
+        var unique = false;
+        for (paths.items) |item| {
+            child = child or std.mem.eql(u8, item.label, "Child");
+            quoted = quoted or std.mem.eql(u8, item.text, "\"Named Widget\"");
+            unique = unique or std.mem.eql(u8, item.label, "%Unique");
+            try std.testing.expect(!std.mem.eql(u8, item.label, "OnlyA"));
+        }
+        try std.testing.expect(child and quoted);
+        try std.testing.expect(unique);
+        const middle = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$ChZZ")).? + 3;
+        const filtered = (try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", middle, null)).?;
+        try std.testing.expectEqual(@as(usize, 1), filtered.items.len);
+        try std.testing.expectEqualStrings("Child", filtered.items[0].text);
+        try std.testing.expectEqual(middle + 2, filtered.end);
+        const parent = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("../\"")).? + 3;
+        const relatives = (try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", parent, null)).?;
+        try std.testing.expect(relatives.items.len > 0);
+        for (relatives.items) |item| try std.testing.expect(std.mem.startsWith(u8, item.label, "../"));
+        const percent = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("%\n")).? + 1;
+        const uniques = try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", percent, null);
+        try std.testing.expectEqual(godot3, uniques == null);
+        if (uniques) |result| {
+            try std.testing.expectEqual(@as(usize, 1), result.items.len);
+            try std.testing.expectEqualStrings("Unique", result.items[0].text);
+        }
+        const quoted_unique = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("get_node(\"%")).? + std.unicode.utf8ToUtf16LeStringLiteral("get_node(\"%").len;
+        const quoted_uniques = (try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", quoted_unique, null)).?;
+        try std.testing.expectEqual(@as(usize, 1), quoted_uniques.items.len);
+        try std.testing.expectEqualStrings("%Unique", quoted_uniques.items[0].label);
+    }
+}
+
+test "scene dynamic nodes require explicit names straight line attachment and no collisions" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Existing\" type=\"Label\" parent=\".\"]\n");
+        inline for (.{
+            .{ "", "Runtime", true },
+            .{ "\tif flag:\n\t\tpass\n", "Runtime", false },
+            .{ "\tchild = null\n", "Runtime", false },
+            .{ "\tchild.queue_free()\n", "Runtime", false },
+            .{ "\tremove_child(child)\n", "Runtime", false },
+            .{ "", "Existing", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"" ++ case[1] ++ "\"\n" ++
+                "\tadd_child(child)\n" ++ case[0] ++ "\t$" ++ case[1] ++ ".marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "instantiated scene expressions type plain assignments from static preloads and loads" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar scene_marker: int\n"));
+        try store.setScene(root ++ "/runtime_scene.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const method = if (godot3) "instance" else "instantiate";
+        inline for (.{
+            .{ "preload(\"res://runtime_scene.tscn\")", true },
+            .{ "load(\"res://runtime_scene.tscn\")", true },
+        }) |case| {
+            const source = std.fmt.allocPrintSentinel(allocator, "extends Control\nfunc run():\n\tvar node = {s}.{s}()\n\tnode.scene_marker\n", .{ case[0], method }, 0) catch return error.TestUnexpectedResult;
+            defer allocator.free(source);
+            const utf16 = try std.unicode.utf8ToUtf16LeAlloc(allocator, source);
+            defer allocator.free(utf16);
+            try store.put(store.revision + 1, root ++ "/caller.gd", utf16);
+            const offset = std.mem.lastIndexOf(u16, utf16, std.unicode.utf8ToUtf16LeStringLiteral("scene_marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) {
+                try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+                try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+            }
+        }
+    }
+}
+
+test "dynamic scene attachment accepts the readable-name argument only as a literal boolean" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            .{ "\tadd_child(child, true)\n", true },
+            .{ "\tadd_child(child, false)\n", true },
+            .{ "\tself.add_child(child, true)\n", true },
+            .{ "\tadd_child(child, flag)\n", false },
+            .{ "\tadd_child(child, true, true)\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n" ++ case[0] ++
+                "\t$Runtime.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+        }
+    }
+}
+
+test "dynamic scene factories forward plain parameters but not defaults or side effects" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for ([_]struct { statement: []const u8, helper: []const u8, expected: bool }{
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node: Node) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\treturn forward(node)\nfunc forward(node: Node) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node: Node = null) -> Node:\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tnode.queue_free()\n\treturn node\n", .expected = false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++
+                "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++ case.helper);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.marker")).? +
+                std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.").len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case.expected, result.resolved);
+        }
+    }
+}
+
+test "member and local path aliases resolve dynamic scene parents" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\".\"]\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "@onready var ready_parent = $Child\n" ++
+                "@onready var shadow = $Child\n" ++
+                "func attach():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n" ++
+                "\tchild.name = \"ReadyChild\"\n" ++
+                "\tready_parent.add_child(child)\n" ++
+                "\t$Child/ReadyChild.marker\n" ++
+                "func shadowed():\n" ++
+                "\tvar shadow = preload(\"res://widget.gd\").new()\n" ++
+                "\tshadow.name = \"LocalShadow\"\n" ++
+                "\tadd_child(shadow)\n" ++
+                "\t$LocalShadow.marker\n",
+        );
+        try store.put(2, root ++ "/caller.gd", source);
+        inline for (.{ "$Child/ReadyChild.marker", "$LocalShadow.marker" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tadd_child(child)\n\tif flag:\n\t\tchild.queue_free()\n",
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif flag:\n\t\tadd_child(child)\n",
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tadd_child(child)\n\tchild = null\n",
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tvar alias := child\n\talias.name = \"Maybe\"\n\tadd_child(alias)\n\talias = null\n",
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tvar alias := child\n\talias.name = \"Maybe\"\n\tadd_child(child)\n\talias.queue_free()\n",
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tvar alias := child\n\talias.name = \"Maybe\"\n\tadd_child(child)\n\tadd_child(alias)\n",
+            "\tbuild_nodes()\n",
+        }) |statements| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++ statements ++ "\tget_node(\"Maybe\").");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const context = try store.nativeContext(root ++ "/caller.gd", source.len, catalog.value);
+            try std.testing.expect(context.member);
+            try std.testing.expectEqualStrings("Node", context.owner orelse return error.TestUnexpectedResult);
+        }
+    }
+}
+
+test "workspace queries follow annotated script return chains for definitions references and completions" {
+    @setEvalBranchQuota(10000);
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const result = std.unicode.utf8ToUtf16LeStringLiteral("class_name Result\nvar health: int\nfunc get_health() -> int:\n\treturn health\n");
+    try store.put(1, "result", result);
+    try store.put(2, "factory", std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nvar child: Result\nfunc make() -> Result:\n\treturn null\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Factory\nfunc run(typed: Factory):\n\tmake().health\n\tself.make().health\n\ttyped.child.health\n\tvar created := typed.make()\n\tcreated.health\n\t(typed.make()).health\n\tFactory.new().make().health\n\tvar invalid := Result.new() if condition else unknown\n\tinvalid.health\nfunc shadow(make):\n\tmake().health\n");
+    try store.put(3, "caller", source);
+    inline for (.{ "\n\tmake().health", "self.make().health", "typed.child.health", "created.health", "(typed.make()).health", "Factory.new().make().health" }) |expression| {
+        const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+        const offset = std.mem.indexOf(u16, source, units).? + units.len;
+        const definition = try store.query(3, "caller", offset, true, true);
+        try std.testing.expect(definition.resolved);
+        try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
+        try std.testing.expectEqualStrings("result", definition.locations[0].uri);
+        try std.testing.expectEqual(@as(usize, 22), definition.locations[0].range.start.offset);
+        const completions = try store.completions("caller", offset);
+        var has_health = false;
+        var has_method = false;
+        for (completions) |item| {
+            has_health = has_health or std.mem.eql(u16, item.name, std.unicode.utf8ToUtf16LeStringLiteral("health"));
+            has_method = has_method or std.mem.eql(u16, item.name, std.unicode.utf8ToUtf16LeStringLiteral("get_health"));
+        }
+        try std.testing.expect(has_health and has_method);
+    }
+    const references = try store.query(3, "result", 24, false, true);
+    try std.testing.expectEqual(@as(usize, 8), references.locations.len);
+    inline for (.{ "invalid.health", "func shadow(make):\n\tmake().health" }) |expression| {
+        const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+        const offset = std.mem.indexOf(u16, source, units).? + units.len;
+        try std.testing.expect(!(try store.query(3, "caller", offset, true, true)).resolved);
+    }
+    try store.put(4, "factory", std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nfunc make():\n\treturn null\n"));
+    const call_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("self.make().health")).? + "self.make().health".len;
+    try std.testing.expect(!(try store.query(4, "caller", call_offset, true, true)).resolved);
+}
+
+test "workspace links class names inheritance and typed receivers across incremental edits" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    try store.put(1, "base", std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nvar speed: int\n"));
+    try store.put(2, "child", std.unicode.utf8ToUtf16LeStringLiteral("class_name Child\nextends Base\nfunc run():\n\tspeed = 2\n"));
+    const caller = std.unicode.utf8ToUtf16LeStringLiteral("func run(player: Base):\n\tplayer.speed = 1\n\tBase.new().speed = 2\n");
+    try store.put(3, "caller", caller);
+    const query = try store.query(3, "caller", 32, true, true);
+    try std.testing.expect(query.resolved);
+    try std.testing.expectEqual(@as(usize, 1), query.locations.len);
+    try std.testing.expectEqualStrings("base", query.locations[0].uri);
+    _ = try store.completions("caller", 32);
+    try std.testing.expectEqual(@as(usize, 0), store.link_builds);
+    const refs = try store.query(3, "base", 22, false, false);
+    try std.testing.expectEqual(@as(usize, 3), refs.locations.len);
+    try std.testing.expectEqual(@as(usize, 1), store.link_builds);
+    try store.put(4, "base", std.unicode.utf8ToUtf16LeStringLiteral("class_name Base\nvar renamed: int\n"));
+    try std.testing.expect(!(try store.query(4, "caller", 32, true, true)).resolved);
+    try std.testing.expectEqual(@as(usize, 1), store.link_builds);
+    const updated_refs = try store.query(4, "base", 22, false, true);
+    try std.testing.expectEqual(@as(usize, 1), updated_refs.locations.len);
+    try std.testing.expectEqualStrings("base", updated_refs.locations[0].uri);
+    try std.testing.expectEqual(@as(usize, 2), store.link_builds);
+    try std.testing.expectError(error.RevisionMismatch, store.query(3, "caller", 32, true, true));
+    try store.remove(5, "base");
+    try std.testing.expect(!(try store.query(5, "child", 25, true, true)).resolved);
+}
+
+test "workspace links unnamed script inheritance and preload members without engine runtime" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    try store.setRoot(root);
+    const base_uri = try std.testing.allocator.print("{s}/base.gd", .{root});
+    defer std.testing.allocator.free(base_uri);
+    const child_uri = try std.testing.allocator.print("{s}/scripts/child.gd", .{root});
+    defer std.testing.allocator.free(child_uri);
+    try store.put(1, base_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar speed: int\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends \"../base.gd\"\nconst Base = preload(\"res://base.gd\")\nfunc run():\n\tspeed = Base.new().speed\n\tvar actor := Base.new()\n\tactor.speed = 3\n\tvar typed: Base\n\ttyped.speed = 4\n");
+    try store.put(2, child_uri, source);
+    const inherited_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("speed")).?;
+    const member_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("speed")).?;
+    for ([_]usize{ 10, 47, inherited_offset, member_offset }) |offset| {
+        const result = try store.query(2, child_uri, offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+        try std.testing.expectEqualStrings(base_uri, result.locations[0].uri);
+    }
+    const references = try store.query(2, base_uri, 19, false, false);
+    try std.testing.expectEqual(@as(usize, 4), references.locations.len);
+    try store.remove(3, base_uri);
+    try std.testing.expect(!(try store.query(3, child_uri, inherited_offset, true, true)).resolved);
+}
+
+test "workspace bounds cyclic inheritance and rejects ambiguous global classes" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("class_name First\nextends Second\nfunc run():\n\tunknown = 1\n");
+    try store.put(1, "first", source);
+    try store.put(2, "second", std.unicode.utf8ToUtf16LeStringLiteral("class_name Second\nextends First\n"));
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("unknown")).?;
+    try std.testing.expect(!(try store.query(2, "first", offset, true, true)).resolved);
+    try store.put(3, "duplicate", std.unicode.utf8ToUtf16LeStringLiteral("class_name Second\nvar unknown: int\n"));
+    try std.testing.expect(!(try store.query(3, "first", offset, true, true)).resolved);
+}
+
+test "workspace autoloads separate config bindings from script classes and local shadows" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    try store.setRoot(root);
+    try store.setProject("[autoload]\nGlobal=\"*res://service.gd\"\nOther=\"*res://service.gd\"\nDisabled=\"res://service.gd\"\nScene=\"*res://scene.tscn\"\nEscape=\"*res://../outside.gd\"\n");
+    const service_uri = try allocator.print("{s}/service.gd", .{root});
+    const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+    const project_uri = try allocator.print("{s}/project.godot", .{root});
+    try store.put(1, service_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Service\nextends Node\nvar health: int\nfunc get_health() -> int:\n\treturn health\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tGlobal.health = Other.health\n\tGlobal.get_health()\n\tDisabled.health\nfunc shadow(Global):\n\tGlobal.health\n");
+    try store.put(2, caller_uri, source);
+    const global_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("Global")).?;
+    const global_definition = try store.query(2, caller_uri, global_offset, true, true);
+    try std.testing.expectEqual(@as(usize, 1), global_definition.locations.len);
+    try std.testing.expectEqualStrings(service_uri, global_definition.locations[0].uri);
+    try std.testing.expect(global_definition.autoload != null);
+    const member_definition = try store.query(2, caller_uri, global_offset + 7, true, true);
+    try std.testing.expectEqual(@as(usize, 1), member_definition.locations.len);
+    try std.testing.expectEqualStrings(service_uri, member_definition.locations[0].uri);
+    try std.testing.expectEqual(@as(usize, 2), member_definition.locations[0].range.start.line);
+    const references = try store.query(2, caller_uri, global_offset, false, true);
+    try std.testing.expectEqual(@as(usize, 3), references.locations.len);
+    try std.testing.expectEqualStrings(project_uri, references.locations[0].uri);
+    try std.testing.expectEqual(@as(usize, 1), references.locations[0].range.start.line);
+    try std.testing.expectEqual(@as(usize, 6), references.locations[0].range.end.character);
+    const uses = try store.query(2, caller_uri, global_offset, false, false);
+    try std.testing.expectEqual(@as(usize, 2), uses.locations.len);
+    const disabled_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("Disabled")).?;
+    try std.testing.expect(!(try store.query(2, caller_uri, disabled_offset, true, true)).resolved);
+    const shadow_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).?;
+    try std.testing.expect(!(try store.query(2, caller_uri, shadow_offset, true, true)).resolved);
+    const completions = try store.completions(caller_uri, global_offset + 7);
+    var found_health = false;
+    var found_function = false;
+    for (completions) |completion| {
+        if (std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("health"))) found_health = true;
+        if (std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("get_health"))) found_function = true;
+    }
+    try std.testing.expect(found_health and found_function);
+    const globals = try store.completions(caller_uri, global_offset);
+    var found_global = false;
+    var found_scene = false;
+    for (globals) |completion| {
+        if (std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("Global"))) found_global = true;
+        if (std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("Scene"))) found_scene = true;
+        try std.testing.expect(!std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("Disabled")));
+        try std.testing.expect(!std.mem.eql(u16, completion.name, std.unicode.utf8ToUtf16LeStringLiteral("Escape")));
+    }
+    try std.testing.expect(found_global and found_scene);
+    try store.setProject("[autoload]\nGlobal=\"res://service.gd\"\n");
+    try std.testing.expect(!(try store.query(2, caller_uri, global_offset, true, true)).resolved);
+    try store.setProject("[autoload]\nGlobal=\"*res://service.gd\"\n");
+    try std.testing.expectError(error.InvalidUtf8, store.setProject("\xff"));
+    try std.testing.expect((try store.query(2, caller_uri, global_offset, true, true)).resolved);
+    try store.remove(3, service_uri);
+    const missing_script = try store.query(3, caller_uri, global_offset, true, true);
+    try std.testing.expectEqualStrings(project_uri, missing_script.locations[0].uri);
+    try std.testing.expect(!(try store.query(3, caller_uri, global_offset + 7, true, true)).resolved);
+    try store.clear(4);
+    try store.put(5, caller_uri, source);
+    try std.testing.expect((try store.query(5, caller_uri, global_offset, true, true)).resolved);
+    try store.put(6, service_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Global\nvar health: int\n"));
+    try std.testing.expect(!(try store.query(6, caller_uri, global_offset, true, true)).resolved);
+    try std.testing.expect(!(try store.query(6, caller_uri, global_offset + 7, true, true)).resolved);
+}
+
+test "workspace resolves scene autoload members through the root scene script" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    try store.setRoot(root);
+    try store.setProject("[autoload]\nScene=\"*res://main.tscn\"\nInherited=\"*res://inherited.tscn\"\n");
+    const scene_uri = try allocator.print("{s}/main.tscn", .{root});
+    const inherited_uri = try allocator.print("{s}/inherited.tscn", .{root});
+    const script_uri = try allocator.print("{s}/service.gd", .{root});
+    const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+    try store.setScene(scene_uri, "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://service.gd\" id=\"1\"]\n[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(\"1\")\n");
+    try store.setScene(inherited_uri, "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://main.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\n");
+    try store.put(1, script_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar health: int\nfunc get_health() -> int:\n\treturn health\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tScene.health = Inherited.health\n");
+    try store.put(2, caller_uri, source);
+    const global_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("Scene")).?;
+    const definition = try store.query(2, caller_uri, global_offset + 6, true, true);
+    try std.testing.expect(definition.resolved);
+    try std.testing.expectEqualStrings(script_uri, definition.locations[0].uri);
+    const inherited_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).?;
+    try std.testing.expect((try store.query(2, caller_uri, inherited_offset, true, true)).resolved);
+    try store.setScene(inherited_uri, "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://main.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\nscript = null\n");
+    try std.testing.expect(!(try store.query(2, caller_uri, inherited_offset, true, true)).resolved);
+    try store.setScene(inherited_uri, "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://main.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\n");
+    store.removeScene(scene_uri);
+    try std.testing.expect(!(try store.query(2, caller_uri, inherited_offset, true, true)).resolved);
+    try store.setScene(scene_uri, "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://inherited.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\n");
+    try std.testing.expect(!(try store.query(2, caller_uri, inherited_offset, true, true)).resolved);
+}
+
+test "workspace prefers resource uids in godot 4 scenes and ignores them in godot 3" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    try store.setRoot(root);
+    try store.setProject("[autoload]\nScene=\"*res://inherited.tscn\"\n");
+    const script_uri = try allocator.print("{s}/service.gd", .{root});
+    const decoy_uri = try allocator.print("{s}/fallback.gd", .{root});
+    const base_uri = try allocator.print("{s}/base.tscn", .{root});
+    const inherited_uri = try allocator.print("{s}/inherited.tscn", .{root});
+    const caller_uri = try allocator.print("{s}/caller.gd", .{root});
+    try store.put(1, script_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar health: int\n"));
+    try store.put(2, decoy_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar decoy: int\n"));
+    try store.setResourceUid(script_uri, resource_uid.parse("uid://b"));
+    try store.setScene(base_uri, "[gd_scene format=3 uid=\"uid://e\"]\n[ext_resource type=\"Script\" uid=\"uid://b\" path=\"res://fallback.gd\" id=\"1\"]\n[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(\"1\")\n");
+    try store.setScene(inherited_uri, "[gd_scene format=3 uid=\"uid://f\"]\n[ext_resource type=\"PackedScene\" uid=\"uid://e\" path=\"res://missing.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\n");
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tScene.health\n\tScene.decoy\n");
+    try store.put(3, caller_uri, source);
+    const health_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).?;
+    const decoy_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("decoy")).?;
+    const health = try store.query(3, caller_uri, health_offset, true, true);
+    try std.testing.expect(health.resolved);
+    try std.testing.expectEqualStrings(script_uri, health.locations[0].uri);
+    try std.testing.expect(!(try store.query(3, caller_uri, decoy_offset, true, true)).resolved);
+    store.setGodot3(true);
+    try std.testing.expect(!(try store.query(3, caller_uri, health_offset, true, true)).resolved);
+    try std.testing.expect(!(try store.query(3, caller_uri, decoy_offset, true, true)).resolved);
+    try std.testing.expectError(error.InvalidUri, store.resolveResourceUri(allocator, caller_uri, "uid://b"));
+    try store.setScene(inherited_uri, "[gd_scene format=3 uid=\"uid://f\"]\n[ext_resource type=\"PackedScene\" uid=\"uid://e\" path=\"res://base.tscn\" id=\"1\"]\n[node name=\"Root\" instance=ExtResource(\"1\")]\n");
+    const decoy = try store.query(3, caller_uri, decoy_offset, true, true);
+    try std.testing.expect(decoy.resolved);
+    try std.testing.expectEqualStrings(decoy_uri, decoy.locations[0].uri);
+    try std.testing.expect(!(try store.query(3, caller_uri, health_offset, true, true)).resolved);
+}

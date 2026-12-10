@@ -107,9 +107,15 @@ function readTypeName(tokens: readonly GDScriptToken[], start: number): string |
 }
 
 /** `Ident(.Ident)*` from `index`, stopping at the first token that breaks it. */
-function scanTypeName(tokens: readonly GDScriptToken[], index: number, parts: string): string {
+function scanTypeName(tokens: readonly GDScriptToken[], index: number, parts: string, depth = 0): string {
 	const token = tokens[index];
 	if (!token) return parts;
+	if (token.value === "[" && parts)
+		return scanTypeName(tokens, index + 1, `${parts}[`, depth + 1);
+	if (token.value === "]" && depth > 0)
+		return scanTypeName(tokens, index + 1, `${parts}]`, depth - 1);
+	if (depth > 0 && (token.kind === "identifier" || token.value === "," || token.value === "."))
+		return scanTypeName(tokens, index + 1, `${parts}${token.value}`, depth);
 	if (token.kind === "identifier" && (!parts || parts.endsWith(".")))
 		return scanTypeName(tokens, index + 1, `${parts}${token.value}`);
 	if (token.value === "." && parts && !parts.endsWith(".")) return scanTypeName(tokens, index + 1, `${parts}.`);
@@ -824,14 +830,33 @@ export function createBindingIndex(files: FileIndex): BindingIndex {
 
 	/** A class declaration named `name` visible at `offset`, preferring the innermost. */
 
+	/** Class declarations of a file grouped by name; rebuilt only when the file object changes. */
+	const classesByFile = new WeakMap<IndexedFile, Map<string, IndexedSymbol[]>>();
+
+	const classesNamed = (file: IndexedFile, name: string): IndexedSymbol[] => {
+		const cachedClasses = classesByFile.get(file);
+		const classes = cachedClasses ?? new Map<string, IndexedSymbol[]>();
+		if (!cachedClasses) {
+			file.symbols.map((symbol) => {
+				if (symbol.kind !== "class") return;
+				const bucket = classes.get(symbol.name) ?? [];
+				bucket.push(symbol);
+				classes.set(symbol.name, bucket);
+			});
+			classesByFile.set(file, classes);
+		}
+		return classes.get(name) ?? [];
+	};
+
 	const classCandidate = (file: IndexedFile, offset: number, name: string): IndexedSymbol | undefined => {
-		const candidates = file.symbols.filter((symbol) => symbol.kind === "class" && symbol.name === name);
+		const candidates = classesNamed(file, name);
 		if (!candidates.length) return undefined;
-		const enclosing = candidates
-			.filter((symbol) => symbol.range.start.offset <= offset && offset <= symbol.range.end.offset)
-			.sort((left, right) => right.range.start.offset - left.range.start.offset);
+		const enclosing = candidates.reduce<IndexedSymbol | undefined>((innermost, symbol) => {
+			if (symbol.range.start.offset > offset || offset > symbol.range.end.offset) return innermost;
+			return !innermost || symbol.range.start.offset > innermost.range.start.offset ? symbol : innermost;
+		}, undefined);
 		return (
-			enclosing[0] ??
+			enclosing ??
 			candidates.find((symbol) => !symbol.containerName) ??
 			(candidates.length === 1 ? candidates[0] : undefined)
 		);

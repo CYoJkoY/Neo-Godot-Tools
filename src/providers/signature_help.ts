@@ -28,6 +28,9 @@ export function createSignatureHelpProvider(
 			const local = options.languageService.getSignatureHelp(document, position, token);
 			if (local) return local;
 			if (token.isCancellationRequested) return undefined;
+			const native = await options.languageService.getNativeSignatureHelp(document, position, token);
+			if (native) return native;
+			if (token.isCancellationRequested) return undefined;
 			return fallback.provide(document, position, signatureContext, token);
 		},
 	};

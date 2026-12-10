@@ -1,0 +1,9 @@
+config_version=4
+
+[application]
+
+config/name="Scene Path LSP Fixture"
+
+[autoload]
+
+WidgetService="*res://widget.gd"

@@ -1,0 +1,28 @@
+{
+  "sources": {
+    "arguments": "https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/gdscript/gdscript_editor.cpp",
+    "warnings": "https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/gdscript/gdscript_warning.cpp"
+  },
+  "rules": [
+    { "annotations": ["export_range"], "arguments": [3, 4, 5], "source": "values", "kind": 1, "quoted": true, "values": ["or_greater", "or_less", "hide_slider"] },
+    { "annotations": ["export_exp_easing"], "arguments": [0, 1], "source": "values", "kind": 1, "quoted": true, "values": ["attenuation", "inout"] },
+    { "annotations": ["rpc"], "arguments": [0, 1, 2], "source": "values", "kind": 1, "quoted": true, "values": ["call_local", "call_remote", "any_peer", "authority", "reliable", "unreliable", "unreliable_ordered"] },
+    { "annotations": ["warning_ignore", "warning_ignore_start", "warning_ignore_restore"], "source": "warnings", "kind": 1, "quoted": true },
+    { "annotations": ["export_custom"], "arguments": [0], "source": "enum_constants", "kind": 21, "quoted": false, "enum_type": "@GlobalScope.PropertyHint" },
+    { "annotations": ["export_custom"], "arguments": [2], "source": "enum_constants", "kind": 21, "quoted": false, "enum_type": "@GlobalScope.PropertyUsageFlags" },
+    { "annotations": ["export_node_path"], "source": "node_classes", "kind": 7, "quoted": true, "base": "Node" }
+  ],
+  "warnings": [
+    "unassigned_variable", "unassigned_variable_op_assign", "unused_variable", "unused_local_constant",
+    "unused_private_class_variable", "unused_parameter", "unused_signal", "shadowed_variable",
+    "shadowed_variable_base_class", "shadowed_global_identifier", "unreachable_code", "unreachable_pattern",
+    "standalone_expression", "standalone_ternary", "incompatible_ternary", "untyped_declaration",
+    "inferred_declaration", "unsafe_property_access", "unsafe_method_access", "unsafe_cast",
+    "unsafe_call_argument", "unsafe_void_return", "return_value_discarded", "static_called_on_instance",
+    "missing_tool", "redundant_static_unload", "redundant_await", "assert_always_true", "assert_always_false",
+    "integer_division", "narrowing_conversion", "int_as_enum_without_cast", "int_as_enum_without_match",
+    "enum_variable_without_default", "empty_file", "deprecated_keyword", "confusable_identifier",
+    "confusable_local_declaration", "confusable_local_usage", "confusable_capture_reassignment",
+    "inference_on_variant", "native_method_override", "get_node_default_without_onready", "onready_with_export"
+  ]
+}
