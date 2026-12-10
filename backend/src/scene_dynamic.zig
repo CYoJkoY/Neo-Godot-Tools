@@ -170,6 +170,10 @@ const Walk = struct {
     /// reach keeps same-named locals shadowing them.
     const member_depth = std.math.maxInt(usize) - 1;
 
+    /// Members live outside every function body, so a member initialized with
+    /// `$Path`, `%Unique` or a provable construction is visible to every method.
+    /// A member that cannot be modeled is rolled back, including any call or
+    /// attachment recorded while walking its initializer.
     fn members(self: *Walk, function: usize) std.mem.Allocator.Error!void {
         const input = self.input;
         const tokens = input.tokens;
@@ -179,22 +183,18 @@ const Walk = struct {
             if (tokens[index].indent != indent) continue;
             if (index + 1 >= tokens.len or tokens[index + 1].kind != .identifier) continue;
             const end = self.lineEnd(index);
-            var equals: ?usize = null;
-            for (index + 2..end) |cursor| {
-                if (!input.is(cursor, "=") and !input.is(cursor, ":=")) continue;
-                equals = cursor;
-                break;
-            }
-            const value = equals orelse continue;
-            if (try self.nodePath(value + 1, end) == null) continue;
-            self.member_mode = true;
             const before = self.result.nodes.items.len;
             const before_members = self.result.members.items.len;
-            if (!try self.statement(index, end, before, member_depth)) {
-                self.result.nodes.shrinkRetainingCapacity(before);
-                self.result.members.shrinkRetainingCapacity(before_members);
-            }
+            const before_calls = self.result.calls.items.len;
+            const before_touched = self.result.touched;
+            self.member_mode = true;
+            const accepted = try self.statement(index, end, before, member_depth);
             self.member_mode = false;
+            if (accepted) continue;
+            self.result.nodes.shrinkRetainingCapacity(before);
+            self.result.members.shrinkRetainingCapacity(before_members);
+            self.result.calls.shrinkRetainingCapacity(before_calls);
+            self.result.touched = before_touched;
         }
     }
 
@@ -512,6 +512,20 @@ const Walk = struct {
                 const original = result.nodes.items[node_index].alias_of orelse node_index;
                 parent = result.nodes.items[original].path orelse return false;
                 call += 2;
+            }
+        }
+        // A literal parent expression such as `$Panel.add_child(child)`,
+        // `get_node("Panel").add_child(child)` or Godot 4's
+        // `%Unique.add_child(child)` supplies the parent path directly.
+        if (!input.is(call, "add_child")) {
+            var dot = call;
+            while (dot + 2 < end) : (dot += 1) {
+                if (!input.is(dot, ".") or !input.is(dot + 1, "add_child") or !input.is(dot + 2, "(")) continue;
+                const close = self.matching(dot + 2, end) orelse return false;
+                if (close != end - 1) return false;
+                parent = (try self.nodePath(begin, dot)) orelse return false;
+                call = dot + 1;
+                break;
             }
         }
         if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
