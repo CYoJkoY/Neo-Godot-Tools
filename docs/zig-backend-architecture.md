@@ -1070,6 +1070,12 @@ structural change that alters the entry count has no base for index deltas and t
 full outline. Names and details are base64-encoded UTF-16LE because JSON strings cannot carry
 unpaired surrogates.
 
+The workspace index has no entry-count ceiling: file, scene, resource-header and resource-UID maps
+grow with allocator capacity, and `workspace/updateBatch` no longer rejects batches by file count.
+Aggregate workspace source remains capped at 128 Mi UTF-16 code units, which is an explicit memory
+budget rather than a fixed number of indexed files. These limits are separate from the editor
+document cache above.
+
 ### Measurements
 
 `tools/profile_native_documents.ts` compares the ReleaseSafe sidecar with the TypeScript outline on
@@ -1112,6 +1118,12 @@ validated in full before any file is stored, so a duplicate URI, unsupported enc
 base64 rejects the request without leaving a partial index. An empty `files` array is a no-op that
 echoes `revision`. Single-file `workspace/update`, `workspace/remove` and `workspace/clear` remain for
 incremental changes.
+
+Workspace file, scene, resource-header and resource-UID maps grow with allocator capacity and do not
+impose an entry-count ceiling. Workspace source text remains bounded to 128 Mi UTF-16 code units in
+aggregate to keep memory use explicit; a batch is rejected only when its revision range overflows or
+an individual update exceeds that source budget. The separate editor-document cache retains its own
+128-document and 32 Mi UTF-16 code-unit limits.
 
 Zig parses changed files and caches their lexical bindings. Linking resolves unique `class_name`
 declarations, named inheritance and explicit class/member access, rejecting ambiguous class names.

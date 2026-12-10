@@ -37,13 +37,12 @@ pub const Registry = struct {
         self.ids.deinit();
     }
 
-    pub fn set(self: *Registry, uri: []const u8, id: ?u64) (Allocator.Error || error{CapacityExceeded})!void {
+    pub fn set(self: *Registry, uri: []const u8, id: ?u64) Allocator.Error!void {
         if (id == null) {
             self.remove(uri);
             return;
         }
         if (self.paths.get(uri)) |previous| if (previous == id.?) return;
-        if (self.paths.count() >= 8192 and !self.paths.contains(uri)) return error.CapacityExceeded;
         try self.paths.ensureUnusedCapacity(1);
         try self.ids.ensureUnusedCapacity(1);
         const owned = try self.allocator.dupe(u8, uri);
@@ -108,4 +107,16 @@ test "UID registry invalidates old mappings and rejects duplicate identities unt
     try std.testing.expectEqualStrings("file:///project/b.gd", registry.resolve(2).?);
     try registry.set("file:///project/b.gd", null);
     try std.testing.expect(registry.resolve(2) == null);
+}
+
+test "UID registry grows past eight thousand entries without dropping data" {
+    var registry = Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    var buffer: [32]u8 = undefined;
+    for (0..8193) |index| {
+        try registry.set(try std.fmt.bufPrint(&buffer, "file:///project/{d}.gd", .{index}), @intCast(index + 1));
+    }
+    try std.testing.expectEqual(@as(usize, 8193), registry.paths.count());
+    try std.testing.expectEqualStrings("file:///project/0.gd", registry.resolve(1).?);
+    try std.testing.expectEqualStrings("file:///project/8192.gd", registry.resolve(8193).?);
 }
