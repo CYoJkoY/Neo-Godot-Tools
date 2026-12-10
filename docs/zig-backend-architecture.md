@@ -1334,6 +1334,12 @@ same name shadow those members, and rebinding an alias to a constructor or attac
 turns the binding into a real dynamic node. A path whose parent cannot be followed statically, such as
 `$RuntimeParent/Nested` before the parent is attached, stays relative to the script's node and is
 resolved against the merged static and dynamic graph.
+Member initializers are walked as if they ran before every method, so a member initialized with
+`preload(...).new()` or `.instantiate()` can be renamed and attached in any method; a member
+initializer that cannot be modeled is rolled back without leaving calls or attachments behind.
+The parent of `add_child` may also be a literal expression written directly in the statement:
+`$Panel.add_child(child)`, `get_node("Panel").add_child(child)`, `self.get_node("Panel").add_child(child)`
+and Godot 4's `%Unique.add_child(child)` attach to that path when the whole statement is the call.
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
 flag; a dynamic boolean, a third argument or the `internal` flag is not modeled, since an internal
 child is hidden from path lookup.

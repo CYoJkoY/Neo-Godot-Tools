@@ -3333,6 +3333,81 @@ test "member and local path aliases resolve dynamic scene parents" {
     }
 }
 
+test "member initializers attach dynamic nodes from other methods" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "@onready var owned = preload(\"res://widget.gd\").new()\n" ++
+                "var unproven = compute()\n" ++
+                "func attach():\n" ++
+                "\towned.name = \"Owned\"\n" ++
+                "\tadd_child(owned)\n" ++
+                "\t$Owned.marker\n" ++
+                "func other():\n" ++
+                "\tunproven.name = \"Unproven\"\n" ++
+                "\tadd_child(unproven)\n" ++
+                "\t$Unproven.marker\n",
+        );
+        try store.put(2, root ++ "/caller.gd", source);
+        const owned = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Owned.marker")).? +
+            std.unicode.utf8ToUtf16LeStringLiteral("$Owned.").len;
+        const owned_result = try store.query(store.revision, root ++ "/caller.gd", owned, true, true);
+        try std.testing.expect(owned_result.resolved);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", owned_result.locations[0].uri);
+        const unproven = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Unproven.marker")).? +
+            std.unicode.utf8ToUtf16LeStringLiteral("$Unproven.").len;
+        const unproven_result = try store.query(store.revision, root ++ "/caller.gd", unproven, true, true);
+        try std.testing.expect(!unproven_result.resolved);
+    }
+}
+
+test "literal parent expressions resolve dynamic scene attachment paths" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n");
+        inline for (.{
+            .{ "\t$Panel.add_child(child)\n\t$Panel/Made.marker\n", true },
+            .{ "\tget_node(\"Panel\").add_child(child)\n\t$Panel/Made.marker\n", true },
+            .{ "\tself.get_node(\"Panel\").add_child(child)\n\t$Panel/Made.marker\n", true },
+            .{ "\t$Panel.add_child(child, true)\n\t$Panel/Made.marker\n", true },
+            .{ "\t$Panel/Marker.add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\t$Missing.add_child(child)\n\t$Missing/Made.marker\n", false },
+            .{ "\tchild.add_child(grand)\n\t$Made/Grand.marker\n", false },
+        }) |case| {
+            const expected = case[1];
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++
+                "\tvar grand = preload(\"res://widget.gd\").new()\n\tgrand.name = \"Grand\"\n" ++ case[0]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(expected, result.resolved);
+        }
+    }
+}
+
 test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
