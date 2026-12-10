@@ -32,6 +32,7 @@ pub const Query = struct {
         if (operand != .integer) return null;
         const operator = self.text(operation.operator);
         if (std.mem.eql(u16, operator, &.{'+'})) return operand;
+        if (std.mem.eql(u16, operator, &.{'~'})) return .{ .integer = ~operand.integer };
         if (!std.mem.eql(u16, operator, &.{'-'})) return null;
         return .{ .integer = std.math.sub(i64, 0, operand.integer) catch return null };
     }
@@ -44,7 +45,11 @@ pub const Query = struct {
         if (std.mem.eql(u16, operator, &.{'+'})) return .{ .integer = std.math.add(i64, left.integer, right.integer) catch return null };
         if (std.mem.eql(u16, operator, &.{'-'})) return .{ .integer = std.math.sub(i64, left.integer, right.integer) catch return null };
         if (std.mem.eql(u16, operator, &.{'*'})) return .{ .integer = std.math.mul(i64, left.integer, right.integer) catch return null };
+        if (std.mem.eql(u16, operator, &.{'&'})) return .{ .integer = left.integer & right.integer };
+        if (std.mem.eql(u16, operator, &.{'|'})) return .{ .integer = left.integer | right.integer };
+        if (std.mem.eql(u16, operator, &.{'^'})) return .{ .integer = left.integer ^ right.integer };
         if (right.integer == 0) return null;
+        if (left.integer == std.math.minInt(i64) and right.integer == -1) return null;
         if (std.mem.eql(u16, operator, &.{'/'})) return .{ .integer = @divTrunc(left.integer, right.integer) };
         if (std.mem.eql(u16, operator, &.{'%'})) return .{ .integer = @rem(left.integer, right.integer) };
         return null;
@@ -367,4 +372,29 @@ test "container keys follow each Godot generation's integer prefix casing" {
     try expectSelection("[10, 20][0B1]", "20");
     try expectSelectionFor("[10, 20][0X1]", null, true);
     try expectSelectionFor("[10, 20][0B1]", null, true);
+}
+
+test "constant keys reject signed division overflow without crashing" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("[10][(-9223372036854775807 - 1) / -1]", null, godot3);
+        try expectSelectionFor("[10][(-9223372036854775807 - 1) % -1]", null, godot3);
+        try expectSelectionFor("{(-9223372036854775807 - 1) / -1: 10}[0]", null, godot3);
+        try expectSelectionFor("[10][-1 / 2]", "10", godot3);
+        try expectSelectionFor("[10][-2 % 2]", "10", godot3);
+    }
+}
+
+test "constant bitwise keys select exact array and dictionary elements" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("[10, 20][3 & 1]", "20", godot3);
+        try expectSelectionFor("[10, 20][0 | 1]", "20", godot3);
+        try expectSelectionFor("[10, 20][3 ^ 2]", "20", godot3);
+        try expectSelectionFor("[10, 20][~(-2)]", "20", godot3);
+        try expectSelectionFor("{~0: 10}[-1]", "10", godot3);
+        try expectSelectionFor("{3 & 1: 10, 2: 20}[0 | 1]", "10", godot3);
+        try expectSelectionFor("[10, 20][(0 | 1) & 3 ^ 0]", "20", godot3);
+        try expectSelectionFor("{1: 10, 3 & 1: 20}[1]", null, godot3);
+        try expectSelectionFor("[10][true & 1]", null, godot3);
+        try expectSelectionFor("[10][~false]", null, godot3);
+    }
 }

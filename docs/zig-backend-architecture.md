@@ -1490,12 +1490,15 @@ This is expression selection, not homogeneous-element generic inference or runti
 Literal-origin selection currently applies to inferred values; an explicit untyped `Array` or
 `Dictionary` annotation supplies only its declared container type. Integer keys accept bounded signed
 64-bit values with decimal, hexadecimal or binary digits and valid separators. Constant integer keys
-also fold `+`, `-`, `*`, `/` and `%` over those literals and signed operands, so `[10, 20][0 + 1]` and
-`{1 + 1: value}[2]` select their entries; overflow and division by zero stay unresolved. Simple quoted
+also fold `+`, `-`, `*`, `/`, `%`, `&`, `|` and `^`, and unary `~`, over those literals and signed
+operands, so `[10, 20][0 + 1]`, `[10, 20][~(-2)]` and `{3 & 1: value}[0 | 1]` select their entries.
+Overflow, division by zero and the minimum signed integer divided or reduced modulo `-1` stay
+unresolved instead of crashing the sidecar. These keys preserve cross-file definitions and completion
+ownership, with links invalidated on edits or removal. Simple quoted
 strings preserve UTF-16, but escaped, prefixed and multiline
 keys and dynamic indices remain unresolved. A dictionary with an unknown key or
-duplicate matching keys also stays unresolved. The expression tree and entry storage each have 96
-slots and recursion is bounded to 32 steps. Selection follows initializers without tracking later
+duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
+expression, while recursion is bounded to 32 steps. Selection follows initializers without tracking later
 container mutation or arbitrary assignments. Distinct literal origins in return branches do not
 merge into a generic element type. Typed-container annotations continue to use their declared element
 type independently of the index or literal contents.
