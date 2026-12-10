@@ -715,7 +715,7 @@ pub const Store = struct {
         if (token.kind != .identifier) return null;
         if (receiver_expression.isNodePathSegment(file.document.source, file.snapshot.tokens, index)) return null;
         if (index > 0 and is(file, index - 1, ".")) {
-            if (self.memberOwner(file, index - 1)) |owner| return self.member(owner, text(file, index), 0);
+            if (self.memberOwner(file, index - 1) catch null) |owner| return self.member(owner, text(file, index), 0);
             if (!self.godot3 and index >= 2 and is(file, index - 2, "super")) return null;
         }
         if (file.snapshot.declarations[index]) |offset| return .{ .file = file.id, .offset = offset };
@@ -725,9 +725,10 @@ pub const Store = struct {
         return self.member(self.baseClass(file, scope) orelse return null, text(file, index), 0);
     }
 
-    fn memberOwner(self: *Store, file: *const File, dot: usize) ?Key {
-        const tree = receiver_expression.endingAt(file.document.source, file.snapshot.tokens, dot) orelse return null;
-        return (self.expressionValue(file, &tree, tree.root, null, 0) orelse return null).script;
+    fn memberOwner(self: *Store, file: *const File, dot: usize) Allocator.Error!?Key {
+        var tree = try receiver_expression.endingAt(self.allocator, file.document.source, file.snapshot.tokens, dot) orelse return null;
+        defer tree.deinit();
+        return ((try self.expressionValue(file, &tree, tree.root, null, 0)) orelse return null).script;
     }
 
     fn returnTypeToken(file: *const File, declaration: parser.Declaration) ?usize {
@@ -742,15 +743,16 @@ pub const Store = struct {
         return null;
     }
 
-    fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) ?Value {
+    fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32) return null;
         const body = declaration.body_range orelse return null;
         const flow = control_flow.analyze(.{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
         if (!flow.always_returns or flow.count == 0) return null;
         var inferred: ?Value = null;
         for (flow.returns[0..flow.count]) |index| {
-            const tree = receiver_expression.initializer(file.document.source, file.snapshot.tokens, index + 1) orelse return null;
-            const value = self.expressionValue(file, &tree, tree.root, api, depth + 1) orelse return null;
+            var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, index + 1) orelse return null;
+            defer tree.deinit();
+            const value = (try self.expressionValue(file, &tree, tree.root, api, depth + 1)) orelse return null;
             if (inferred) |previous| {
                 if (!std.meta.eql(previous, value)) return null;
             } else {
@@ -760,19 +762,19 @@ pub const Store = struct {
         return inferred;
     }
 
-    fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) ?Value {
+    fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32) return null;
         const file = self.fileFor(target.file) orelse return null;
         const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
         if (called) {
             if (declaration.kind != .function) return null;
-            if (returnTypeToken(file, declaration)) |return_type| return self.annotationValue(file, return_type, api, depth + 1);
-            return self.inferredFunctionValue(file, declaration, api, depth + 1);
+            if (returnTypeToken(file, declaration)) |return_type| return try self.annotationValue(file, return_type, api, depth + 1);
+            return self.inferredFunctionValue(file, declaration, api, depth + 1) catch null;
         }
         if (declaration.kind == .class) return self.valueForScript(target, api, depth + 1);
         if (declaration.kind != .variable and declaration.kind != .constant) return null;
         for (file.snapshot.tokens, 0..) |token, index| {
-            if (token.start == target.offset) return self.valueReceiver(file, index, api, depth + 1);
+            if (token.start == target.offset) return try self.valueReceiver(file, index, api, depth + 1);
         }
         return null;
     }
@@ -787,12 +789,12 @@ pub const Store = struct {
         for (file.snapshot.tokens, 0..) |token, index| {
             if (is(file, index, ".") and token.end == offset) {
                 member_access = true;
-                owner = self.memberOwner(file, index);
+                owner = self.memberOwner(file, index) catch null;
                 break;
             }
             if (token.kind == .identifier and token.start <= offset and offset <= token.end and index > 0 and is(file, index - 1, ".")) {
                 member_access = true;
-                owner = self.memberOwner(file, index - 1);
+                owner = self.memberOwner(file, index - 1) catch null;
                 break;
             }
         }
@@ -1048,39 +1050,36 @@ pub const Store = struct {
         return if (std.mem.lastIndexOfScalar(u8, path, '/')) |end| path[0..end] else "";
     }
 
-    fn followScenePath(graph: SceneNodes, from: []const u8, path: []const u8, buffer: *[1024]u8) ?[]const u8 {
+    fn followScenePath(allocator: Allocator, graph: SceneNodes, from: []const u8, path: []const u8) Allocator.Error!?[]const u8 {
         if (path.len == 0 or path[0] == '/' or std.mem.indexOfAny(u8, path, ":\\\x00\r\n") != null) return null;
-        @memcpy(buffer[0..from.len], from);
-        var current = from.len;
+        var buffer: std.ArrayList(u8) = .empty;
+        errdefer buffer.deinit(allocator);
+        try buffer.appendSlice(allocator, from);
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         while (parts.next()) |part| {
-            const current_path = buffer[0..current];
+            const current_path = buffer.items;
             if (std.mem.eql(u8, part, ".")) continue;
             if (std.mem.eql(u8, part, "..")) {
-                if (current == 0) return null;
-                current = sceneParent(current_path).len;
+                if (buffer.items.len == 0) return null;
+                buffer.shrinkRetainingCapacity(sceneParent(current_path).len);
             } else if (part[0] == '%') {
                 const node = (graph.get(current_path) orelse return null) orelse return null;
                 const found = sceneUnique(graph, current_path, part[1..]) orelse if (node.owner) |owner| sceneUnique(graph, owner, part[1..]) orelse return null else return null;
-                @memcpy(buffer[0..found.len], found);
-                current = found.len;
+                buffer.clearRetainingCapacity();
+                try buffer.appendSlice(allocator, found);
             } else {
-                const separator: usize = if (current > 0) 1 else 0;
-                if (part.len > buffer.len - current -| separator) return null;
-                if (separator != 0) buffer[current] = '/';
-                current += separator;
-                @memcpy(buffer[current..][0..part.len], part);
-                current += part.len;
+                if (buffer.items.len != 0) try buffer.append(allocator, '/');
+                try buffer.appendSlice(allocator, part);
             }
-            const reached = (graph.get(buffer[0..current]) orelse null) orelse return null;
+            const reached = (graph.get(buffer.items) orelse null) orelse return null;
             if (reached.instance and reached.base_uri == null and reached.base_uid == null) return null;
         }
-        return buffer[0..current];
+        return buffer.items;
     }
 
-    fn scenePathValue(self: *Store, file: *const File, start: usize, units: []const u16, api: ?engine_api.Api) ?Value {
+    fn scenePathValue(self: *Store, file: *const File, start: usize, units: []const u16, api: ?engine_api.Api) !?Value {
         if (!std.meta.eql(enclosingClass(file, start), rootClass(file))) return null;
-        if (units.len == 0 or units.len > 1024) return null;
+        if (units.len == 0) return null;
         const autoload_prefix = std.unicode.utf8ToUtf16LeStringLiteral("/root/");
         if (std.mem.startsWith(u16, units, autoload_prefix)) {
             const autoload = self.autoloads.get(std.mem.sliceAsBytes(units[autoload_prefix.len..])) orelse return null;
@@ -1096,19 +1095,20 @@ pub const Store = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const allocator = scratch.allocator();
-        const dynamic = self.analyzeDynamicScene(allocator, file, start) catch return null;
-        var utf8: [3 * 1024]u8 = undefined;
-        const path = utf8[0 .. std.unicode.utf16LeToUtf8(&utf8, units) catch return null];
-        var buffer: [1024]u8 = undefined;
+        const dynamic = try self.analyzeDynamicScene(allocator, file, start);
+        const path = std.unicode.utf16LeToUtf8Alloc(allocator, units) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         var common: ?Value = null;
         for (origins.items) |origin| {
             const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return null;
-            const graph = (self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api) catch return null) orelse {
+            const graph = (try self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api)) orelse {
                 if (!dynamic.touched and dynamic.complete) return null;
                 common = .{ .native = "Node" };
                 continue;
             };
-            const target = followScenePath(graph, origin.path, path, &buffer) orelse {
+            const target = (try followScenePath(allocator, graph, origin.path, path)) orelse {
                 if (!dynamic.touched and dynamic.complete) return null;
                 common = .{ .native = "Node" };
                 continue;
@@ -1167,7 +1167,7 @@ pub const Store = struct {
     /// unproven.
     fn sceneConstructorValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, base: receiver_expression.Node, catalog: ?engine_api.Api) Allocator.Error!?Value {
         if (base.value != .call) return null;
-        if ((!is(file, base.start, "preload") and !is(file, base.start, "load")) or base.end != base.start + 4 or tree.nodes[base.value.call].value != .name or self.resolve(file, base.start) != null) return null;
+        if ((!is(file, base.start, "preload") and !is(file, base.start, "load")) or base.end != base.start + 4 or tree.nodes.items[base.value.call].value != .name or self.resolve(file, base.start) != null) return null;
         const token = file.snapshot.tokens[base.start + 2];
         if (token.kind != .string or token.end <= token.start + 2 or token.end > file.document.source.len) return null;
         const literal = file.document.source[token.start..token.end];
@@ -1192,24 +1192,25 @@ pub const Store = struct {
     }
 
     fn dynamicSceneConstructor(self: *Store, file: *const File, bounds: receiver_expression.Bounds, catalog: engine_api.Api) Allocator.Error!?Value {
-        const tree = receiver_expression.between(file.document.source, file.snapshot.tokens, bounds) orelse return null;
-        const root = tree.nodes[tree.root].value;
+        var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, bounds) orelse return null;
+        defer tree.deinit();
+        const root = tree.nodes.items[tree.root].value;
         if (root != .call) return null;
-        const callee = tree.nodes[root.call].value;
+        const callee = tree.nodes.items[root.call].value;
         if (callee != .member) return null;
         const constructs_script = is(file, callee.member.name, "new");
         const scene_method = if (self.godot3) "instance" else "instantiate";
         if (!constructs_script and !is(file, callee.member.name, scene_method)) return null;
-        const base = tree.nodes[callee.member.base];
+        const base = tree.nodes.items[callee.member.base];
         if (!constructs_script) return self.sceneConstructorValue(file, &tree, base, catalog);
         const value = switch (base.value) {
             .name, .member => value: {
                 if (is(file, base.start, "self") or is(file, base.start, "super")) return null;
                 if (typeNameEnd(file, base.start, base.end) != base.end) return null;
-                break :value self.resolveTypeName(file, base.start, base.end, catalog, 1) orelse return null;
+                break :value (try self.resolveTypeName(file, base.start, base.end, catalog, 1)) orelse return null;
             },
             .call => |index| value: {
-                if (!is(file, base.start, "preload") or base.end != base.start + 4 or tree.nodes[index].value != .name or self.resolve(file, base.start) != null) return null;
+                if (!is(file, base.start, "preload") or base.end != base.start + 4 or tree.nodes.items[index].value != .name or self.resolve(file, base.start) != null) return null;
                 const owner = self.scripts.get(.{ .file = file.id, .offset = file.snapshot.tokens[base.start + 2].start }) orelse return null;
                 break :value self.valueForScript(owner, catalog, 1);
             },
@@ -1241,14 +1242,13 @@ pub const Store = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            var buffer: [1024]u8 = undefined;
-            const absolute = (try dynamicScenePath(allocator, graph, origin, path, self.godot3, &buffer)) orelse return null;
-            if (absolute.len > 1023 or graph.contains(absolute)) return null;
+            const absolute = (try dynamicScenePath(allocator, graph, origin, path, self.godot3)) orelse return null;
+            if (graph.contains(absolute)) return null;
             const value = (try self.dynamicSceneConstructor(file, node.initializer orelse return null, catalog)) orelse return null;
             if (value.script) |script| {
                 if (node.calls_set_name and self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("set_name"), 0) != null) return null;
             }
-            const annotation = if (node.annotation) |bounds| self.resolveTypeName(file, bounds.start, bounds.end, catalog, 0) orelse return null else null;
+            const annotation = if (node.annotation) |bounds| (try self.resolveTypeName(file, bounds.start, bounds.end, catalog, 0)) orelse return null else null;
             if (annotation) |expected| {
                 if (expected.script != null and !std.meta.eql(expected.script, value.script)) return null;
             }
@@ -1287,21 +1287,21 @@ pub const Store = struct {
     /// Resolves the parent part of a dynamically added node path so that
     /// aliases such as `$Child`, `%Unique` or `$"../Inherited"` are expanded
     /// against the scene before the new node name is appended.
-    fn dynamicScenePath(allocator: Allocator, graph: SceneNodes, origin: SceneOrigin, path: []const u8, godot3: bool, buffer: *[1024]u8) Allocator.Error!?[]const u8 {
+    fn dynamicScenePath(allocator: Allocator, graph: SceneNodes, origin: SceneOrigin, path: []const u8, godot3: bool) Allocator.Error!?[]const u8 {
         if (godot3 and std.mem.indexOfScalar(u8, path, '%') != null) return null;
         if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| {
             // A path such as `$Child/NewNode` expands its parent against the
             // scene. When the parent cannot be followed statically, the path is
             // still a plain relative path whose leading segments may name
             // dynamically attached nodes, so keep it relative to the origin.
-            if (followScenePath(graph, origin.path, path[0..index], buffer)) |parent| {
+            if (try followScenePath(allocator, graph, origin.path, path[0..index])) |parent| {
                 if (parent.len == 0) return path[index + 1 ..];
                 return try allocator.print("{s}/{s}", .{ parent, path[index + 1 ..] });
             }
             return try sceneJoin(allocator, origin.path, path);
         }
         if (path.len != 0 and (path[0] == '%' or std.mem.startsWith(u8, path, "../") or std.mem.startsWith(u8, path, "./") or std.mem.eql(u8, path, "..") or std.mem.eql(u8, path, "."))) {
-            return followScenePath(graph, origin.path, path, buffer) orelse null;
+            return try followScenePath(allocator, graph, origin.path, path);
         }
         return try sceneJoin(allocator, origin.path, path);
     }
@@ -1437,8 +1437,7 @@ pub const Store = struct {
                     valid = false;
                     break;
                 };
-                var buffer: [1024]u8 = undefined;
-                if (followScenePath(attached_graph, attachment.path, path, &buffer) == null) {
+                if (try followScenePath(allocator, attached_graph, attachment.path, path) == null) {
                     valid = false;
                     break;
                 }
@@ -1477,7 +1476,7 @@ pub const Store = struct {
         return path;
     }
 
-    fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) ?Value {
+    fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) !?Value {
         if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
         var argument = name + 2;
         const tokens = file.snapshot.tokens;
@@ -1492,7 +1491,7 @@ pub const Store = struct {
         for (source[tokens[name + 1].end..tokens[argument_start].start]) |unit| if (unit != ' ' and unit != '\t') return null;
         for (source[tokens[argument].end..tokens[end - 1].start]) |unit| if (unit != ' ' and unit != '\t') return null;
         const literal = text(file, argument);
-        const value = self.scenePathValue(file, tokens[name].start, quotedScenePath(literal) orelse return null, api) orelse return null;
+        const value = (try self.scenePathValue(file, tokens[name].start, quotedScenePath(literal) orelse return null, api)) orelse return null;
         return if (value.script != null or value.native != null) value else null;
     }
 
@@ -1552,7 +1551,7 @@ pub const Store = struct {
         return catalogValue(literal.type_name, api orelse return null);
     }
 
-    fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+    fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32 or index >= file.snapshot.tokens.len) return null;
         if (file.snapshot.declarations[index]) |offset| {
             const target: Key = .{ .file = file.id, .offset = offset };
@@ -1560,11 +1559,12 @@ pub const Store = struct {
             for (file.snapshot.tokens, 0..) |token, declaration_index| {
                 if (token.start != offset) continue;
                 if (is(file, declaration_index + 1, ":")) {
-                    return self.annotationValue(file, declaration_index + 2, api, depth + 1);
+                    return try self.annotationValue(file, declaration_index + 2, api, depth + 1);
                 }
                 if (!is(file, declaration_index + 1, "=") and !is(file, declaration_index + 1, ":=")) return null;
                 const value_start = declaration_index + 2;
-                const tree = receiver_expression.initializer(file.document.source, file.snapshot.tokens, value_start) orelse return null;
+                var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, value_start) orelse return null;
+                defer tree.deinit();
                 return self.expressionValue(file, &tree, tree.root, api, depth + 1);
             }
             return null;
@@ -1578,7 +1578,7 @@ pub const Store = struct {
         }
         const name = text(file, index);
         const key = std.mem.sliceAsBytes(name);
-        if (scopeBaseMember(self, file, scope_owner, name)) |target| return self.scriptMemberValue(target, false, api, depth + 1);
+        if (scopeBaseMember(self, file, scope_owner, name)) |target| return try self.scriptMemberValue(target, false, api, depth + 1);
         if (self.globalOwner(name)) |owner| return self.valueForScript(owner, api, depth + 1);
         if (self.classes.contains(key)) return null;
         const catalog = api orelse return null;
@@ -1596,7 +1596,7 @@ pub const Store = struct {
         return self.member(self.baseClass(file, scope) orelse return null, name, 0);
     }
 
-    fn simpleTypeValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+    fn simpleTypeValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32 or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
         const name = text(file, index);
         const binding: ?Key = if (file.snapshot.declarations[index]) |offset|
@@ -1612,12 +1612,13 @@ pub const Store = struct {
                 if (declaration_index == 0 or !is(declaring, declaration_index - 1, "const")) return null;
                 if (!is(declaring, declaration_index + 1, "=") and !is(declaring, declaration_index + 1, ":=")) return null;
                 const start = declaration_index + 2;
-                const tree = receiver_expression.initializer(declaring.document.source, declaring.snapshot.tokens, start) orelse return null;
-                switch (tree.nodes[tree.root].value) {
-                    .name => |alias| return self.simpleTypeValue(declaring, alias, api, depth + 1),
-                    .member => return self.typeNameValue(declaring, start, api, depth + 1),
+                var tree = try receiver_expression.initializer(self.allocator, declaring.document.source, declaring.snapshot.tokens, start) orelse return null;
+                defer tree.deinit();
+                switch (tree.nodes.items[tree.root].value) {
+                    .name => |alias| return try self.simpleTypeValue(declaring, alias, api, depth + 1),
+                    .member => return try self.typeNameValue(declaring, start, api, depth + 1),
                     .call => |callee| {
-                        if (tree.nodes[callee].value != .name or !is(declaring, tree.nodes[callee].value.name, "preload") or tree.nodes[tree.root].end != start + 4) return null;
+                        if (tree.nodes.items[callee].value != .name or !is(declaring, tree.nodes.items[callee].value.name, "preload") or tree.nodes.items[tree.root].end != start + 4) return null;
                         const owner = self.scripts.get(.{ .file = declaring.id, .offset = declaring.snapshot.tokens[start + 2].start }) orelse return null;
                         return self.valueForScript(owner, api, depth + 1);
                     },
@@ -1644,13 +1645,13 @@ pub const Store = struct {
         return end;
     }
 
-    fn typeNameValue(self: *Store, file: *const File, start: usize, api: ?engine_api.Api, depth: usize) ?Value {
+    fn typeNameValue(self: *Store, file: *const File, start: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         const end = typeNameEnd(file, start, file.snapshot.tokens.len) orelse return null;
         return self.resolveTypeName(file, start, end, api, depth);
     }
 
-    fn resolveTypeName(self: *Store, file: *const File, start: usize, end: usize, api: ?engine_api.Api, depth: usize) ?Value {
-        var value = self.simpleTypeValue(file, start, api, depth) orelse return null;
+    fn resolveTypeName(self: *Store, file: *const File, start: usize, end: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        var value = (try self.simpleTypeValue(file, start, api, depth)) orelse return null;
         var index = start + 2;
         while (index < end) : (index += 2) {
             const target = self.member(value.script orelse return null, text(file, index), 0) orelse return null;
@@ -1685,7 +1686,7 @@ pub const Store = struct {
         return .{ .end = end, .element = element };
     }
 
-    fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+    fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32) return null;
         const annotation = typeAnnotation(file, index) orelse return null;
         if (annotation.element) |element| {
@@ -1707,12 +1708,12 @@ pub const Store = struct {
         return .{ .native = class.name };
     }
 
-    fn memberValue(self: *Store, base: Value, name: []const u16, called: bool, api: ?engine_api.Api, recursion: usize) ?Value {
+    fn memberValue(self: *Store, base: Value, name: []const u16, called: bool, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
         if (!called and base.literal != null) {
-            if (self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
+            if (try self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
         }
-        if (called) if (self.genericArrayMember(base, name, api)) |value| return value;
-        if (base.script) |script| if (self.member(script, name, 0)) |target| return self.scriptMemberValue(target, called, api, recursion + 1);
+        if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
+        if (base.script) |script| if (self.member(script, name, 0)) |target| return try self.scriptMemberValue(target, called, api, recursion + 1);
         const catalog = api orelse return null;
         var current = base.native orelse return null;
         var depth: usize = 0;
@@ -1729,7 +1730,7 @@ pub const Store = struct {
         return null;
     }
 
-    fn genericArrayMember(self: *Store, base: Value, name: []const u16, api: ?engine_api.Api) ?Value {
+    fn genericArrayMember(self: *Store, base: Value, name: []const u16, api: ?engine_api.Api) Allocator.Error!?Value {
         const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
         if (godot3) return null;
         const element = base.element orelse return null;
@@ -1737,7 +1738,7 @@ pub const Store = struct {
         inline for (.{ "back", "front", "get", "max", "min", "pick_random", "pop_at", "pop_back", "pop_front" }) |method| {
             if (std.mem.eql(u16, name, std.unicode.utf8ToUtf16LeStringLiteral(method))) {
                 return switch (element) {
-                    .annotation => |reference| self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, 0),
+                    .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, 0),
                     .catalog => |type_name| catalogValue(type_name, api orelse return null),
                 };
             }
@@ -1796,12 +1797,12 @@ pub const Store = struct {
         return if (value.script == null) value.native else null;
     }
 
-    fn equalityOperand(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: engine_api.Api, depth: usize) ?[]const u8 {
+    fn equalityOperand(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: engine_api.Api, depth: usize) Allocator.Error!?[]const u8 {
         var index = node_index;
-        while (tree.nodes[index].value == .group) index = tree.nodes[index].value.group;
-        const expression = tree.nodes[index].value;
+        while (tree.nodes.items[index].value == .group) index = tree.nodes.items[index].value.group;
+        const expression = tree.nodes.items[index].value;
         if (expression == .literal and is(file, expression.literal, "null")) return "Nil";
-        const value = self.expressionValue(file, tree, node_index, api, depth) orelse return null;
+        const value = (try self.expressionValue(file, tree, node_index, api, depth)) orelse return null;
         if (value.script != null) return "Object";
         const name = value.native orelse return null;
         if (engine_api.builtinType(api, name) != null) return name;
@@ -1816,19 +1817,20 @@ pub const Store = struct {
 
     const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
 
-    fn literalMember(self: *Store, base: Value, access: LiteralAccess) ?Value {
+    fn literalMember(self: *Store, base: Value, access: LiteralAccess) Allocator.Error!?Value {
         if (access.depth >= 32) return null;
         const literal = base.literal orelse return null;
         const file = self.fileFor(literal.file) orelse return null;
-        const tree = receiver_expression.between(file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
+        var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
+        defer tree.deinit();
         const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (access.api) |api| std.mem.startsWith(u8, api.version, "3.") else false };
         const index = contents.select(tree.root, access.key) orelse return null;
         return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
     }
 
-    fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) ?Value {
+    fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32) return null;
-        switch (tree.nodes[node_index].value) {
+        switch (tree.nodes.items[node_index].value) {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
             .node_path => |bounds| {
@@ -1849,7 +1851,7 @@ pub const Store = struct {
                 return self.scenePathValue(file, bounds.start, path, api);
             },
             .unary => |operation| {
-                const value = self.expressionValue(file, tree, operation.operand, api, depth + 1) orelse return null;
+                const value = (try self.expressionValue(file, tree, operation.operand, api, depth + 1)) orelse return null;
                 if (value.script != null) return null;
                 const catalog = api orelse return null;
                 const name = scalar_expression.unary(.{ .source = file.document.source, .tokens = file.snapshot.tokens }, .{ .index = operation.operator, .operand = value.native orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
@@ -1860,37 +1862,37 @@ pub const Store = struct {
                 const context: scalar_expression.Context = .{ .source = file.document.source, .tokens = file.snapshot.tokens };
                 const equal = scalar_expression.isEquality(context, operation.operator);
                 const left = if (equal)
-                    self.equalityOperand(file, tree, operation.left, catalog, depth + 1)
+                    try self.equalityOperand(file, tree, operation.left, catalog, depth + 1)
                 else
-                    nativeOperand(self.expressionValue(file, tree, operation.left, catalog, depth + 1));
+                    nativeOperand(try self.expressionValue(file, tree, operation.left, catalog, depth + 1));
                 const right = if (equal)
-                    self.equalityOperand(file, tree, operation.right, catalog, depth + 1)
+                    try self.equalityOperand(file, tree, operation.right, catalog, depth + 1)
                 else
-                    nativeOperand(self.expressionValue(file, tree, operation.right, catalog, depth + 1));
+                    nativeOperand(try self.expressionValue(file, tree, operation.right, catalog, depth + 1));
                 const name = scalar_expression.binary(context, .{ .index = operation.operator, .left = left orelse return null, .right = right orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
                 return catalogValue(name, catalog);
             },
             .conditional => |operation| {
-                const left = self.expressionValue(file, tree, operation.when_true, api, depth + 1) orelse return null;
-                const right = self.expressionValue(file, tree, operation.when_false, api, depth + 1) orelse return null;
+                const left = (try self.expressionValue(file, tree, operation.when_true, api, depth + 1)) orelse return null;
+                const right = (try self.expressionValue(file, tree, operation.when_false, api, depth + 1)) orelse return null;
                 return if (std.meta.eql(left, right)) left else null;
             },
             .cast => |cast| {
                 const annotation = typeAnnotation(file, cast.target) orelse return null;
-                if (annotation.end != tree.nodes[node_index].end) return null;
+                if (annotation.end != tree.nodes.items[node_index].end) return null;
                 return self.annotationValue(file, cast.target, api, depth + 1);
             },
             .group => |value| return self.expressionValue(file, tree, value, api, depth + 1),
-            .container => |value| return .{ .native = if (value.kind == .array) "Array" else "Dictionary", .literal = .{ .file = file.id, .bounds = .{ .start = tree.nodes[node_index].start, .end = tree.nodes[node_index].end } } },
+            .container => |value| return .{ .native = if (value.kind == .array) "Array" else "Dictionary", .literal = .{ .file = file.id, .bounds = .{ .start = tree.nodes.items[node_index].start, .end = tree.nodes.items[node_index].end } } },
             .subscript => |access| {
-                const value = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
+                const value = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
                 if (value.literal != null) {
                     const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false };
                     return self.literalMember(value, .{ .key = contents.key(access.index) orelse return null, .api = api, .depth = depth + 1 });
                 }
                 if (value.element) |element| {
                     return switch (element) {
-                        .annotation => |reference| self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
+                        .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
                         .catalog => |name| catalogValue(name, api orelse return null),
                     };
                 }
@@ -1901,21 +1903,21 @@ pub const Store = struct {
                 return catalogValue(element, catalog);
             },
             .member => |access| {
-                const base = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
+                const base = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
                 return self.memberValue(base, text(file, access.name), false, api, depth + 1);
             },
-            .call => |callee| switch (tree.nodes[callee].value) {
+            .call => |callee| switch (tree.nodes.items[callee].value) {
                 .member => |access| {
-                    const base_node = tree.nodes[access.base];
+                    const base_node = tree.nodes.items[access.base];
                     const scene_method = if (self.godot3) "instance" else "instantiate";
                     if (is(file, access.name, scene_method) and base_node.value == .call) {
                         if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |value| return value;
                     }
-                    const base = self.expressionValue(file, tree, access.base, api, depth + 1) orelse return null;
-                    if (tree.nodes[access.base].value == .name and is(file, tree.nodes[access.base].value.name, "self")) {
+                    const base = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
+                    if (tree.nodes.items[access.base].value == .name and is(file, tree.nodes.items[access.base].value.name, "self")) {
                         if (base.script) |script| {
                             if (self.member(script, text(file, access.name), 0) == null) {
-                                if (self.sceneCallValue(file, access.name, tree.nodes[node_index].end, api)) |value| return value;
+                                if (try self.sceneCallValue(file, access.name, tree.nodes.items[node_index].end, api)) |value| return value;
                             }
                         }
                     }
@@ -1929,10 +1931,10 @@ pub const Store = struct {
                     const script = enclosingClass(file, file.snapshot.tokens[index].start);
                     if (self.member(script, text(file, index), 0)) |target| {
                         if (file.snapshot.declarations[index]) |binding| if (target.file != file.id or binding != target.offset) return null;
-                        return self.scriptMemberValue(target, true, api, depth + 1);
+                        return try self.scriptMemberValue(target, true, api, depth + 1);
                     }
                     if (file.snapshot.declarations[index] != null) return null;
-                    if ((is(file, index, "preload") or is(file, index, "load")) and tree.nodes[node_index].end == index + 4) {
+                    if ((is(file, index, "preload") or is(file, index, "load")) and tree.nodes.items[node_index].end == index + 4) {
                         const literal_index = index + 2;
                         const key: Key = .{ .file = file.id, .offset = file.snapshot.tokens[literal_index].start };
                         if (self.scripts.get(key)) |target| {
@@ -1941,12 +1943,12 @@ pub const Store = struct {
                         if (self.resource_literals.get(key)) |resource| return self.valueForResource(resource, api, depth + 1);
                     }
                     if (self.classes.contains(std.mem.sliceAsBytes(text(file, index))) or self.autoloads.contains(std.mem.sliceAsBytes(text(file, index)))) return null;
-                    if (self.sceneCallValue(file, index, tree.nodes[node_index].end, api)) |value| return value;
+                    if (try self.sceneCallValue(file, index, tree.nodes.items[node_index].end, api)) |value| return value;
                     if (api) |catalog| {
                         for (catalog.classes) |class| {
                             if (!equalName(text(file, index), class.name)) continue;
                             if (engine_api.builtinType(catalog, class.name) != null) {
-                                if (!self.constructorAccepts(file, tree, node_index, class, catalog, depth + 1)) return null;
+                                if (!try self.constructorAccepts(file, tree, node_index, class, catalog, depth + 1)) return null;
                                 return .{ .native = class.name };
                             }
                             return null;
@@ -1969,26 +1971,24 @@ pub const Store = struct {
     /// Bounded, conservative constructor check. It only rejects an argument list
     /// when every argument has a known type and no official constructor overload
     /// accepts it, mirroring the GDScript parser's own overload matching.
-    fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) bool {
+    fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) Allocator.Error!bool {
         if (depth >= 32) return true;
-        const call = tree.nodes[node_index];
+        const call = tree.nodes.items[node_index];
         const callee = call.value.call;
-        const open = tree.nodes[callee].end;
+        const open = tree.nodes.items[callee].end;
         if (open >= call.end or !is(file, open, "(") or !is(file, call.end - 1, ")")) return true;
-        const explicit = class.constructors orelse blk: {
-            var legacy: [64]engine_api.Member = undefined;
-            var count: usize = 0;
+        var legacy: std.ArrayList(engine_api.Member) = .empty;
+        defer legacy.deinit(self.allocator);
+        if (class.constructors == null) {
             for (class.members) |entry| {
                 if (!std.mem.eql(u8, entry.name, class.name)) continue;
                 if (!std.mem.eql(u8, entry.kind, "function")) continue;
-                if (count == legacy.len) break :blk null;
-                legacy[count] = entry;
-                count += 1;
+                try legacy.append(self.allocator, entry);
             }
-            break :blk if (count == 0) null else legacy[0..count];
-        };
-        var arguments: [16][]const u8 = undefined;
-        var count: usize = 0;
+        }
+        const explicit: ?[]const engine_api.Member = class.constructors orelse if (legacy.items.len == 0) null else legacy.items;
+        var arguments: std.ArrayList([]const u8) = .empty;
+        defer arguments.deinit(self.allocator);
         var all_known = true;
         var cursor = open + 1;
         const last = call.end - 1;
@@ -2006,12 +2006,12 @@ pub const Store = struct {
                 if (nesting == 0 and is(file, end, ",")) break;
             }
             if (end < last and !is(file, end, ",")) return true;
-            if (count == arguments.len) return true;
-            arguments[count] = self.argumentType(file, cursor, end, api, depth + 1) orelse "";
-            all_known = all_known and arguments[count].len > 0;
-            count += 1;
+            const argument = (try self.argumentType(file, cursor, end, api, depth + 1)) orelse "";
+            try arguments.append(self.allocator, argument);
+            all_known = all_known and argument.len > 0;
             cursor = end + 1;
         }
+        const count = arguments.items.len;
         if (!all_known) {
             // An unknown argument type can only be rejected when no overload
             // accepts the argument count at all.
@@ -2030,19 +2030,19 @@ pub const Store = struct {
             // constructor per convertible source type even when the type itself
             // declares no custom constructors.
             if (count > 1) return false;
-            if (std.mem.eql(u8, arguments[0], class.name)) return true;
-            return std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name);
+            if (std.mem.eql(u8, arguments.items[0], class.name)) return true;
+            return std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments.items[0], class.name);
         };
         if (count == 1) {
-            if (std.mem.eql(u8, arguments[0], class.name)) return true;
+            if (std.mem.eql(u8, arguments.items[0], class.name)) return true;
             // Godot 3's constructor list also contains one-argument implicit conversions.
-            if (std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name)) return true;
+            if (std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments.items[0], class.name)) return true;
         }
         for (constructors) |constructor| {
             const required = requiredCount(constructor);
             if (count < required or count > constructor.parameters.len) continue;
             var matches = true;
-            for (constructor.parameters[0..count], arguments[0..count]) |parameter, argument| {
+            for (constructor.parameters[0..count], arguments.items[0..count]) |parameter, argument| {
                 if (!engine_api.convertible(api, argument, parameter.type)) {
                     matches = false;
                     break;
@@ -2061,10 +2061,11 @@ pub const Store = struct {
         return required;
     }
 
-    fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) ?[]const u8 {
+    fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) !?[]const u8 {
         if (depth >= 32 or start >= end) return null;
-        const expression = receiver_expression.between(file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
-        const value = self.expressionValue(file, &expression, expression.root, api, depth + 1) orelse return null;
+        var expression = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
+        defer expression.deinit();
+        const value = (try self.expressionValue(file, &expression, expression.root, api, depth + 1)) orelse return null;
         if (value.script != null or value.native == null) return null;
         return value.native;
     }
@@ -2080,8 +2081,9 @@ pub const Store = struct {
                 index - 1
             else
                 continue;
-            const tree = receiver_expression.endingAt(file.document.source, file.snapshot.tokens, dot) orelse return .{ .member = true, .owner = null };
-            const value = self.expressionValue(file, &tree, tree.root, api, 0);
+            var tree = try receiver_expression.endingAt(self.allocator, file.document.source, file.snapshot.tokens, dot) orelse return .{ .member = true, .owner = null };
+            defer tree.deinit();
+            const value = try self.expressionValue(file, &tree, tree.root, api, 0);
             return .{ .member = true, .owner = if (value) |native| native.native else null };
         }
         return .{ .member = false, .owner = self.nativeBase(enclosingClass(file, offset), api, 0) };

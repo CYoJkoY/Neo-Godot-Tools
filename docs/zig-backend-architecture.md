@@ -1434,8 +1434,9 @@ grouping and balanced nested call arguments are supported. Script declarations a
 block same-name native method fallback, including through inferred aliases. Types are the catalog's
 declared results for the generic native chain: a plain `Node`-typed expression is not refined by a node path.
 A literal `$Path` or `get_node` scene receiver is resolved separately by the workspace scene graph, which
-does supply the attached script and native type. The tree is limited
-to 96 nodes and 32 recursive steps. In the Godot 4.5 profile, single-line `Array[T]` and
+does supply the attached script and native type. The tree's node, entry and delimiter
+storage grows with the expression; only the 32-step recursion depth remains a semantic limit.
+In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
 type `V`, not the key type `K`. This applies to parameter/variable/property annotations, explicit
@@ -1811,7 +1812,7 @@ backend/
   src/rename.zig     identifier validation and same-document rename planning
   src/symbol_index.zig workspace symbol store and ASCII collation
   src/workspace_index.zig cross-file bindings, native receiver inference and script-path links
-  src/receiver_expression.zig bounded postfix trees for native method/property result inference
+  src/receiver_expression.zig growable postfix trees for native method/property result inference
   src/container_literal.zig bounded literal keys and exact array/dictionary expression selection
   src/scalar_expression.zig unary/binary result typing over the receiver expression tree
   src/control_flow.zig bounded statement walk for reachable explicit script returns

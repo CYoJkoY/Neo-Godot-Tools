@@ -17,7 +17,7 @@ pub const Query = struct {
     }
 
     pub fn key(self: Query, index: usize) ?Key {
-        const node = self.tree.nodes[index];
+        const node = self.tree.nodes.items[index];
         return switch (node.value) {
             .group => |child| self.key(child),
             .literal => |token| self.literalKey(token),
@@ -62,7 +62,7 @@ pub const Query = struct {
     }
 
     pub fn select(self: Query, index: usize, target: Key) ?usize {
-        const container = switch (self.tree.nodes[index].value) {
+        const container = switch (self.tree.nodes.items[index].value) {
             .container => |value| value,
             else => return null,
         };
@@ -70,7 +70,7 @@ pub const Query = struct {
         if (container.kind == .array and target == .integer and target.integer < 0) {
             var length: i64 = 0;
             var entry = container.first;
-            while (entry) |entry_index| : (length += 1) entry = self.tree.entries[entry_index].next;
+            while (entry) |entry_index| : (length += 1) entry = self.tree.entries.items[entry_index].next;
             const normalized = length + target.integer;
             if (normalized < 0) return null;
             wanted = .{ .integer = normalized };
@@ -79,7 +79,7 @@ pub const Query = struct {
         var position: i64 = 0;
         var selected: ?usize = null;
         while (cursor) |entry_index| : (position += 1) {
-            const entry = self.tree.entries[entry_index];
+            const entry = self.tree.entries.items[entry_index];
             cursor = entry.next;
             const entry_key = if (container.kind == .array) Key{ .integer = position } else self.entryKey(entry) orelse return null;
             if (!equal(entry_key, wanted)) continue;
@@ -92,7 +92,7 @@ pub const Query = struct {
     fn entryKey(self: Query, entry: receiver.Entry) ?Key {
         const index = entry.key orelse return null;
         if (!entry.named_key) return self.key(index);
-        return .{ .string = self.text(self.tree.nodes[index].value.name) };
+        return .{ .string = self.text(self.tree.nodes.items[index].value.name) };
     }
 };
 
@@ -317,15 +317,17 @@ fn expectSelection(comptime input: []const u8, comptime expected: ?[]const u8) !
 }
 
 fn expectSelectionFor(comptime input: []const u8, comptime expected: ?[]const u8, comptime godot3: bool) !void {
+    const allocator = std.testing.allocator;
     const source = std.unicode.utf8ToUtf16LeStringLiteral(input);
-    const tokens = try lexer.lex(std.testing.allocator, source);
-    defer std.testing.allocator.free(tokens);
-    const tree = receiver.initializer(source, tokens, 0) orelse return error.TestUnexpectedResult;
-    const access = tree.nodes[tree.root].value.subscript;
+    const tokens = try lexer.lex(allocator, source);
+    defer allocator.free(tokens);
+    var tree = try receiver.initializer(allocator, source, tokens, 0) orelse return error.TestUnexpectedResult;
+    defer tree.deinit();
+    const access = tree.nodes.items[tree.root].value.subscript;
     const contents = Query{ .source = source, .tokens = tokens, .tree = &tree, .godot3 = godot3 };
     const selected = if (contents.key(access.index)) |target| contents.select(access.base, target) else null;
     if (expected == null) return std.testing.expect(selected == null);
-    const node = tree.nodes[selected orelse return error.TestUnexpectedResult];
+    const node = tree.nodes.items[selected orelse return error.TestUnexpectedResult];
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral(expected.?), source[tokens[node.start].start..tokens[node.end - 1].end]);
 }
 
