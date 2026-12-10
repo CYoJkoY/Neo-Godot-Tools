@@ -1226,15 +1226,15 @@ pub const Store = struct {
     }
 
     fn dynamicSceneGraph(self: *Store, allocator: Allocator, file: *const File, origin: SceneOrigin, base: SceneNodes, analysis: scene_dynamic.Analysis, api: ?engine_api.Api) Allocator.Error!?SceneNodes {
-        if (analysis.count == 0 and !analysis.touched) return base;
+        if (analysis.nodes.items.len == 0 and !analysis.touched) return base;
         if (!analysis.complete) return null;
         const catalog = api orelse try self.cachedCatalog();
-        for (analysis.calls[0..analysis.call_count]) |call| {
+        for (analysis.calls.items) |call| {
             if (self.resolve(file, call) != null or self.member(rootClass(file), text(file, call), 0) != null) return null;
         }
         var graph = base;
         if (analysis.touched) graph = try base.clone(allocator);
-        for (analysis.nodes[0..analysis.count]) |node| {
+        for (analysis.nodes.items) |node| {
             const relative = node.path orelse continue;
             // `var parent = $Path` aliases an existing scene node; it only
             // supplies the parent path for `parent.add_child(child)`.
@@ -3364,6 +3364,75 @@ test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
             try std.testing.expectEqualStrings("Node", context.owner orelse return error.TestUnexpectedResult);
         }
     }
+}
+
+test "dynamic scene constructors accept arguments without evaluating them" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nfunc _init(value: int):\n\tpass\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            .{ "\tvar child = preload(\"res://widget.gd\").new()\n", true },
+            .{ "\tvar child = preload(\"res://widget.gd\").new(1)\n", true },
+            .{ "\tvar child = preload(\"res://widget.gd\").new(1, 2)\n", true },
+            .{ "\tvar child = preload(\"res://widget.gd\").new(flag)\n", true },
+            .{ "\tvar child = preload(\"res://widget.gd\").new(1\n", false },
+            .{ "\tvar child = preload(\"res://widget.gd\").new(1) + 1\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++ case[0] ++
+                "\tchild.name = \"Runtime\"\n\tadd_child(child)\n\t$Runtime.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+        }
+    }
+}
+
+test "dynamic scene analysis grows past the former fixed node capacity" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+    var source = std.ArrayList(u16).empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n"));
+    var name_buffer: [32]u8 = undefined;
+    // 70 attached nodes: more than the former 64-node and 16-member limits.
+    for (0..70) |index| {
+        const name = try std.fmt.bufPrint(&name_buffer, "Node{d}", .{index});
+        var utf16: [64]u16 = undefined;
+        const units = utf16[0..try std.unicode.utf8ToUtf16Le(&utf16, name)];
+        var statement: [128]u8 = undefined;
+        const head = try std.fmt.bufPrint(&statement, "\tvar child{d} = preload(\"res://widget.gd\").new()\n\tchild{d}.name = \"", .{ index, index });
+        var head16: [128]u16 = undefined;
+        try source.appendSlice(allocator, head16[0..try std.unicode.utf8ToUtf16Le(&head16, head)]);
+        try source.appendSlice(allocator, units);
+        const tail = try std.fmt.bufPrint(&statement, "\"\n\tadd_child(child{d})\n", .{index});
+        var tail16: [128]u16 = undefined;
+        try source.appendSlice(allocator, tail16[0..try std.unicode.utf8ToUtf16Le(&tail16, tail)]);
+    }
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\t$Node69.marker\n"));
+    try store.put(store.revision + 1, root ++ "/caller.gd", source.items);
+    const marker = std.unicode.utf8ToUtf16LeStringLiteral("$Node69.marker");
+    const offset = std.mem.lastIndexOf(u16, source.items, marker).? + marker.len;
+    const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+    try std.testing.expect(result.resolved);
+    try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
 }
 
 test "workspace queries follow annotated script return chains for definitions references and completions" {
