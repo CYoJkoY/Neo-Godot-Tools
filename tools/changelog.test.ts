@@ -260,7 +260,8 @@ describe("tag-based changelog", () => {
 
 	it("triggers changelog synchronization on package version changes, not tags", () => {
 		const root = path.resolve(__dirname, "..");
-		const workflow = fs.readFileSync(path.join(root, ".github/workflows/changelog.yml"), "utf8");
+		// The repository is checked out with CRLF on Windows; the assertions describe lines, not endings.
+		const workflow = fs.readFileSync(path.join(root, ".github/workflows/changelog.yml"), "utf8").replace(/\r\n/g, "\n");
 		assert.match(workflow, /push:\n\s+paths:\n\s+- "package\.json"/);
 		assert.match(workflow, /Check whether package version changed/);
 		assert.match(workflow, /--pending-version/);

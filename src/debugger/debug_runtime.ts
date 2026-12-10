@@ -1,6 +1,13 @@
 import * as path from "node:path";
-
+import type { DebugProtocol } from "@vscode/debugprotocol";
+import { debug_source_uri } from "../utils/godot_utils";
 import { SceneTreeProvider } from "./scene_tree_provider";
+
+/** A stack frame source: `res://` maps into the project, engine paths stay absolute. */
+export function debug_source(project: string, file: string): DebugProtocol.Source {
+	const uri = debug_source_uri(project, file);
+	return { name: file, path: uri?.fsPath };
+}
 
 export interface GodotBreakpoint {
 	file: string;
@@ -142,14 +149,15 @@ export class GodotDebugData {
 
 		bps.push(bp);
 
-		if (this.projectPath) {
-			const out_file = `res://${path.relative(this.projectPath, bp.file)}`;
-			this.session?.controller.set_breakpoint(out_file.replace(/\\/g, "/"), line);
+		const out_file = this.get_breakpoint_path(bp.file);
+		if (out_file) {
+			this.session?.controller.set_breakpoint(out_file, line);
 		}
 	}
 
 	public remove_breakpoint(pathTo: string, line: number) {
-		const bps = this.breakpoints.get(pathTo);
+		const normalizedPath = pathTo.replace(/\\/g, "/");
+		const bps = this.breakpoints.get(normalizedPath);
 
 		if (bps) {
 			const index = bps.findIndex((bp) => {
@@ -158,9 +166,11 @@ export class GodotDebugData {
 			if (index !== -1) {
 				const bp = bps[index];
 				bps.splice(index, 1);
-				this.breakpoints.set(pathTo, bps);
-				const file = `res://${path.relative(this.projectPath, bp.file)}`;
-				this.session?.controller.remove_breakpoint(file.replace(/\\/g, "/"), bp.line);
+				this.breakpoints.set(normalizedPath, bps);
+				const file = this.get_breakpoint_path(bp.file);
+				if (file) {
+					this.session?.controller.remove_breakpoint(file, bp.line);
+				}
 			}
 		}
 	}
@@ -174,30 +184,28 @@ export class GodotDebugData {
 	}
 
 	public get_breakpoints(path: string) {
-		return this.breakpoints.get(path) || [];
+		return this.breakpoints.get(path.replace(/\\/g, "/")) || [];
 	}
 
 	public get_breakpoint_string() {
-		const breakpoints = this.get_all_breakpoints();
-		let output = "";
-		if (breakpoints.length > 0) {
-			output += ' --breakpoints "';
-			breakpoints.forEach((bp, i) => {
-				output += `${this.get_breakpoint_path(bp.file)}:${bp.line}`;
-				if (i < breakpoints.length - 1) {
-					output += ",";
-				}
-			});
-			output += '"';
-		}
-		return output;
+		const locations = this.get_all_breakpoints().flatMap((breakpoint) => {
+			const resource = this.get_breakpoint_path(breakpoint.file);
+			return resource ? [`${resource}:${breakpoint.line}`] : [];
+		});
+		return locations.length === 0 ? "" : ` --breakpoints "${locations.join(",")}"`;
 	}
 
 	public get_breakpoint_path(file: string) {
+		if (this.projectPath === "") return undefined;
 		const relativePath = path.relative(this.projectPath, file).replace(/\\/g, "/");
-		if (relativePath.length !== 0) {
+		if (relativePath.length !== 0 && relativePath !== ".." && !relativePath.startsWith("../") && !path.isAbsolute(relativePath)) {
 			return `res://${relativePath}`;
 		}
 		return undefined;
+	}
+
+	/** The local file behind an engine-reported path, or `undefined` when it has none. */
+	public local_path(file: string): string | undefined {
+		return debug_source_uri(this.projectPath, file)?.fsPath;
 	}
 }

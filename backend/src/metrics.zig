@@ -154,4 +154,3 @@ test "registry tracks the scratch peak" {
     try std.testing.expectEqual(@as(usize, 32), registry.scratch_last);
     try std.testing.expectEqual(@as(usize, 64), registry.scratch_peak);
 }
-

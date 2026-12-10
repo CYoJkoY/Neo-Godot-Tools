@@ -10,6 +10,9 @@ const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const metrics = @import("metrics.zig");
 const symbols = @import("symbol_index.zig");
+const documents = @import("document_store.zig");
+const workspaces = @import("workspace_index.zig");
+const workspace_io = @import("workspace_io.zig");
 
 fn framingDetail(err: protocol.FrameError) []const u8 {
     return switch (err) {
@@ -53,12 +56,49 @@ pub fn runWithStore(
     store: ?*symbols.Store,
     registry: ?*metrics.Registry,
 ) std.Io.Writer.Error!void {
+    return runWithDocuments(allocator, reader, writer, store, registry, null);
+}
+
+pub fn runWithDocuments(
+    allocator: Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    store: ?*symbols.Store,
+    registry: ?*metrics.Registry,
+    document_store: ?*documents.Store,
+) std.Io.Writer.Error!void {
+    return runWithWorkspace(allocator, reader, writer, store, registry, document_store, null);
+}
+
+pub fn runWithWorkspace(
+    allocator: Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    store: ?*symbols.Store,
+    registry: ?*metrics.Registry,
+    document_store: ?*documents.Store,
+    workspace_store: ?*workspaces.Store,
+) std.Io.Writer.Error!void {
+    _ = try runWithWorkspaceStatus(allocator, reader, writer, store, registry, document_store, workspace_store);
+}
+
+pub fn runWithWorkspaceStatus(
+    allocator: Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    store: ?*symbols.Store,
+    registry: ?*metrics.Registry,
+    document_store: ?*documents.Store,
+    workspace_store: ?*workspaces.Store,
+) std.Io.Writer.Error!u8 {
+    var session: @import("lsp.zig").Session = .{};
+    defer session.deinit();
     while (true) {
         const frame = protocol.readFrame(reader, allocator) catch |err| {
             try reportFramingError(allocator, writer, framingDetail(err));
-            return;
+            return 1;
         };
-        const body = frame orelse return;
+        const body = frame orelse return if (session.initialized and !session.stopping) 1 else 0;
         defer allocator.free(body);
 
         // One frame body end to end: framing is excluded, since it is the
@@ -66,22 +106,26 @@ pub fn runWithStore(
         const timer = metrics.Timer.start(registry);
         defer timer.finish(.request);
 
-        const result = protocol.handleBodyWithStore(allocator, body, store, registry) catch {
+        const result = protocol.handleBodyWithSession(allocator, body, store, registry, document_store, workspace_store, &session) catch {
             // `handleBody` reports allocation failures itself once it has the
             // parsed id; this fallback only covers that report failing too.
             const failure = protocol.buildInternalError(allocator, .null) catch {
                 std.debug.print("neo-godot-backend: request failed and the error frame could not be built\n", .{});
-                return;
+                return 1;
             };
             defer allocator.free(failure);
             try protocol.writeFrame(writer, failure);
             continue;
         };
-        const response = result.response orelse continue;
-        defer allocator.free(response);
-        try protocol.writeFrame(writer, response);
+        if (result.exit) return if (session.stopping) 0 else 1;
+        defer if (result.client_request) |request| allocator.free(request);
+        if (result.response) |response| {
+            defer allocator.free(response);
+            try protocol.writeFrame(writer, response);
+        }
+        if (result.client_request) |request| try protocol.writeFrame(writer, request);
 
-        if (result.shutdown) return;
+        if (result.shutdown) return 0;
     }
 }
 
@@ -138,6 +182,94 @@ test "run answers shutdown and stops" {
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"result\":null") != null);
     try std.testing.expect((try protocol.readFrame(&output, std.testing.allocator)) == null);
+}
+
+test "run serves the standard LSP lifecycle and exits only after exit notification" {
+    var store = documents.Store.init(std.testing.allocator);
+    defer store.deinit();
+    var workspace = workspaces.Store.init(std.testing.allocator);
+    defer workspace.deinit();
+    const requests = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///server.gd\",\"version\":1,\"text\":\"var answer = 42\\n\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///server.gd\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+    };
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    for (requests) |request| {
+        const frame = try protocol.buildFrame(std.testing.allocator, request);
+        defer std.testing.allocator.free(frame);
+        try frames.appendSlice(std.testing.allocator, frame);
+    }
+    var reader = std.Io.Reader.fixed(frames.items);
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    try runWithWorkspace(std.testing.allocator, &reader, &writer.writer, null, null, &store, &workspace);
+    var output = std.Io.Reader.fixed(writer.written());
+    var count: usize = 0;
+    while (try protocol.readFrame(&output, std.testing.allocator)) |body| {
+        defer std.testing.allocator.free(body);
+        if (count == 0) try std.testing.expect(std.mem.indexOf(u8, body, "\"textDocumentSync\"") != null);
+        if (count == 1) try std.testing.expect(std.mem.indexOf(u8, body, "gdscript/capabilities") != null);
+        if (count == 2) try std.testing.expect(std.mem.indexOf(u8, body, "textDocument/publishDiagnostics") != null);
+        if (count == 3) try std.testing.expect(std.mem.indexOf(u8, body, "\"name\":\"answer\"") != null);
+        if (count == 4) try std.testing.expect(std.mem.indexOf(u8, body, "\"result\":null") != null);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 5), count);
+}
+
+test "run registers watched files when the client supports dynamic registration" {
+    var store = documents.Store.init(std.testing.allocator);
+    defer store.deinit();
+    var workspace = workspaces.Store.init(std.testing.allocator);
+    defer workspace.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const root_path = cwd.realPathFileAlloc(io, "../test_fixtures/uid", std.testing.allocator) catch
+        cwd.realPathFileAlloc(io, "test_fixtures/uid", std.testing.allocator) catch return error.SkipZigTest;
+    defer std.testing.allocator.free(root_path);
+    const root_uri = try workspace_io.fileUri(std.testing.allocator, root_path);
+    defer std.testing.allocator.free(root_uri);
+    const initialize = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\",\"capabilities\":{{\"workspace\":{{\"didChangeWatchedFiles\":{{\"dynamicRegistration\":true}}}}}}}}}}",
+        .{root_uri},
+    );
+    defer std.testing.allocator.free(initialize);
+    const requests = [_][]const u8{
+        initialize,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"neo-godot/watch-files\",\"result\":null}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+    };
+    var frames: std.ArrayList(u8) = .empty;
+    defer frames.deinit(std.testing.allocator);
+    for (requests) |request| {
+        const frame = try protocol.buildFrame(std.testing.allocator, request);
+        defer std.testing.allocator.free(frame);
+        try frames.appendSlice(std.testing.allocator, frame);
+    }
+    var reader = std.Io.Reader.fixed(frames.items);
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    try runWithWorkspace(std.testing.allocator, &reader, &writer.writer, null, null, &store, &workspace);
+    var output = std.Io.Reader.fixed(writer.written());
+    var count: usize = 0;
+    while (try protocol.readFrame(&output, std.testing.allocator)) |body| {
+        defer std.testing.allocator.free(body);
+        if (count == 1) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "gdscript/capabilities") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "client/registerCapability") == null);
+        }
+        if (count == 2) try std.testing.expect(std.mem.indexOf(u8, body, "client/registerCapability") != null);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), count);
 }
 
 test "runWithStore ingests queries and advertises symbols" {

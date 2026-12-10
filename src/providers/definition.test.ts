@@ -149,8 +149,25 @@ func test() -> void:
 		const location = await definitionAt(service, mainUri, source, "get_class()", nativeLsp({ get_class: "method" }));
 		assert.ok(location);
 		assert.equal(location.uri.scheme, "gddoc");
-		assert.equal(location.uri.path, "Node.gddoc");
+		assert.equal(location.uri.path, "Object.gddoc", "get_class is declared on Object");
 		assert.equal(location.uri.fragment, "method-get_class");
+		service.dispose();
+	});
+
+	it("opens the documentation of a member declared by the receiver class", async () => {
+		const service = createService();
+		const source = `extends Node
+func test() -> void:
+	var node: Node = self
+	node.get_child(0)
+`;
+		index(service, mainUri, source);
+
+		const location = await definitionAt(service, mainUri, source, "get_child(0)", nativeLsp({ get_child: "method" }));
+		assert.ok(location);
+		assert.equal(location.uri.scheme, "gddoc");
+		assert.equal(location.uri.path, "Node.gddoc");
+		assert.equal(location.uri.fragment, "method-get_child");
 		service.dispose();
 	});
 

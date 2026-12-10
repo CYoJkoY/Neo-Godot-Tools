@@ -16,9 +16,13 @@ export type LanguageMetric =
 	| "scheduledUpdate"
 	| "semantic.definition"
 	| "semantic.references"
+	| "semantic.highlights"
 	| "semantic.hover"
 	| "semantic.completion"
 	| "semantic.signatureHelp"
+	| "native.workspace.definition"
+	| "native.workspace.references"
+	| "native.workspace.rename"
 	| "lsp.fallback.definition"
 	| "lsp.fallback.references"
 	| "lsp.fallback.rename";

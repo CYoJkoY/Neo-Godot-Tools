@@ -48,12 +48,27 @@ interface CacheEntry<T> {
 	result: T;
 }
 
+/** Sticky so a call suffix is scanned in place instead of slicing the rest of the file. */
+const CALL_PAREN = /\s*\(/y;
+
+/** How far back a receiver expression is read; identifiers are never this long. */
+const RECEIVER_CONTEXT = 512;
+
+function isWordCode(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) ||
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122) ||
+		code === 95
+	);
+}
+
 function wordAt(source: string, offset: number): { name: string; start: number; end: number } | undefined {
 	const clamped = Math.max(0, Math.min(offset, source.length));
 	let start = clamped;
-	while (start > 0 && /[A-Za-z0-9_]/.test(source[start - 1])) start--;
+	while (start > 0 && isWordCode(source.charCodeAt(start - 1))) start--;
 	let end = clamped;
-	while (end < source.length && /[A-Za-z0-9_]/.test(source[end])) end++;
+	while (end < source.length && isWordCode(source.charCodeAt(end))) end++;
 	const name = source.slice(start, end);
 	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? { name, start, end } : undefined;
 }
@@ -194,7 +209,6 @@ export class SemanticQueryEngine {
 	}
 
 	getMembers(type: ResolvedType): ResolutionResult<readonly IndexedSymbol[]> {
-		if (type.builtin || !type.uri) return { confidence: "unknown" };
 		const members = this.types.getMembers(type);
 		if (!members.length) return { confidence: "unknown" };
 		return { value: members, confidence: "exact" };
@@ -258,7 +272,9 @@ export class SemanticQueryEngine {
 		word: { name: string; start: number; end: number } | undefined,
 	): { name: string } | undefined {
 		if (!file || !word) return undefined;
-		const prefix = file.source.slice(0, word.start);
+		// Only the text before the dot matters, so a bounded window keeps this
+		// O(1) instead of copying the whole file prefix on every query.
+		const prefix = file.source.slice(Math.max(0, word.start - RECEIVER_CONTEXT), word.start);
 		const match = prefix.match(/([A-Za-z_]\w*)\.$/);
 		if (match) return { name: match[1] };
 		if (prefix.endsWith(".")) return { name: "super" };
@@ -267,6 +283,7 @@ export class SemanticQueryEngine {
 
 	/** Member `name` of a resolved receiver type, honouring its kind. */
 	private memberOf(receiver: ResolvedType, name: string): IndexedSymbol | undefined {
+		if (receiver.builtin) return this.types.getMember(receiver, name);
 		if (receiver.symbol?.kind === "enum") return this.types.getMember(receiver, name);
 		const uri = receiver.uri;
 		if (!uri) return undefined;
@@ -303,14 +320,16 @@ export class SemanticQueryEngine {
 		const word = wordAt(source, position.offset);
 		if (!word) return { confidence: "unknown" };
 
-		const after = source.slice(word.end);
-		if (word.name === "super" && /^\s*\(/.test(after)) {
-			const functionName = findContainingFunctionName(file.ast.declarations, word.start);
-			const parent = this.types.resolveReceiver(uri, word.start, "super");
-			const member =
-				functionName && parent?.uri ? this.inheritedMembers.resolve(parent.uri, functionName) : undefined;
-			if (member) return { value: member, confidence: "exact" };
-			if (parent) return { confidence: "partial" };
+		if (word.name === "super") {
+			CALL_PAREN.lastIndex = word.end;
+			if (CALL_PAREN.test(source)) {
+				const functionName = findContainingFunctionName(file.ast.declarations, word.start);
+				const parent = this.types.resolveReceiver(uri, word.start, "super");
+				const member =
+					functionName && parent?.uri ? this.inheritedMembers.resolve(parent.uri, functionName) : undefined;
+				if (member) return { value: member, confidence: "exact" };
+				if (parent) return { confidence: "partial" };
+			}
 		}
 
 		// `receiver.member`: the receiver may be an identifier, a class name, a
@@ -325,6 +344,9 @@ export class SemanticQueryEngine {
 
 		const binding = this.bindings.getBinding(uri, word.start, word.name);
 		if (binding) return { value: symbolFromBinding(binding), confidence: "exact" };
+		const self = this.types.resolveReceiver(uri, word.start, "self");
+		const inherited = self ? this.types.getMember(self, word.name) : undefined;
+		if (inherited) return { value: inherited, confidence: "exact" };
 		const builtin = resolveBuiltinSymbol(word.name);
 		if (builtin) return { value: builtin.symbol, confidence: "exact" };
 		const localSymbols = file.symbols.filter((symbol) => symbol.name === word.name);
@@ -332,6 +354,8 @@ export class SemanticQueryEngine {
 		const workspaceSymbols = this.symbols.find(word.name);
 		if (workspaceSymbols.length === 1) return { value: workspaceSymbols[0], confidence: "inferred" };
 		if (localSymbols.length > 1 || workspaceSymbols.length > 1) return { confidence: "partial" };
+		const engineSymbol = this.types.getEngineSymbols(word.name).find((symbol) => symbol.name === word.name);
+		if (engineSymbol) return { value: engineSymbol, confidence: "exact" };
 		return { confidence: "unknown" };
 	}
 
@@ -347,7 +371,7 @@ export class SemanticQueryEngine {
 		const wordStart = word?.start ?? position.offset;
 		if (this.types.hasReceiverBeforeDot(uri, wordStart)) {
 			const receiver = this.types.resolveReceiverBeforeDot(uri, wordStart);
-			if (!receiver || receiver.builtin) return { confidence: "unknown" };
+			if (!receiver) return { confidence: "unknown" };
 			const members = this.types.getMembers(receiver);
 			if (!members.length) return { confidence: "unknown" };
 			const memberPrefix = word?.name ?? "";
@@ -375,7 +399,16 @@ export class SemanticQueryEngine {
 			.map(({ symbol }, index) =>
 				completionFromSymbol(symbol, localItems.length + workspaceItems.length + index),
 			);
-		const items = [...localItems, ...workspaceItems, ...builtinItems];
+		const preceding = [...localItems, ...workspaceItems, ...builtinItems];
+		const names = new Set(preceding.map((item) => item.name));
+		const self = this.types.resolveReceiver(uri, position.offset, "self");
+		const inherited = (self ? this.types.getMembers(self) : []).filter((symbol) => symbol.name.startsWith(completionPrefix));
+		const extra = [...inherited, ...this.types.getEngineSymbols(completionPrefix)].filter((symbol) => {
+			if (names.has(symbol.name)) return false;
+			names.add(symbol.name);
+			return true;
+		});
+		const items = [...preceding, ...extra.map((symbol, index) => completionFromSymbol(symbol, preceding.length + index))];
 		if (!items.length) return { confidence: "unknown" };
 		return { value: items, confidence: "exact" };
 	}

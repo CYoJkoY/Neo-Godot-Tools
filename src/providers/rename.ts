@@ -10,6 +10,10 @@ export type GDRenameProvider = RenameProvider;
 
 export function createRenameProvider(context: ExtensionContext, options: RenameProviderOptions): GDRenameProvider {
 	const provider: GDRenameProvider = {
+		prepareRename(document, position, token): vscode.ProviderResult<vscode.Range | { range: vscode.Range; placeholder: string }> {
+			if (token.isCancellationRequested) return undefined;
+			return options.languageService.prepareRename(document, position);
+		},
 		provideRenameEdits(document, position, newName, token): vscode.ProviderResult<vscode.WorkspaceEdit> {
 			return options.languageService.getRenameEdits(document, position, newName, token);
 		},

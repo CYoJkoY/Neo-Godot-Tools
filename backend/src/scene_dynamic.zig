@@ -1,0 +1,533 @@
+const std = @import("std");
+const lexer = @import("lexer.zig");
+const receiver = @import("receiver_expression.zig");
+
+pub const Node = struct {
+    variable: usize,
+    initializer: ?receiver.Bounds = null,
+    annotation: ?receiver.Bounds = null,
+    depth: usize,
+    alias_of: ?usize = null,
+    name: ?[]const u16 = null,
+    calls_set_name: bool = false,
+    path: ?[]const u16 = null,
+    path_alias: bool = false,
+};
+
+pub const Analysis = struct {
+    nodes: [64]Node = undefined,
+    count: usize = 0,
+    members: [16]usize = undefined,
+    member_count: usize = 0,
+    touched: bool = false,
+    complete: bool = true,
+    calls: [64]usize = undefined,
+    call_count: usize = 0,
+};
+
+const Input = struct {
+    source: []const u16,
+    tokens: []const lexer.Token,
+
+    fn text(self: Input, index: usize) []const u16 {
+        if (index >= self.tokens.len) return &.{};
+        const token = self.tokens[index];
+        return self.source[token.start..@min(token.end, self.source.len)];
+    }
+
+    fn is(self: Input, index: usize, comptime name: []const u8) bool {
+        return std.mem.eql(u16, self.text(index), std.unicode.utf8ToUtf16LeStringLiteral(name));
+    }
+
+    fn localOnly(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
+        for (result.nodes[first..result.count], first..) |node, node_index| {
+            if (node.depth != depth) continue;
+            if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return node_index;
+        }
+        return null;
+    }
+
+    fn local(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
+        if (self.localOnly(result, first, depth, index)) |found| return found;
+        for (result.nodes[first..result.count]) |node| {
+            if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return null;
+        }
+        for (result.members[0..result.member_count]) |node_index| {
+            if (std.mem.eql(u16, self.text(result.nodes[node_index].variable), self.text(index))) return node_index;
+        }
+        return null;
+    }
+};
+
+pub const ResolveHelper = struct {
+    context: *const anyopaque,
+    find: *const fn (*const anyopaque, usize) ?usize,
+};
+
+pub fn analyze(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, offset: usize, resolver: ResolveHelper) std.mem.Allocator.Error!Analysis {
+    const input = Input{ .source = source, .tokens = tokens };
+    var result: Analysis = .{};
+    var function: ?usize = null;
+    for (tokens, 0..) |token, index| {
+        if (token.start >= offset) break;
+        if (input.is(index, "func")) function = index;
+    }
+    const start = function orelse return result;
+    if (offset <= tokens[start].end) return result;
+    var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result };
+    try walk.members(start);
+    result.complete = try walk.body(start, offset, 0);
+    // Queries only care whether the graph could change before the offset. When
+    // the function never attaches a node up to that point, an unrelated
+    // statement that cannot be modeled must not turn the result into an
+    // uncertain Node fallback.
+    if (!result.touched) result.complete = true;
+    return result;
+}
+
+const Walk = struct {
+    allocator: std.mem.Allocator,
+    input: Input,
+    resolver: ResolveHelper,
+    result: *Analysis,
+    statements: usize = 0,
+    active: [8]usize = undefined,
+    member_mode: bool = false,
+    parameters: [8]Parameter = undefined,
+    parameter_count: usize = 0,
+
+    const Parameter = struct {
+        name: []const u16,
+        value: receiver.Bounds,
+    };
+
+    const Segments = struct {
+        input: Input,
+        begin: usize,
+        end: usize,
+
+        fn opening(self: Segments, index: usize) bool {
+            return self.input.is(index, "(") or self.input.is(index, "[") or self.input.is(index, "{");
+        }
+
+        fn closing(self: Segments, index: usize) bool {
+            return self.input.is(index, ")") or self.input.is(index, "]") or self.input.is(index, "}");
+        }
+
+        fn next(self: Segments, start: usize) ?receiver.Bounds {
+            if (start >= self.end) return null;
+            var index = start;
+            var depth: usize = 0;
+            while (index < self.end) : (index += 1) {
+                if (self.opening(index)) {
+                    depth += 1;
+                } else if (self.closing(index)) {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                } else if (depth == 0 and self.input.is(index, ",")) {
+                    break;
+                }
+            }
+            if (depth != 0 or index == start) return null;
+            return .{ .start = start, .end = index };
+        }
+
+        fn count(self: Segments) ?usize {
+            var total: usize = 0;
+            var cursor = self.begin;
+            while (cursor < self.end) : (total += 1) {
+                const bounds = self.next(cursor) orelse return null;
+                cursor = bounds.end;
+                if (cursor < self.end) cursor += 1;
+            }
+            return total;
+        }
+
+        fn get(self: Segments, wanted: usize) ?receiver.Bounds {
+            var cursor = self.begin;
+            var index: usize = 0;
+            while (cursor < self.end) : (index += 1) {
+                const bounds = self.next(cursor) orelse return null;
+                if (index == wanted) return bounds;
+                cursor = bounds.end;
+                if (cursor < self.end) cursor += 1;
+            }
+            return null;
+        }
+    };
+
+    /// Members live outside every function scope; a depth no function body can
+    /// reach keeps same-named locals shadowing them.
+    const member_depth = std.math.maxInt(usize) - 1;
+
+    fn members(self: *Walk, function: usize) std.mem.Allocator.Error!void {
+        const input = self.input;
+        const tokens = input.tokens;
+        const indent = tokens[function].indent;
+        for (tokens, 0..) |_, index| {
+            if (!input.is(index, "var")) continue;
+            if (tokens[index].indent != indent) continue;
+            if (index + 1 >= tokens.len or tokens[index + 1].kind != .identifier) continue;
+            const end = self.lineEnd(index);
+            var equals: ?usize = null;
+            for (index + 2..end) |cursor| {
+                if (!input.is(cursor, "=") and !input.is(cursor, ":=")) continue;
+                equals = cursor;
+                break;
+            }
+            const value = equals orelse continue;
+            if (self.nodePath(value + 1, end) == null) continue;
+            self.member_mode = true;
+            const before = self.result.count;
+            const before_members = self.result.member_count;
+            if (!try self.statement(index, end, before, member_depth)) {
+                self.result.count = before;
+                self.result.member_count = before_members;
+            }
+            self.member_mode = false;
+        }
+    }
+
+    fn quotedPath(literal: []const u16) ?[]const u16 {
+        if (literal.len < 3 or (literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
+        const path = literal[1 .. literal.len - 1];
+        if (std.mem.indexOfAny(u16, path, &.{ '\\', '\n', '\r', literal[0] }) != null) return null;
+        return path;
+    }
+
+    /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`
+    /// initializer, relative to the script's own node.
+    fn nodePath(self: *Walk, begin: usize, end: usize) ?[]const u16 {
+        const input = self.input;
+        const tokens = input.tokens;
+        if (begin >= end) return null;
+        if ((input.is(begin, "get_node") or input.is(begin, "get_node_or_null")) and end == begin + 4 and
+            input.is(begin + 1, "(") and tokens[begin + 2].kind == .string and input.is(begin + 3, ")"))
+        {
+            return quotedPath(input.text(begin + 2));
+        }
+        if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
+        const tree = receiver.between(input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
+        const root = tree.nodes[tree.root].value;
+        if (root != .node_path) return null;
+        const bounds = root.node_path;
+        if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
+        const raw = input.source[bounds.start..bounds.end];
+        if (raw[0] == '%') {
+            if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
+            return raw;
+        }
+        if (raw[0] == '"' or raw[0] == '\'') return quotedPath(raw);
+        return raw;
+    }
+
+    fn enter(self: *Walk, start: usize, depth: usize) bool {
+        if (depth >= self.active.len) return false;
+        for (self.active[0..depth]) |ancestor| if (ancestor == start) return false;
+        self.active[depth] = start;
+        return true;
+    }
+
+    fn lineEnd(self: *const Walk, start: usize) usize {
+        var cursor = start;
+        const tokens = self.input.tokens;
+        while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
+        return cursor;
+    }
+
+    fn localCondition(self: *const Walk, function: usize, begin: usize, end: usize) bool {
+        const input = self.input;
+        if (end != begin + 3 or !input.is(begin, "if") or !input.is(begin + 2, ":")) return false;
+        if (input.is(begin + 1, "true")) return true;
+        if (!input.is(function + 2, "(")) return false;
+        if (input.tokens[function + 3].kind != .identifier or input.tokens[begin + 1].kind != .identifier) return false;
+        if (!std.mem.eql(u16, input.text(begin + 1), input.text(function + 3))) return false;
+        return input.is(function + 4, ")") or (input.is(function + 4, ":") and input.is(function + 5, "bool") and input.is(function + 6, ")"));
+    }
+
+    fn helperHeader(self: *const Walk, start: usize, end: usize, factory: bool) bool {
+        const input = self.input;
+        if (!input.is(start + 2, "(") or !input.is(start + 3, ")")) return false;
+        if (end == start + 5) return input.is(start + 4, ":");
+        if (end != start + 7 or !input.is(start + 4, "->") or !input.is(start + 6, ":")) return false;
+        return if (factory) input.tokens[start + 5].kind == .identifier and !input.is(start + 5, "void") else input.is(start + 5, "void");
+    }
+
+    fn matching(self: *const Walk, open: usize, end: usize) ?usize {
+        const input = self.input;
+        if (!input.is(open, "(")) return null;
+        var depth: usize = 0;
+        var index = open;
+        while (index < end) : (index += 1) {
+            if (input.is(index, "(")) {
+                depth += 1;
+            } else if (input.is(index, ")")) {
+                depth -= 1;
+                if (depth == 0) return index;
+            }
+        }
+        return null;
+    }
+
+    /// A factory header is `func name(<params>)` with an optional return
+    /// annotation. Parameters must be plain names with an optional single
+    /// `: Type` annotation; defaults and variadics stay unproven.
+    fn factoryParameters(self: *const Walk, start: usize) ?receiver.Bounds {
+        const input = self.input;
+        const header_end = self.lineEnd(start);
+        if (start + 2 >= header_end or input.tokens[start + 1].kind != .identifier) return null;
+        const open = start + 2;
+        const close = self.matching(open, header_end) orelse return null;
+        if (input.is(close + 1, ":")) {
+            if (close + 2 != header_end) return null;
+        } else if (!input.is(close + 1, "->") or !input.is(header_end - 1, ":")) {
+            return null;
+        }
+        const params = Segments{ .input = input, .begin = open + 1, .end = close };
+        var cursor = open + 1;
+        var index: usize = 0;
+        while (cursor < close) : (index += 1) {
+            const bounds = params.next(cursor) orelse return null;
+            if (input.tokens[bounds.start].kind != .identifier) return null;
+            if (bounds.end > bounds.start + 1 and !input.is(bounds.start + 1, ":")) return null;
+            for (bounds.start + 1..bounds.end) |token| {
+                if (input.is(token, "=")) return null;
+            }
+            cursor = bounds.end;
+            if (cursor < close) cursor += 1;
+        }
+        return .{ .start = open + 1, .end = close };
+    }
+
+    fn construction(self: *Walk, begin: usize, end: usize, depth: usize) ?receiver.Bounds {
+        const input = self.input;
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
+            var index = self.parameter_count;
+            while (index > 0) {
+                index -= 1;
+                if (std.mem.eql(u16, self.parameters[index].name, input.text(begin))) return self.parameters[index].value;
+            }
+        }
+        if (end >= begin + 5 and input.is(end - 4, ".") and input.is(end - 3, "new") and input.is(end - 2, "(") and input.is(end - 1, ")")) {
+            return .{ .start = begin, .end = end };
+        }
+        // `preload("res://child.tscn").instantiate()` (Godot 4) and
+        // `.instance()` (Godot 3) construct a scene root. Static
+        // `load("res://child.tscn")` is accepted too; computed paths stay unproven.
+        if (end == begin + 8 and (input.is(begin, "preload") or input.is(begin, "load")) and input.is(begin + 1, "(") and
+            input.tokens[begin + 2].kind == .string and input.is(begin + 3, ")") and input.is(begin + 4, ".") and
+            (input.is(begin + 5, "instantiate") or input.is(begin + 5, "instance")) and
+            input.is(begin + 6, "(") and input.is(begin + 7, ")"))
+        {
+            return .{ .start = begin, .end = end };
+        }
+        const call = if (input.is(begin, "self") and input.is(begin + 1, ".")) begin + 2 else begin;
+        if (!input.is(call + 1, "(")) return null;
+        const close = self.matching(call + 1, end) orelse return null;
+        if (close != end - 1) return null;
+        const target = self.resolver.find(self.resolver.context, call) orelse return null;
+        if (!self.enter(target, depth)) return null;
+        const header_end = self.lineEnd(target);
+        const params = self.factoryParameters(target) orelse return null;
+        const tokens = input.tokens;
+        var statement_start = header_end;
+        while (tokens[statement_start].kind == .newline) : (statement_start += 1) {}
+        if (tokens[statement_start].indent <= tokens[target].indent or !input.is(statement_start, "return")) return null;
+        const statement_end = self.lineEnd(statement_start);
+        var following = statement_end;
+        while (tokens[following].kind == .newline) : (following += 1) {}
+        if (tokens[following].kind != .eof and tokens[following].indent > tokens[target].indent) return null;
+        self.statements += 1;
+        if (self.statements > 512) return null;
+        const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
+        const expected = Segments{ .input = input, .begin = params.start, .end = params.end };
+        const parameter_total = expected.count() orelse return null;
+        // Extra arguments stay unproven: a default value or a variadic tail
+        // could bind them, and the factory body only sees the named parameters.
+        if ((arguments.count() orelse return null) != parameter_total) return null;
+        const saved = self.parameter_count;
+        if (saved + parameter_total > self.parameters.len) return null;
+        defer self.parameter_count = saved;
+        for (0..parameter_total) |index| {
+            const declaration = expected.get(index) orelse return null;
+            const argument = arguments.get(index) orelse return null;
+            const value = self.construction(argument.start, argument.end, depth + 1) orelse return null;
+            self.parameters[saved + index] = .{ .name = input.text(declaration.start), .value = value };
+            self.parameter_count = saved + index + 1;
+        }
+        return self.construction(statement_start + 1, statement_end, depth + 1);
+    }
+
+    fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
+        if (!self.enter(start, depth)) return false;
+        const input = self.input;
+        const tokens = input.tokens;
+        const first = self.result.count;
+        const header_end = self.lineEnd(start);
+        if (limit == null and !self.helperHeader(start, header_end, false)) return false;
+        var cursor = header_end + 1;
+        var current_indent: ?usize = null;
+        var awaiting_suite = false;
+        while (cursor < tokens.len and tokens[cursor].kind != .eof) {
+            if (tokens[cursor].kind == .newline) {
+                cursor += 1;
+                continue;
+            }
+            const begin = cursor;
+            if (limit) |offset| if (tokens[begin].start > offset) break;
+            const indent = tokens[begin].indent;
+            if (indent <= tokens[start].indent) return limit == null and current_indent != null;
+            if (current_indent) |previous| {
+                if (awaiting_suite) {
+                    if (indent <= previous) return false;
+                } else if (indent != previous) return false;
+            }
+            current_indent = indent;
+            awaiting_suite = false;
+            while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
+            if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
+            self.statements += 1;
+            if (self.statements > 512) return false;
+            if (limit != null and self.localCondition(start, begin, cursor)) {
+                awaiting_suite = true;
+                continue;
+            }
+            if (!try self.statement(begin, cursor, first, depth)) return false;
+        }
+        return !awaiting_suite and (limit != null or current_indent != null);
+    }
+
+    fn statement(self: *Walk, begin: usize, end: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const tokens = input.tokens;
+        const result = self.result;
+        if (end == begin + 1 and input.is(begin, "pass")) return true;
+        if (input.is(begin, "var") and begin + 1 < end and tokens[begin + 1].kind == .identifier) {
+            if (result.count == result.nodes.len or input.localOnly(result, first, depth, begin + 1) != null) return false;
+            var after_name = begin + 2;
+            var annotation: ?receiver.Bounds = null;
+            if (after_name < end and input.is(after_name, ":")) {
+                after_name += 1;
+                const type_start = after_name;
+                if (after_name == end or tokens[after_name].kind != .identifier) return false;
+                after_name += 1;
+                while (after_name < end and input.is(after_name, ".")) : (after_name += 2) {
+                    if (after_name + 1 >= end or tokens[after_name + 1].kind != .identifier) return false;
+                }
+                annotation = .{ .start = type_start, .end = after_name };
+            }
+            var alias_of: ?usize = null;
+            var path: ?[]const u16 = null;
+            var initializer: ?receiver.Bounds = null;
+            if (end != after_name) {
+                if (!input.is(after_name, "=") and (annotation != null or !input.is(after_name, ":="))) return false;
+                if (self.nodePath(after_name + 1, end)) |found| {
+                    path = found;
+                } else if (annotation == null and end == after_name + 2 and tokens[after_name + 1].kind == .identifier) {
+                    const binding = input.local(result, first, depth, after_name + 1) orelse return false;
+                    const original = result.nodes[binding].alias_of orelse binding;
+                    if (result.nodes[original].initializer != null) {
+                        alias_of = original;
+                    } else if (result.nodes[original].path_alias) {
+                        path = result.nodes[original].path;
+                    } else return false;
+                } else {
+                    initializer = self.construction(after_name + 1, end, depth + 1) orelse return false;
+                }
+            }
+            result.nodes[result.count] = .{
+                .variable = begin + 1,
+                .initializer = initializer,
+                .annotation = annotation,
+                .depth = depth,
+                .alias_of = alias_of,
+                .path = path,
+                .path_alias = path != null,
+            };
+            if (self.member_mode) {
+                if (result.member_count == result.members.len) return false;
+                result.members[result.member_count] = result.count;
+                result.member_count += 1;
+            }
+            result.count += 1;
+            return true;
+        }
+        if (input.local(result, first, depth, begin)) |node_index| {
+            const binding = result.nodes[node_index];
+            if (input.is(begin + 1, "=")) {
+                if (binding.alias_of != null or binding.initializer != null) return false;
+                const node = &result.nodes[node_index];
+                if (self.nodePath(begin + 2, end)) |path| {
+                    node.path = path;
+                    node.path_alias = true;
+                    return true;
+                }
+                // The variable no longer points at the aliased scene node; keep
+                // the rest of the analysis precise only for a provable
+                // constructor.
+                const initializer = self.construction(begin + 2, end, depth + 1) orelse return false;
+                node.initializer = initializer;
+                node.path = null;
+                node.path_alias = false;
+                return true;
+            }
+            const name_assignment = end == begin + 5 and input.is(begin + 2, "name") and input.is(begin + 3, "=");
+            const name_call = end == begin + 6 and input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and input.is(begin + 5, ")");
+            if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[begin + 4].kind == .string) {
+                const literal = input.text(begin + 4);
+                const node = &result.nodes[binding.alias_of orelse node_index];
+                if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.path != null or node.initializer == null) return false;
+                node.name = literal[1 .. literal.len - 1];
+                node.calls_set_name = node.calls_set_name or name_call;
+                return true;
+            }
+        }
+        var call = begin;
+        var parent: []const u16 = &.{};
+        if (input.is(begin + 1, ".")) {
+            if (input.is(begin, "self")) {
+                call += 2;
+            } else if (input.local(result, first, depth, begin)) |node_index| {
+                const original = result.nodes[node_index].alias_of orelse node_index;
+                parent = result.nodes[original].path orelse return false;
+                call += 2;
+            }
+        }
+        if (!input.is(call, "add_child")) {
+            if (parent.len != 0 or end != call + 3 or !input.is(call + 1, "(") or !input.is(call + 2, ")")) return false;
+            const target = self.resolver.find(self.resolver.context, call) orelse return false;
+            return self.body(target, null, depth + 1);
+        }
+        result.touched = true;
+        // `add_child(child)` and `add_child(child, <literal bool>)` keep the
+        // explicit name when it is unique; a path collision is rejected below.
+        // The `internal` argument would hide the node from path lookup.
+        const single = end == call + 4;
+        const readable = end == call + 6 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
+        if ((!single and !readable) or !input.is(call + 1, "(") or !input.is(end - 1, ")") or result.call_count == result.calls.len) return false;
+        const binding = input.local(result, first, depth, call + 2) orelse return false;
+        const child = result.nodes[binding].alias_of orelse binding;
+        const node = &result.nodes[child];
+        const name = node.name orelse return false;
+        if (node.path != null) return false;
+        if (parent.len == 0) {
+            node.path = name;
+        } else {
+            const path = try self.allocator.alloc(u16, parent.len + name.len + 1);
+            @memcpy(path[0..parent.len], parent);
+            path[parent.len] = '/';
+            @memcpy(path[parent.len + 1 ..], name);
+            node.path = path;
+        }
+        // The variable now names the attached node rather than the aliased
+        // scene node, so it must appear in the dynamic graph.
+        node.path_alias = false;
+        for (result.nodes[0..result.count], 0..) |previous, previous_index| {
+            if (previous_index == child) continue;
+            if (previous.path) |path| if (std.mem.eql(u16, path, node.path.?)) return false;
+        }
+        result.calls[result.call_count] = call;
+        result.call_count += 1;
+        return true;
+    }
+};

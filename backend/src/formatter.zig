@@ -1,0 +1,383 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Options = struct {
+    max_empty_lines: usize = 2,
+    spaces_before_end_of_line_comment: usize = 2,
+    insert_final_newline: bool = false,
+    trim_final_newlines: bool = false,
+    trim_trailing_whitespace: bool = false,
+};
+
+const Token = struct { text: []const u8, kind: enum { identifier, number, string, symbol, comment } };
+
+const LiteralState = struct {
+    quote: u8 = 0,
+    delimiter: usize = 0,
+
+    fn begin(state: *LiteralState, line: []const u8, index: usize) usize {
+        state.quote = line[index];
+        state.delimiter = if (index + 2 < line.len and line[index + 1] == state.quote and line[index + 2] == state.quote) 3 else 1;
+        return state.advance(line, index + state.delimiter);
+    }
+
+    fn advance(state: *LiteralState, line: []const u8, start: usize) usize {
+        var index = start;
+        while (index < line.len) {
+            if (line[index] == '\\') {
+                index = @min(index + 2, line.len);
+                continue;
+            }
+            const closes = line[index] == state.quote and (state.delimiter == 1 or (index + 2 < line.len and line[index + 1] == state.quote and line[index + 2] == state.quote));
+            if (closes) {
+                index += state.delimiter;
+                state.* = .{};
+                return index;
+            }
+            index += 1;
+        }
+        return index;
+    }
+};
+
+fn isIdentifierStart(byte: u8) bool {
+    return byte == '_' or std.ascii.isAlphabetic(byte) or byte >= 0x80;
+}
+
+fn isIdentifierPart(byte: u8) bool {
+    return isIdentifierStart(byte) or std.ascii.isDigit(byte);
+}
+
+fn isWord(token: Token) bool {
+    return token.kind == .identifier or token.kind == .number or token.kind == .string;
+}
+
+fn stringOffset(line: []const u8, index: usize) ?usize {
+    if (line[index] == '\'' or line[index] == '"') return index;
+    if (std.mem.indexOfScalar(u8, "r&^@", line[index]) == null or index + 1 >= line.len) return null;
+    if (line[index + 1] == '\'' or line[index + 1] == '"') return index + 1;
+    return null;
+}
+
+fn numberEnd(line: []const u8, start: usize) usize {
+    var index = start + 1;
+    const based = line[start] == '0' and index < line.len and std.mem.indexOfScalar(u8, "xXbB", line[index]) != null;
+    if (based) {
+        while (index < line.len and isIdentifierPart(line[index])) : (index += 1) {}
+        return index;
+    }
+    while (index < line.len and (std.ascii.isDigit(line[index]) or line[index] == '_' or line[index] == '.')) : (index += 1) {}
+    if (index == line.len or (line[index] != 'e' and line[index] != 'E')) return index;
+    index += 1;
+    if (index < line.len and (line[index] == '+' or line[index] == '-')) index += 1;
+    while (index < line.len and (std.ascii.isDigit(line[index]) or line[index] == '_')) : (index += 1) {}
+    return index;
+}
+
+fn operandPosition(tokens: []const Token) bool {
+    if (tokens.len == 0) return true;
+    const previous = tokens[tokens.len - 1];
+    if (previous.kind == .symbol) return !is(previous.text, ")") and !is(previous.text, "]") and !is(previous.text, "}") and !is(previous.text, ".");
+    return isKeyword(previous.text);
+}
+
+fn nodePathEnd(line: []const u8, start: usize) usize {
+    var index = start + 1;
+    while (index < line.len and (isIdentifierPart(line[index]) or line[index] == '/' or line[index] == '%')) : (index += 1) {}
+    return index;
+}
+
+fn lexLine(allocator: Allocator, line: []const u8, state: *LiteralState) !std.ArrayList(Token) {
+    var tokens: std.ArrayList(Token) = .empty;
+    errdefer tokens.deinit(allocator);
+    var index: usize = if (state.quote != 0) state.advance(line, 0) else 0;
+    if (index > 0) try tokens.append(allocator, .{ .text = line[0..index], .kind = .string });
+    while (index < line.len) {
+        const byte = line[index];
+        if (byte == ' ' or byte == '\t') {
+            index += 1;
+            continue;
+        }
+        const start = index;
+        if (byte == '#') {
+            try tokens.append(allocator, .{ .text = line[index..], .kind = .comment });
+            break;
+        }
+        if (stringOffset(line, index)) |quote_offset| {
+            index = state.begin(line, quote_offset);
+            try tokens.append(allocator, .{ .text = line[start..index], .kind = .string });
+            continue;
+        }
+        if (byte == '$' or (byte == '%' and operandPosition(tokens.items))) {
+            index = nodePathEnd(line, index);
+            try tokens.append(allocator, .{ .text = line[start..index], .kind = .identifier });
+            continue;
+        }
+        if (isIdentifierStart(byte)) {
+            index += 1;
+            while (index < line.len and isIdentifierPart(line[index])) : (index += 1) {}
+            try tokens.append(allocator, .{ .text = line[start..index], .kind = .identifier });
+            continue;
+        }
+        if (std.ascii.isDigit(byte) or (byte == '.' and index + 1 < line.len and std.ascii.isDigit(line[index + 1]))) {
+            index = numberEnd(line, index);
+            try tokens.append(allocator, .{ .text = line[start..index], .kind = .number });
+            continue;
+        }
+        const three = if (index + 3 <= line.len) line[index .. index + 3] else "";
+        const two = if (index + 2 <= line.len) line[index .. index + 2] else "";
+        if (std.mem.eql(u8, three, "...")) {
+            index += 3;
+        } else if (isOperator(two)) {
+            index += 2;
+            if (index < line.len and (std.mem.eql(u8, two, "**") or std.mem.eql(u8, two, "<<") or std.mem.eql(u8, two, ">>")) and line[index] == '=') index += 1;
+        } else {
+            index += 1;
+        }
+        try tokens.append(allocator, .{ .text = line[start..index], .kind = .symbol });
+    }
+    return tokens;
+}
+
+fn isOperator(value: []const u8) bool {
+    const operators = [_][]const u8{ ":=", "==", "!=", "<=", ">=", "&&", "||", "**", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "->" };
+    for (operators) |operator| if (is(value, operator)) return true;
+    return false;
+}
+
+fn is(value: []const u8, expected: []const u8) bool {
+    return std.mem.eql(u8, value, expected);
+}
+
+fn isKeyword(value: []const u8) bool {
+    const keywords = [_][]const u8{ "and", "as", "await", "break", "breakpoint", "class_name", "class", "const", "continue", "elif", "else", "enum", "export", "extends", "for", "func", "if", "in", "is", "match", "not", "onready", "or", "pass", "preload", "puppet", "puppetsync", "remote", "remotesync", "return", "setget", "signal", "static", "tool", "var", "while", "yield", "master", "mastersync", "when" };
+    for (keywords) |keyword| if (is(value, keyword)) return true;
+    return false;
+}
+
+fn isCallLikeKeyword(value: []const u8) bool {
+    const keywords = [_][]const u8{ "preload", "yield" };
+    for (keywords) |keyword| if (is(value, keyword)) return true;
+    return false;
+}
+
+fn needsSpace(tokens: []const Token, index: usize, comment_spaces: usize) bool {
+    if (index == 0) return false;
+    const previous = tokens[index - 1];
+    const current = tokens[index];
+    const prev = previous.text;
+    const next = current.text;
+    if (current.kind == .comment) return comment_spaces > 0;
+    if (is(prev, "(") or is(prev, ".") or is(next, ".") or is(next, ")") or is(next, "]") or is(next, ",") or is(next, ";")) return false;
+    if (is(prev, ",") or is(prev, ";") or is(prev, ":")) return true;
+    if (is(next, "(")) return (isKeyword(prev) and !isCallLikeKeyword(prev)) or is(prev, ",") or is(prev, "{") or isOperator(prev) or std.mem.endsWith(u8, prev, "=");
+    if (is(next, ":")) return false;
+    if (is(prev, "@")) return false;
+    if (is(prev, "$")) return false;
+    if (is(prev, "[")) return false;
+    if (is(prev, "]") and current.kind == .identifier) return true;
+    if (isOperator(prev) or isOperator(next) or std.mem.endsWith(u8, prev, "=") or std.mem.endsWith(u8, next, "=")) return true;
+    if (is(prev, "-") or is(prev, "+")) {
+        if (index >= 2 and (is(tokens[index - 2].text, "=") or is(tokens[index - 2].text, ":=") or is(tokens[index - 2].text, ",") or is(tokens[index - 2].text, "(") or is(tokens[index - 2].text, "["))) return false;
+        if (index == 1) return false;
+        return true;
+    }
+    if (is(next, "+") or is(next, "-")) {
+        if (index == 0 or is(prev, "=") or is(prev, ":=") or is(prev, ",") or is(prev, "(") or is(prev, "[")) return false;
+        return true;
+    }
+    if (is(next, "=") or is(prev, "=") or is(next, ":=") or is(prev, ":=")) return true;
+    if (is(prev, "{")) return !is(next, "}");
+    if (is(next, "}") or is(next, "{")) return true;
+    if (is(prev, "-")) return current.kind == .identifier;
+    if (is(prev, "+")) return current.kind == .identifier;
+    if (is(prev, "!") or is(prev, "~")) return false;
+    if (is(prev, "**") or is(prev, "*") or is(prev, "/") or is(prev, "%") or is(prev, "&&") or is(prev, "||") or is(prev, "==") or is(prev, "!=") or is(prev, "<") or is(prev, ">") or is(prev, "<=") or is(prev, ">=") or is(prev, "&") or is(prev, "|") or is(prev, "^")) return true;
+    if (is(next, "**") or is(next, "*") or is(next, "/") or is(next, "%") or is(next, "&&") or is(next, "||") or is(next, "==") or is(next, "!=") or is(next, "<") or is(next, ">") or is(next, "<=") or is(next, ">=") or is(next, "&") or is(next, "|") or is(next, "^")) return true;
+    if (isKeyword(prev) or isKeyword(next)) return true;
+    return isWord(previous) and isWord(current);
+}
+
+fn sameTokens(expected: []const Token, actual: []const Token) bool {
+    if (expected.len != actual.len) return false;
+    for (expected, actual) |before, after| {
+        if (before.kind != after.kind or !is(before.text, after.text)) return false;
+    }
+    return true;
+}
+
+fn formatLine(allocator: Allocator, line: []const u8, tokens: []const Token, options: Options) ![]u8 {
+    const source_line = if (options.trim_trailing_whitespace) std.mem.trimEnd(u8, line, " \t") else line;
+    const whitespace = source_line[0..(source_line.len - std.mem.trimStart(u8, source_line, " \t").len)];
+    const content = source_line[whitespace.len..];
+    if (content.len == 0 or std.mem.startsWith(u8, content, "<<<<<<<") or std.mem.startsWith(u8, content, "=======") or std.mem.startsWith(u8, content, ">>>>>>>")) return allocator.dupe(u8, source_line);
+    if (tokens.len == 0) return allocator.dupe(u8, source_line);
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(allocator);
+    try output.appendSlice(allocator, whitespace);
+    for (tokens, 0..) |token, index| {
+        if (index > 0 and token.kind == .comment) {
+            var spaces = options.spaces_before_end_of_line_comment;
+            if (spaces == 0) spaces = 1;
+            var space_index: usize = 0;
+            while (space_index < spaces) : (space_index += 1) try output.append(allocator, ' ');
+        } else if (needsSpace(tokens, index, options.spaces_before_end_of_line_comment)) {
+            try output.append(allocator, ' ');
+        }
+        try output.appendSlice(allocator, token.text);
+    }
+    var check_state: LiteralState = .{};
+    var checked = try lexLine(allocator, output.items, &check_state);
+    defer checked.deinit(allocator);
+    if (!sameTokens(tokens, checked.items)) {
+        output.deinit(allocator);
+        return allocator.dupe(u8, line);
+    }
+    return output.toOwnedSlice(allocator);
+}
+
+pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 {
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(allocator);
+    var cursor: usize = 0;
+    var empty_lines: usize = 0;
+    var emitted = false;
+    var previous_line_had_colon = false;
+    var state: LiteralState = .{};
+    var last_content_end: usize = 0;
+    while (cursor < source.len) {
+        const end = cursor + (std.mem.indexOfAny(u8, source[cursor..], "\r\n") orelse source.len - cursor);
+        const line = source[cursor..end];
+        const eol_end = if (end == source.len) end else if (source[end] == '\r' and end + 1 < source.len and source[end + 1] == '\n') end + 2 else end + 1;
+        const eol = source[end..eol_end];
+        cursor = eol_end;
+        const in_literal = state.quote != 0;
+        var tokens = try lexLine(allocator, line, &state);
+        defer tokens.deinit(allocator);
+        const blank = !in_literal and std.mem.trim(u8, line, " \t").len == 0;
+        if (blank) {
+            empty_lines += 1;
+            const allowed = if (previous_line_had_colon) 0 else options.max_empty_lines;
+            if (emitted and empty_lines <= allowed) {
+                if (!options.trim_trailing_whitespace) try output.appendSlice(allocator, line);
+                try output.appendSlice(allocator, eol);
+            }
+            continue;
+        }
+        empty_lines = 0;
+        var line_options = options;
+        if (state.quote != 0) line_options.trim_trailing_whitespace = false;
+        const formatted = if (in_literal) try allocator.dupe(u8, line) else try formatLine(allocator, line, tokens.items, line_options);
+        defer allocator.free(formatted);
+        try output.appendSlice(allocator, formatted);
+        try output.appendSlice(allocator, eol);
+        last_content_end = output.items.len;
+        emitted = true;
+        previous_line_had_colon = tokens.items.len > 0 and is(tokens.items[tokens.items.len - 1].text, ":");
+    }
+    if (options.trim_final_newlines and state.quote == 0) output.shrinkRetainingCapacity(last_content_end);
+    if (options.insert_final_newline and state.quote == 0 and output.items.len > 0 and !std.mem.endsWith(u8, output.items, "\n") and !std.mem.endsWith(u8, output.items, "\r")) {
+        const eol = if (std.mem.indexOf(u8, source, "\r\n") != null) "\r\n" else "\n";
+        try output.appendSlice(allocator, eol);
+    }
+    return output.toOwnedSlice(allocator);
+}
+
+test "spacing formatter normalizes operators while preserving literals and comments" {
+    const source = "var x=1+2 # keep  text\nfunc f():\n\tprint(\"a+b\")\n";
+    const actual = try format(std.testing.allocator, source, .{});
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("var x = 1 + 2  # keep  text\nfunc f():\n\tprint(\"a+b\")\n", actual);
+}
+
+test "spacing formatter limits blank lines and trims final blank lines on request" {
+    const source = "\nvar a=1\n\n\n\nvar b=2\n\n";
+    const actual = try format(std.testing.allocator, source, .{ .max_empty_lines = 1, .trim_final_newlines = true });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("var a = 1\n\nvar b = 2\n", actual);
+}
+
+test "formatting trims line endings without changing multiline literal contents" {
+    const source = "var value=1  \nvar text=\"\"\"  \n  literal  \n  \"\"\"  \n  \n";
+    const expected = "var value = 1\nvar text = \"\"\"  \n  literal  \n  \"\"\"  \n\n";
+    const actual = try format(std.testing.allocator, source, .{ .trim_trailing_whitespace = true });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "formatting preserves multiline literal bytes including CRLF blanks comments and conflict markers" {
+    const source = "var text=\"\"\"😀\r\n  a+b # literal  \r\n\r\n<<<<<<< unchanged\r\n\"\"\"; var tail=1+2\r\nvar other=3\r\n";
+    const expected = "var text = \"\"\"😀\r\n  a+b # literal  \r\n\r\n<<<<<<< unchanged\r\n\"\"\"; var tail=1+2\r\nvar other = 3\r\n";
+    const actual = try format(std.testing.allocator, source, .{ .max_empty_lines = 0 });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    const repeated = try format(std.testing.allocator, actual, .{ .max_empty_lines = 0 });
+    defer std.testing.allocator.free(repeated);
+    try std.testing.expectEqualStrings(actual, repeated);
+}
+
+test "formatting preserves generation specific literal prefixes node paths and exponents" {
+    const source = "var legacy=@\"a/b\"\nvar modern=&\"Name\"\nvar path=^'a/b'\nvar raw=r\"a\\\"b\"\nvar child=$Root/Child\nvar unique=%Child\nvar fraction=1e-3+.5E+2\nvar bits=0xff\nbits<<=2\nbits&=3\nfunc value()->int:\n\treturn (bits)\n";
+    const expected = "var legacy = @\"a/b\"\nvar modern = &\"Name\"\nvar path = ^'a/b'\nvar raw = r\"a\\\"b\"\nvar child = $Root/Child\nvar unique = %Child\nvar fraction = 1e-3 + .5E+2\nvar bits = 0xff\nbits <<= 2\nbits &= 3\nfunc value() -> int:\n\treturn (bits)\n";
+    const actual = try format(std.testing.allocator, source, .{});
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "formatting preserves uppercase radix literals" {
+    const actual = try format(std.testing.allocator, "var hex=0XFF+0B10\n", .{});
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("var hex = 0XFF + 0B10\n", actual);
+}
+
+test "formatting keeps call like keywords and empty dictionaries tight" {
+    const source = "var scene=preload(\"res://a.tscn\")\nyield(timer,\"timeout\")\nvar empty={}\nvar filled={\"a\":1}\nif true:\n\treturn\n";
+    const expected = "var scene = preload(\"res://a.tscn\")\nyield(timer, \"timeout\")\nvar empty = {}\nvar filled = { \"a\": 1 }\nif true:\n\treturn\n";
+    const actual = try format(std.testing.allocator, source, .{});
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    const repeated = try format(std.testing.allocator, actual, .{});
+    defer std.testing.allocator.free(repeated);
+    try std.testing.expectEqualStrings(actual, repeated);
+}
+
+test "formatting never merges separate operators or string prefixes" {
+    const cases = [_][]const u8{ "var name = & \"text\"", "var path = ^ 'text'", "var value = a < < b", "var value = r \"text\"", "var value = x . 5", "var value = - -1", "var path = $ 'text'" };
+    for (cases) |source| {
+        const actual = try format(std.testing.allocator, source, .{});
+        defer std.testing.allocator.free(actual);
+        var before_state: LiteralState = .{};
+        var after_state: LiteralState = .{};
+        var before = try lexLine(std.testing.allocator, source, &before_state);
+        defer before.deinit(std.testing.allocator);
+        var after = try lexLine(std.testing.allocator, actual, &after_state);
+        defer after.deinit(std.testing.allocator);
+        try std.testing.expect(sameTokens(before.items, after.items));
+    }
+}
+
+test "formatting leaves unterminated and escaped newline literal payloads intact" {
+    const modulo = [_]struct { []const u8, []const u8 }{
+        .{ "var value=a%b\n", "var value = a % b\n" },
+        .{ "var value=%Child\n", "var value = %Child\n" },
+        .{ "var value=child.position%2\n", "var value = child.position % 2\n" },
+        .{ "var value=(a)%b\n", "var value = (a) % b\n" },
+        .{ "var value=a% child\n", "var value = a % child\n" },
+        .{ "var value=$Child.position%2\n", "var value = $Child.position % 2\n" },
+        .{ "var value=$Root/Child%2\n", "var value = $Root/Child%2\n" },
+        .{ "var value=%Child.position\n", "var value = %Child.position\n" },
+    };
+    for (modulo) |case| {
+        const actual = try format(std.testing.allocator, case[0], .{});
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(case[1], actual);
+    }
+    const cases = [_][]const u8{ "var text=\"\"\"\n  a+b  \n\n", "var text='a\\\n   b'\n", "var text=r'''\n\n#literal\n  +  '''\n" };
+    for (cases) |source| {
+        const actual = try format(std.testing.allocator, source, .{ .max_empty_lines = 0, .trim_final_newlines = true, .insert_final_newline = true });
+        defer std.testing.allocator.free(actual);
+        const expected = try std.mem.replaceOwned(u8, std.testing.allocator, source, "text=", "text = ");
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}

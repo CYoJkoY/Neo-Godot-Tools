@@ -97,6 +97,7 @@ const parseCases: readonly ParseCase[] = [
 			"@onready var label: Label = $Label",
 			"static func make(value: int = 4) -> Node:",
 			"\treturn Node.new()",
+			"static var registry: Array = []",
 			"",
 		].join("\n"),
 	},
@@ -119,6 +120,10 @@ const parseCases: readonly ParseCase[] = [
 	{
 		name: "unicode and lone surrogates",
 		source: '# \u4e2d\u6587\nvar label = "\u4f60\u597d\uff0c\u4e16\u754c"\nvar lone = "\uD83D"\nvar low = "\uDE00"\n',
+	},
+	{
+		name: "escaped line continuation inside strings keeps following declarations aligned",
+		source: 'var first = "a\\\nb"\nvar second = "c\\\r\nd"\nvar third = "e\\\rf"\nfunc after():\n\treturn 1\n',
 	},
 	{
 		name: "malformed declarations",

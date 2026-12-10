@@ -11,9 +11,12 @@ import { ReferencesFallback } from "./fallback/references";
 import { RenameFallback } from "./fallback/rename";
 import { SignatureHelpFallback } from "./fallback/signature_help";
 import { FormattingProvider } from "./formatter";
+import { createGodotIntegration, registerLocalLanguageCommands } from "./language/mode";
 import { LanguageService } from "./language/service";
 import { languageProfiler } from "./performance/profiler";
 import { createZigSymbolMirror, indexedSymbolFiles } from "./index/zig_symbol_mirror";
+import { createZigWorkspaceBridge } from "./language/zig_workspace_bridge";
+import { registerEmbeddedScripts } from "./language/embedded_scripts";
 import { ClientConnectionManager } from "./lsp";
 import { type BackendStatusPanel, createBackendStatusPanel } from "./dashboard/status_panel";
 import { type ZigBackend, createZigBackend } from "./backend/zig_backend";
@@ -21,8 +24,10 @@ import type {
 	GDCompletionItemProvider,
 	GDDefinitionProvider,
 	GDDocumentDropEditProvider,
+	GDDocumentHighlightProvider,
 	GDDocumentLinkProvider,
 	GDDocumentSymbolProvider,
+	GDFoldingRangeProvider,
 	GDDocumentationProvider,
 	GDHoverProvider,
 	GDInlayHintsProvider,
@@ -37,8 +42,10 @@ import {
 	createCompletionItemProvider,
 	createDefinitionProvider,
 	createDocumentDropEditProvider,
+	createDocumentHighlightProvider,
 	createDocumentLinkProvider,
 	createDocumentSymbolProvider,
+	createFoldingRangeProvider,
 	createDocumentationProvider,
 	createHoverProvider,
 	createInlayHintsProvider,
@@ -49,6 +56,7 @@ import {
 	createWorkspaceSymbolProvider,
 } from "./providers";
 import { ResourceInspectorProvider } from "./resource_inspector/provider";
+import { createLocalDiagnostics } from "./providers/diagnostics";
 import { createStaticPreviewProvider } from "./previews/static_preview.js";
 import { ScenePreviewProvider } from "./scene_tools";
 import { attemptSettingsUpdate, clean_godot_path, editor_environment } from "./utils";
@@ -77,12 +85,14 @@ interface Extension {
 	staticPreviewProvider?: vscode.CustomTextEditorProvider;
 	linkProvider?: GDDocumentLinkProvider;
 	dropsProvider?: GDDocumentDropEditProvider;
+	documentHighlightProvider?: GDDocumentHighlightProvider;
 	hoverProvider?: GDHoverProvider;
 	inlayProvider?: GDInlayHintsProvider;
 	formattingProvider?: FormattingProvider;
 	docsProvider?: GDDocumentationProvider;
 	definitionProvider?: GDDefinitionProvider;
 	documentSymbolProvider?: GDDocumentSymbolProvider;
+	foldingRangeProvider?: GDFoldingRangeProvider;
 	referenceProvider?: GDReferenceProvider;
 	renameProvider?: GDRenameProvider;
 	workspaceSymbolProvider?: GDWorkspaceSymbolProvider;
@@ -101,26 +111,35 @@ export function activate(context: vscode.ExtensionContext) {
 	attemptSettingsUpdate(context);
 	(globalThis as { globals?: Extension }).globals = globals;
 	globals.context = context;
-	globals.lsp = new ClientConnectionManager(context);
+	globals.lsp = createGodotIntegration(() => new ClientConnectionManager(context));
 	globals.languageService = new LanguageService(
 		new DefinitionFallback(),
 		new ReferencesFallback(),
 		new RenameFallback(),
 	);
 	const languageService = globals.languageService;
+	void get_project_version().then((version) => languageService.setEngineApiMajor(Number(version?.[0] ?? "4")));
+	if (!globals.lsp) createLocalDiagnostics(context, languageService);
+	if (!globals.lsp) registerLocalLanguageCommands(context);
 	// One sidecar serves the symbol mirror and the dashboard, so the counters
 	// report the work the extension actually does instead of a second process.
 	const zigBackend = createZigBackend({
 		onDiagnostic: (message) => console.warn(`[Neo Godot Tools] ${message}`),
+		workspace: get_project_dir().then(async (rootUri) => ({
+			rootUri: rootUri === undefined ? undefined : vscode.Uri.file(rootUri).toString(),
+			godotVersion: await get_project_version(),
+		})),
 	});
 	globals.zigBackend = zigBackend;
+	registerEmbeddedScripts(context, zigBackend, languageService);
 	// Warm the process during activation so the native backend is loaded even
 	// before the first workspace symbol query. A missing binary only logs; the
 	// TypeScript index remains the fallback.
 	void zigBackend.start().catch((error: unknown) => {
 		console.warn("[Neo Godot Tools] Zig backend is unavailable:", error);
 	});
-	// The sidecar mirror only accelerates workspace symbol lookups; every other
+	// The sidecar accelerates workspace symbol lookups and fills cross-file
+	// definition/reference gaps after the TypeScript answer. Every other
 	// feature keeps using the TypeScript indexes and stays available when the
 	// native binary is missing.
 	languageService.attachSymbolMirror(
@@ -132,6 +151,11 @@ export function activate(context: vscode.ExtensionContext) {
 			onDiagnostic: (message) => console.warn(`[Neo Godot Tools] ${message}`),
 		}),
 	);
+	languageService.attachNativeReferences(zigBackend);
+	languageService.attachWorkspaceBridge(createZigWorkspaceBridge({
+		backend: zigBackend,
+		onDiagnostic: (message) => console.warn(`[Neo Godot Tools] ${message}`),
+	}));
 	globals.debug = new GodotDebugger(context);
 	globals.scenePreviewProvider = new ScenePreviewProvider(context, { lspClient: () => globals.lsp?.client });
 	globals.backendStatusPanel = createBackendStatusPanel(context, zigBackend);
@@ -139,19 +163,22 @@ export function activate(context: vscode.ExtensionContext) {
 		lspClient: () => globals.lsp?.client,
 	});
 	globals.staticPreviewProvider = createStaticPreviewProvider(context);
-	globals.lsp.onStatusChanged(() => {
+	globals.lsp?.onStatusChanged(() => {
 		void globals.resourceInspector?.refresh();
 		globals.scenePreviewProvider?.refresh_property_inspector();
 	});
 	globals.linkProvider = createDocumentLinkProvider(context);
 	globals.dropsProvider = createDocumentDropEditProvider(context);
+	globals.documentHighlightProvider = createDocumentHighlightProvider(context, {
+		languageService: globals.languageService,
+	});
 	globals.hoverProvider = createHoverProvider(context, {
 		languageService: globals.languageService,
 		fallback: new HoverFallback(),
 	});
-	globals.inlayProvider = createInlayHintsProvider(context, { lsp: () => globals.lsp });
+	globals.inlayProvider = createInlayHintsProvider(context, { languageService: globals.languageService });
 	globals.formattingProvider = new FormattingProvider(context);
-	globals.docsProvider = createDocumentationProvider(context, { lsp: () => globals.lsp?.client });
+	globals.docsProvider = createDocumentationProvider(context, { lsp: () => globals.lsp?.client, engineApi: () => languageService.engineApi });
 	globals.definitionProvider = createDefinitionProvider(context, {
 		languageService: globals.languageService,
 		docs: () => globals.docsProvider,
@@ -159,6 +186,12 @@ export function activate(context: vscode.ExtensionContext) {
 	});
 	globals.documentSymbolProvider = createDocumentSymbolProvider(context, {
 		languageService: globals.languageService,
+		nativeDocuments: zigBackend,
+		nativeEnabled: () => vscode.workspace.getConfiguration("neoGodotTools").get<boolean>("experimental.nativeDocumentSymbols", false),
+	});
+	globals.foldingRangeProvider = createFoldingRangeProvider(context, {
+		languageService: globals.languageService,
+		nativeDocuments: zigBackend,
 	});
 	globals.referenceProvider = createReferenceProvider(context, { languageService: globals.languageService });
 	globals.renameProvider = createRenameProvider(context, { languageService: globals.languageService });
@@ -200,9 +233,7 @@ export function activate(context: vscode.ExtensionContext) {
 	);
 	set_context("godotFiles", ["gdscript", "gdscene", "gdresource", "gdshader"]);
 	set_context("sceneLikeFiles", ["gdscript", "gdscene"]);
-	get_project_version().then(async () => {
-		initial_setup();
-	});
+	if (globals.lsp) void initial_setup();
 }
 
 async function initial_setup() {

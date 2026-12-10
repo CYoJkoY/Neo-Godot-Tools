@@ -13,6 +13,9 @@ import type { NotificationMessage } from "vscode-jsonrpc";
 import type { LspClientLike } from "../lsp/types";
 import { get_configuration, get_extension_uri, make_docs_uri } from "../utils";
 import { make_html_content } from "./documentation_builder";
+import { localDocumentation } from "./local_documentation";
+import { getEngineApi } from "../language/engine_api/catalog.js";
+import type { EngineApi } from "../language/engine_api/catalog.js";
 import type {
 	GodotCapabilities,
 	GodotNativeClassInfo,
@@ -37,11 +40,18 @@ function addToBase(classInfo: Map<string, GodotNativeClassInfo>, gdclass: GodotN
 	// Copy the entry and its extended list: they belong to the client's message.
 	const entry: GodotNativeClassInfo = { ...gdclass };
 	if (gdclass.extended_classes) entry.extended_classes = [...gdclass.extended_classes];
+	// The local catalog is seeded first and is complete for its engine version.
+	// Keep its subclass list when the editor reports a class without one.
+	const existing = classInfo.get(entry.name);
+	if (existing?.extended_classes?.length) {
+		entry.extended_classes = [...new Set([...existing.extended_classes, ...(entry.extended_classes ?? [])])];
+	}
 	classInfo.set(entry.name, entry);
 	if (!entry.inherits) return;
 	if (!classInfo.has(entry.inherits)) classInfo.set(entry.inherits, placeholderClass(entry.inherits));
 	const base = classInfo.get(entry.inherits);
-	if (base) base.extended_classes = [...(base.extended_classes ?? []), entry.name];
+	if (base && !(base.extended_classes ?? []).includes(entry.name))
+		base.extended_classes = [...(base.extended_classes ?? []), entry.name];
 }
 
 function documentClass(uri: Uri): string {
@@ -60,6 +70,7 @@ export interface GDDocumentationProvider extends CustomReadonlyEditorProvider {
 export interface DocumentationOptions {
 	/** Resolved on every request: the connection manager replaces its client on reconnect. */
 	lsp?: () => LspClientLike | undefined;
+	engineApi?: () => EngineApi;
 }
 
 export function createDocumentationProvider(
@@ -67,14 +78,24 @@ export function createDocumentationProvider(
 	options: DocumentationOptions = {},
 ): GDDocumentationProvider {
 	const lsp = options.lsp ?? (() => undefined);
+	const engineApi = options.engineApi ?? getEngineApi;
 	const classInfo = new Map<string, GodotNativeClassInfo>();
 	const symbolDb = new Map<string, GodotNativeSymbol>();
 	const htmlDb = new Map<string, string>();
 	const capabilities = { ready: false, notify: undefined as (() => void) | undefined };
+	const localVersion = { value: "" };
+	const refreshLocal = (): void => {
+		const api = engineApi();
+		if (api.version === localVersion.value) return;
+		localVersion.value = api.version;
+		classInfo.clear(); symbolDb.clear(); htmlDb.clear();
+		api.classes.map((entry) => addToBase(classInfo, { name: entry.name, inherits: entry.inherits }));
+	};
+	refreshLocal();
 
 	/** Resolves when `gdscript/capabilities` arrives, or when the editor is closed. */
 	const waitForCapabilities = (token: CancellationToken): Promise<void> => {
-		if (capabilities.ready) return Promise.resolve();
+		if (capabilities.ready || !lsp() || token.isCancellationRequested) return Promise.resolve();
 		const ready = new Promise<void>((resolve) => {
 			capabilities.notify = resolve;
 		});
@@ -94,9 +115,11 @@ export function createDocumentationProvider(
 	};
 
 	const loadHtml = async (className: string, webview: Webview, target: string): Promise<string | undefined> => {
+		refreshLocal();
 		const cached = symbolDb.get(className);
 		// The engine can only resolve classes it announced as capabilities.
-		const symbol = cached ?? (classInfo.has(className) ? await requestSymbol(className) : undefined);
+		const symbol = cached ?? (classInfo.has(className) ? await requestSymbol(className) : undefined)
+			?? localDocumentation(className, engineApi());
 		if (symbol && !htmlDb.has(className)) htmlDb.set(className, make_html_content(webview, symbol, target));
 		return htmlDb.get(className);
 	};
@@ -127,6 +150,7 @@ export function createDocumentationProvider(
 			capabilities.notify?.();
 		},
 		async list_native_classes(): Promise<void> {
+			refreshLocal();
 			const classname = await vscode.window.showQuickPick([...classInfo.keys()].sort(), {
 				placeHolder: "Type godot class name here",
 				canPickMany: false,
@@ -149,9 +173,11 @@ export function createDocumentationProvider(
 			const target = document.uri.fragment;
 			panel.webview.options = { enableScripts: true };
 			await waitForCapabilities(token);
+			if (token.isCancellationRequested) return;
 
 			const classHtml = await loadHtml(className, panel.webview, target);
 			if (classHtml) panel.webview.html = renderHtml(classHtml, target);
+			if (!classHtml && !lsp()) panel.webview.html = "<!doctype html><html><body><h2>Documentation unavailable locally</h2><p>This engine class is not included in the local API catalog.</p></body></html>";
 
 			panel.iconPath = get_extension_uri("resources/godot_icon.svg");
 			panel.webview.onDidReceiveMessage((msg) => {

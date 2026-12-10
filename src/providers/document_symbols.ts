@@ -3,10 +3,14 @@ import type { DocumentSymbol, DocumentSymbolProvider, ExtensionContext, TextDocu
 import type { IndexedSymbol } from "../index";
 import { addToGroup } from "../index/collections";
 import type { LanguageService } from "../language/service";
-import { toDocumentSymbol } from "./symbols";
+import type { ZigBackend } from "../backend/zig_backend";
+import type { NativeDocumentSymbol } from "../backend/native_documents";
+import { symbolKind, toDocumentSymbol } from "./symbols";
 
 export interface DocumentSymbolProviderOptions {
 	languageService: LanguageService;
+	nativeDocuments?: Pick<ZigBackend, "documentSymbols" | "closeDocument">;
+	nativeEnabled?: () => boolean;
 }
 
 export type GDDocumentSymbolProvider = DocumentSymbolProvider;
@@ -73,13 +77,48 @@ function symbolTree(symbols: readonly IndexedSymbol[], document: TextDocument): 
 	}, []);
 }
 
+function nativeSymbolTree(symbols: readonly NativeDocumentSymbol[], document: TextDocument): DocumentSymbol[] {
+	const nodes = symbols.map((symbol): DocumentSymbol => ({
+		name: symbol.name,
+		detail: symbol.detail,
+		kind: symbolKind(symbol.kind),
+		range: new vscode.Range(symbol.range.start.line, symbol.range.start.character, symbol.range.end.line, symbol.range.end.character),
+		selectionRange: new vscode.Range(document.positionAt(symbol.nameOffset), document.positionAt(symbol.nameOffset + symbol.name.length)),
+		children: [],
+	}));
+	return nodes.filter((node, index) => {
+		const parent = symbols[index].parent;
+		if (parent === null) return true;
+		nodes[parent].children.push(node);
+		return false;
+	});
+}
+
 export function createDocumentSymbolProvider(
 	context: ExtensionContext,
 	options: DocumentSymbolProviderOptions,
 ): GDDocumentSymbolProvider {
+	const residentUris = new Set<string>();
+	const nativeOutline = async (document: TextDocument): Promise<DocumentSymbol[] | undefined> => {
+		if (options.nativeEnabled?.() === false) return undefined;
+		const uri = document.uri.toString();
+		const query = options.nativeDocuments?.documentSymbols;
+		if (query === undefined) return undefined;
+		residentUris.add(uri);
+		try {
+			const symbols = await query(uri, document.getText(), document.version);
+			return nativeSymbolTree(symbols, document);
+		} catch {
+			return undefined;
+		}
+	};
 	const provider: GDDocumentSymbolProvider = {
 		async provideDocumentSymbols(document, token): Promise<DocumentSymbol[]> {
 			if (token.isCancellationRequested) return [];
+			const version = document.version;
+			const native = await nativeOutline(document);
+			if (token.isCancellationRequested || document.version !== version) return [];
+			if (native !== undefined) return native;
 			await options.languageService.ensureDocumentIndexed(document);
 			if (token.isCancellationRequested) return [];
 			const uri = document.uri.toString();
@@ -92,5 +131,15 @@ export function createDocumentSymbolProvider(
 	context.subscriptions.push(
 		vscode.languages.registerDocumentSymbolProvider({ language: "gdscript", scheme: "file" }, provider),
 	);
+	if (options.nativeDocuments !== undefined) {
+		const close = (uri: string): void => {
+			if (!residentUris.delete(uri)) return;
+			void options.nativeDocuments?.closeDocument?.(uri).catch(() => undefined);
+		};
+		context.subscriptions.push(
+			vscode.workspace.onDidCloseTextDocument((document) => close(document.uri.toString())),
+			{ dispose: () => [...residentUris].map(close) },
+		);
+	}
 	return provider;
 }

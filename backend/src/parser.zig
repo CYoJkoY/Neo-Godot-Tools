@@ -85,6 +85,7 @@ pub const Declaration = struct {
     is_static: bool = false,
     indent: usize = 0,
     body_range: ?Range = null,
+    documentation: []const u16 = &.{},
 };
 
 pub const Diagnostic = struct {
@@ -179,12 +180,48 @@ const Parser = struct {
         const start = self.current();
         if (start.indent != indent) return null;
         const annotation_start_line = if (self.atValue("@")) self.skipAnnotations() else null;
+        while (self.isKeyword("export") or self.isKeyword("onready") or self.isKeyword("remote") or
+            self.isKeyword("remotesync") or self.isKeyword("master") or self.isKeyword("mastersync") or
+            self.isKeyword("puppet") or self.isKeyword("puppetsync"))
+        {
+            const modifier = self.advance();
+            if (self.tokenValueEquals(modifier, "export") and self.atValue("(")) self.skipBalanced("(", ")");
+        }
         if (self.atLineEnd()) return null;
         const token = self.current();
         if (token.indent != indent) return null;
         var declaration = try self.parseDeclarationAt(indent) orelse return null;
         declaration.annotation_start_line = annotation_start_line;
+        declaration.documentation = try self.documentationBefore(start.line, indent);
         return declaration;
+    }
+
+    fn documentationBefore(self: *Parser, line: usize, indent: usize) ParserError![]const u16 {
+        if (line == 0) return &.{};
+        var first_line = line;
+        while (first_line > 0) {
+            const candidate = first_line - 1;
+            const start = self.line_starts.items[candidate];
+            const end = self.line_ends.items[candidate];
+            var content = start;
+            while (content < end and (self.source[content] == ' ' or self.source[content] == '\t')) : (content += 1) {}
+            if (content - start != indent or content + 1 >= end or self.source[content] != '#' or self.source[content + 1] != '#') break;
+            first_line = candidate;
+        }
+        if (first_line == line) return &.{};
+
+        var documentation: std.ArrayList(u16) = .empty;
+        errdefer documentation.deinit(self.allocator);
+        for (first_line..line) |doc_line| {
+            if (documentation.items.len > 0) try documentation.append(self.allocator, '\n');
+            const start = self.line_starts.items[doc_line] + indent + 2;
+            var end = self.line_ends.items[doc_line];
+            if (end > start and self.source[end - 1] == '\r') end -= 1;
+            var content = start;
+            if (content < end and self.source[content] == ' ') content += 1;
+            try documentation.appendSlice(self.allocator, self.source[content..end]);
+        }
+        return documentation.toOwnedSlice(self.allocator);
     }
 
     fn parseDeclarationAt(self: *Parser, indent: usize) ParserError!?Declaration {
@@ -193,10 +230,14 @@ const Parser = struct {
         if (self.isKeyword("signal")) return try self.parseSignal();
         if (self.isKeyword("enum")) return try self.parseEnum();
         if (self.isKeyword("const")) return try self.parseConstant();
-        if (self.isKeyword("var")) return try self.parseVariable();
+        if (self.isKeyword("var")) return try self.parseVariable(false);
         if (self.isKeyword("static")) {
             if (self.peek(1)) |next| {
                 if (self.tokenValueEquals(next, "func")) return try self.parseFunction(true);
+                if (self.tokenValueEquals(next, "var")) {
+                    _ = self.advance();
+                    return try self.parseVariable(true);
+                }
             }
         }
         if (self.isKeyword("func")) return try self.parseFunction(false);
@@ -310,7 +351,7 @@ const Parser = struct {
         };
     }
 
-    fn parseVariable(self: *Parser) ParserError!?Declaration {
+    fn parseVariable(self: *Parser, is_static: bool) ParserError!?Declaration {
         const start = self.current();
         _ = self.advance();
         const name = try self.consumeIdentifier("Expected variable name.") orelse return null;
@@ -322,6 +363,7 @@ const Parser = struct {
             .name_offset = name.start,
             .type_name = type_name,
             .value = value,
+            .is_static = is_static,
             .range = self.range(start.start, self.lineEndOffset(start.line)),
         };
     }
@@ -812,6 +854,29 @@ test "parses top-level declarations" {
     try std.testing.expectEqual(@as(usize, 1), move.body_range.?.start.character);
 }
 
+test "captures contiguous documentation comments for top-level and nested declarations" {
+    const source =
+        "## First line\r\n" ++
+        "## Second line\r\n" ++
+        "func move():\r\n" ++
+        "\tpass\r\n" ++
+        "\n" ++
+        "class Inventory:\r\n" ++
+        "\t## Nested property docs\r\n" ++
+        "\tvar speed: float\r\n" ++
+        "\n" ++
+        "## Detached by blank line\r\n" ++
+        "\n" ++
+        "var health: int\r\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try parseTestSource(&arena, source);
+    try std.testing.expectEqual(@as(usize, 3), result.script.declarations.len);
+    try expectUnitText("First line\nSecond line", result.script.declarations[0].documentation);
+    try expectUnitText("Nested property docs", result.script.declarations[1].declarations[0].documentation);
+    try std.testing.expectEqual(@as(usize, 0), result.script.declarations[2].documentation.len);
+}
+
 test "parses nested classes and enums" {
     const source =
         "class Inventory:\n" ++
@@ -922,6 +987,33 @@ test "parses static functions and optional fields" {
     const plain = result.script.declarations[1];
     try std.testing.expect(plain.type_name == null);
     try std.testing.expect(plain.value == null);
+}
+
+test "parses static variables without dropping their declaration" {
+    const source = "static var registry: Array = []\nstatic func make():\n\tpass\nvar plain = 1\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try parseTestSource(&arena, source);
+    try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 3), result.script.declarations.len);
+    const registry = result.script.declarations[0];
+    try std.testing.expectEqual(Kind.variable, registry.kind);
+    try std.testing.expect(registry.is_static);
+    try expectUnitText("registry", registry.name.?);
+    try expectUnitText("Array", registry.type_name.?);
+    const make = result.script.declarations[1];
+    try std.testing.expectEqual(Kind.function, make.kind);
+    try std.testing.expect(make.is_static);
+    try std.testing.expect(!result.script.declarations[2].is_static);
+}
+
+test "leaves a static prefix without a declaration unsupported" {
+    const source = "static\nvar value = 1\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try parseTestSource(&arena, source);
+    try std.testing.expectEqual(@as(usize, 1), result.script.declarations.len);
+    try expectUnitText("value", result.script.declarations[0].name.?);
 }
 
 test "reports malformed declarations with token ranges" {

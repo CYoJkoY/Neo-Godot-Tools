@@ -41,7 +41,7 @@ const MULTI_CHAR_OPERATORS = new Set([
 	">>",
 	"...",
 ]);
-const PUNCTUATION = "()[]{}:,.=+-*/%<>!&|?@";
+const PUNCTUATION = "()[]{}:;,.=+-*/%<>!&|?@^~";
 
 /**
  * Splits `source` into tokens.
@@ -79,8 +79,7 @@ export function lexGDScript(source: string): GDScriptToken[] {
 
 		if (char === "\r" || char === "\n") {
 			const start = offset;
-			if (char === "\r" && source[offset + 1] === "\n") offset += 2;
-			else offset += 1;
+			offset += char === "\r" && source[offset + 1] === "\n" ? 2 : 1;
 			push("newline", start, "\n", line, character);
 			line += 1;
 			character = 0;
@@ -129,11 +128,17 @@ export function lexGDScript(source: string): GDScriptToken[] {
 			continue;
 		}
 
-		if (charCode >= 48 && charCode <= 57) {
+		const next = source.charCodeAt(offset + 1);
+		if ((charCode >= 48 && charCode <= 57) || (charCode === 46 && next >= 48 && next <= 57)) {
+			const decimal = char !== "0" || !/[xXbB]/.test(source[offset + 1] ?? "");
 			offset += 1;
 			character += 1;
 			// perf: number cursor.
-			while (offset < source.length && isNumberContinuation(source.charCodeAt(offset))) {
+			while (offset < source.length) {
+				const current = source[offset];
+				const previous = source[offset - 1];
+				const exponentSign = decimal && (current === "+" || current === "-") && (previous === "e" || previous === "E");
+				if (!exponentSign && !isNumberContinuation(source.charCodeAt(offset))) break;
 				offset += 1;
 				character += 1;
 			}
@@ -143,22 +148,37 @@ export function lexGDScript(source: string): GDScriptToken[] {
 
 		if (char === '"' || char === "'") {
 			const quote = char;
-			offset += 1;
-			character += 1;
+			const delimiter = source.startsWith(quote.repeat(3), offset) ? quote.repeat(3) : quote;
+			offset += delimiter.length;
+			character += delimiter.length;
 			// perf: string-literal cursor.
 			while (offset < source.length) {
 				const current = source[offset];
 				if (current === "\\") {
 					offset += 2;
-					character += 2;
+					const escaped = source[offset - 1];
+					const continued = escaped === "\n" || (escaped === "\r" && source[offset] === "\n");
+					if (!continued) {
+						character += 2;
+						continue;
+					}
+					if (escaped === "\r") offset += 1;
+					line += 1;
+					character = 0;
 					continue;
 				}
-				if (current === quote) {
-					offset += 1;
-					character += 1;
+				if (source.startsWith(delimiter, offset)) {
+					offset += delimiter.length;
+					character += delimiter.length;
 					break;
 				}
-				if (current === "\r" || current === "\n") break;
+				if (current === "\r" || current === "\n") {
+					if (delimiter.length === 1) break;
+					offset += current === "\r" && source[offset + 1] === "\n" ? 2 : 1;
+					line += 1;
+					character = 0;
+					continue;
+				}
 				offset += 1;
 				character += 1;
 			}

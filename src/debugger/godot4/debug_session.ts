@@ -10,7 +10,7 @@ import {
 import { DebugProtocol } from "@vscode/debugprotocol";
 import { Subject } from "await-notify";
 import { createLogger } from "../../utils";
-import { GodotDebugData } from "../debug_runtime";
+import { GodotDebugData, debug_source } from "../debug_runtime";
 import { AttachRequestArguments, LaunchRequestArguments } from "../debugger";
 import { InspectorProvider } from "../inspector_provider";
 import { SceneTreeProvider } from "../scene_tree_provider";
@@ -215,7 +215,7 @@ export class GodotDebugSession extends LoggingDebugSession {
 						name: sf.function,
 						line: sf.line,
 						column: 1,
-						source: new Source(sf.file, `${this.debug_data.projectPath}/${sf.file.replace("res://", "")}`),
+						source: debug_source(this.debug_data.projectPath, sf.file),
 					};
 				}),
 			};
@@ -231,25 +231,16 @@ export class GodotDebugSession extends LoggingDebugSession {
 	) {
 		log.info("scopesRequest", args);
 
-		if (this.variables_manager === undefined) return; // not inside a debug_enter/debug_exit
-
-		// this.variables_manager.variablesFrameId = args.frameId;
-
-		// TODO: create scopes dynamically for a given frame
-		const vscode_scope_ids = this.variables_manager.get_or_create_frame_scopes(args.frameId);
-		const scopes_with_references = [
-			{ name: "Locals", variablesReference: vscode_scope_ids.Locals, expensive: false },
-			{ name: "Members", variablesReference: vscode_scope_ids.Members, expensive: false },
-			{ name: "Globals", variablesReference: vscode_scope_ids.Globals, expensive: false },
-		];
-
+		const manager = this.variables_manager;
+		const scope_ids = manager?.get_or_create_frame_scopes(args.frameId);
 		response.body = {
-			scopes: scopes_with_references,
-			// scopes: [
-			// 	{ name: "Locals", variablesReference: 1, expensive: false },
-			// 	{ name: "Members", variablesReference: 2, expensive: false },
-			// 	{ name: "Globals", variablesReference: 3, expensive: false },
-			// ],
+			scopes: scope_ids === undefined
+				? []
+				: [
+					{ name: "Locals", variablesReference: scope_ids.Locals, expensive: false },
+					{ name: "Members", variablesReference: scope_ids.Members, expensive: false },
+					{ name: "Globals", variablesReference: scope_ids.Globals, expensive: false },
+				],
 		};
 
 		log.info("scopesRequest response", response);
@@ -262,19 +253,16 @@ export class GodotDebugSession extends LoggingDebugSession {
 	) {
 		log.info("variablesRequest", args);
 
-		if (this.variables_manager === undefined) return; // not inside a debug_enter/debug_exit
-
-		try {
-			const variables = await this.variables_manager.get_vscode_object(args.variablesReference);
-
-			response.body = {
-				variables: variables,
-			};
-		} catch (error) {
-			log.error("variablesRequest", error);
-			response.success = false;
-			response.message = `${error}`;
-		}
+		const manager = this.variables_manager;
+		const variables = manager === undefined
+			? []
+			: await manager.get_vscode_object(args.variablesReference).catch((error: unknown) => {
+				log.error("variablesRequest", error);
+				response.success = false;
+				response.message = `${error}`;
+				return [];
+			});
+		response.body = { variables };
 
 		log.info("variablesRequest response", response);
 		this.sendResponse(response);
@@ -286,25 +274,17 @@ export class GodotDebugSession extends LoggingDebugSession {
 	) {
 		log.info("evaluateRequest", args);
 
-		if (this.variables_manager === undefined) return; // not inside a debug_enter/debug_exit
-
-		try {
-			const parsed_variable = await this.variables_manager.get_vscode_variable_by_name(
-				args.expression,
-				args.frameId || 0,
+		const manager = this.variables_manager;
+		response.body = manager === undefined
+			? { result: `Cannot evaluate '${args.expression}': not paused inside a debug frame.`, variablesReference: 0 }
+			: await manager.get_vscode_variable_by_name(args.expression, args.frameId || 0).then(
+				(parsed) => ({ result: parsed.value, variablesReference: parsed.variablesReference }),
+				(error: unknown) => {
+					response.success = false;
+					response.message = `${error}`;
+					return { result: "null", variablesReference: 0 };
+				},
 			);
-			response.body = {
-				result: parsed_variable.value,
-				variablesReference: parsed_variable.variablesReference,
-			};
-		} catch (error) {
-			response.success = false;
-			response.message = `${error}`;
-			response.body = {
-				result: "null",
-				variablesReference: 0,
-			};
-		}
 
 		log.info("evaluateRequest response", response);
 		this.sendResponse(response);

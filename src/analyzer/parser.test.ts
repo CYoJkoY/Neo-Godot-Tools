@@ -46,6 +46,35 @@ test("parses top-level GDScript declarations", () => {
 	}
 });
 
+test("parses Godot 3 declaration modifiers and export arguments", () => {
+	const result = parseGDScript("export(int) var health = 10\nonready var sprite = null\nremote func sync_state():\n\tpass\n");
+	assert.deepEqual(result.ast.declarations.map((declaration) => [declaration.kind, declaration.name]), [
+		["variable", "health"],
+		["variable", "sprite"],
+		["function", "sync_state"],
+	]);
+	assert.equal(result.ast.declarations[0].range.start.character, "export(int) ".length);
+});
+
+test("parses Godot 4 static variables as members", () => {
+	const result = parseGDScript("static var registry: Array = []\nstatic func make():\n\tpass\nvar plain = 1\n");
+	assert.deepEqual(result.diagnostics, []);
+	assert.deepEqual(
+		result.ast.declarations.map((declaration) => [declaration.kind, declaration.name]),
+		[
+			["variable", "registry"],
+			["function", "make"],
+			["variable", "plain"],
+		],
+	);
+	const registry = result.ast.declarations[0];
+	assert.equal(registry.kind, "variable");
+	if (registry.kind !== "variable") return;
+	assert.equal(registry.static, true);
+	assert.equal(registry.type, "Array");
+	assert.equal(result.ast.declarations[2].kind === "variable" && result.ast.declarations[2].static, false);
+});
+
 test("keeps AST ranges correct for CRLF and large declaration sets", () => {
 	const declarations = Array.from({ length: 120 }, (_, index) => `var value_${index}: int = ${index}`).join("\r\n");
 	const source = `class_name Profile\r\n${declarations}\r\n`;

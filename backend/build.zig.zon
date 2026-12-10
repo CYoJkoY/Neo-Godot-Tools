@@ -3,7 +3,12 @@
     .version = "0.3.0",
     .fingerprint = 0x5780725bf903ac5,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
+    .dependencies = .{
+        .brotli = .{
+            .url = "https://codeload.github.com/muhammad-fiaz/brotli.zig/zip/4b3e56f6404023e80bb6c75e5e3a0a9096a65dbb",
+            .hash = "brotli-0.0.7-utAAyDzxFgD1JsnjXq6SV1uXaRIOqxZBAHIsc-W1Hb46",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

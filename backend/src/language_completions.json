@@ -1,0 +1,65 @@
+{
+  "sources": {
+    "godot3": "https://github.com/godotengine/godot/blob/3cd3caab6779a7f3ec3bbeb9f200db50c735cfc8/modules/gdscript/gdscript_editor.cpp",
+    "godot4": "https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/gdscript/gdscript_editor.cpp",
+    "annotations": "https://github.com/godotengine/godot/blob/f62fdbde15035c5576dad93e586201f4d41ef0cb/modules/gdscript/gdscript_parser.cpp"
+  },
+  "godot3": {
+    "plain": [
+      "and", "in", "not", "or", "false", "PI", "TAU", "INF", "NAN", "self", "true", "as", "assert",
+      "breakpoint", "class", "class_name", "extends", "is", "func", "preload", "setget", "signal", "tool", "yield",
+      "const", "enum", "export", "onready", "static", "var", "break", "continue", "if", "elif",
+      "else", "for", "pass", "return", "match", "while", "remote", "sync", "master", "puppet", "slave",
+      "remotesync", "mastersync", "puppetsync"
+    ],
+    "spaced": []
+  },
+  "godot4": {
+    "plain": [
+      "true", "false", "PI", "TAU", "INF", "NAN", "null", "self", "super",
+      "break", "breakpoint", "continue", "pass", "return"
+    ],
+    "spaced": [
+      "and", "not", "or", "in", "as", "class", "class_name", "extends", "is", "func", "signal", "await",
+      "const", "enum", "static", "var", "if", "elif", "else", "for", "match", "when", "while"
+    ]
+  },
+  "annotations": [
+    { "name": "abstract", "arguments": 0 },
+    { "name": "export", "arguments": 0 },
+    { "name": "export_category", "arguments": 1 },
+    { "name": "export_color_no_alpha", "arguments": 0 },
+    { "name": "export_custom", "arguments": 3 },
+    { "name": "export_dir", "arguments": 0 },
+    { "name": "export_enum", "arguments": 1 },
+    { "name": "export_exp_easing", "arguments": 1 },
+    { "name": "export_file", "arguments": 1 },
+    { "name": "export_file_path", "arguments": 1 },
+    { "name": "export_flags", "arguments": 1 },
+    { "name": "export_flags_2d_navigation", "arguments": 0 },
+    { "name": "export_flags_2d_physics", "arguments": 0 },
+    { "name": "export_flags_2d_render", "arguments": 0 },
+    { "name": "export_flags_3d_navigation", "arguments": 0 },
+    { "name": "export_flags_3d_physics", "arguments": 0 },
+    { "name": "export_flags_3d_render", "arguments": 0 },
+    { "name": "export_flags_avoidance", "arguments": 0 },
+    { "name": "export_global_dir", "arguments": 0 },
+    { "name": "export_global_file", "arguments": 1 },
+    { "name": "export_group", "arguments": 2 },
+    { "name": "export_multiline", "arguments": 0 },
+    { "name": "export_node_path", "arguments": 1 },
+    { "name": "export_placeholder", "arguments": 1 },
+    { "name": "export_range", "arguments": 4 },
+    { "name": "export_storage", "arguments": 0 },
+    { "name": "export_subgroup", "arguments": 2 },
+    { "name": "export_tool_button", "arguments": 2 },
+    { "name": "icon", "arguments": 1 },
+    { "name": "onready", "arguments": 0 },
+    { "name": "rpc", "arguments": 4 },
+    { "name": "static_unload", "arguments": 0 },
+    { "name": "tool", "arguments": 0 },
+    { "name": "warning_ignore", "arguments": 1 },
+    { "name": "warning_ignore_restore", "arguments": 1 },
+    { "name": "warning_ignore_start", "arguments": 1 }
+  ]
+}

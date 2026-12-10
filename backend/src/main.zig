@@ -10,8 +10,10 @@ const protocol = @import("protocol.zig");
 const server = @import("server.zig");
 const metrics = @import("metrics.zig");
 const symbols = @import("symbol_index.zig");
+const documents = @import("document_store.zig");
+const workspaces = @import("workspace_index.zig");
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const allocator = init.gpa;
     const io = init.io;
 
@@ -27,5 +29,9 @@ pub fn main(init: std.process.Init) !void {
     defer store.deinit();
 
     var registry = metrics.Registry.init(io);
-    try server.runWithStore(allocator, &stdin_reader.interface, &stdout_file_writer.interface, &store, &registry);
+    var document_store = documents.Store.init(allocator);
+    defer document_store.deinit();
+    var workspace_store = workspaces.Store.init(allocator);
+    defer workspace_store.deinit();
+    return server.runWithWorkspaceStatus(allocator, &stdin_reader.interface, &stdout_file_writer.interface, &store, &registry, &document_store, &workspace_store);
 }

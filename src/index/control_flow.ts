@@ -1,4 +1,4 @@
-import { GDScriptFunction, GDScriptToken, lexGDScript } from "../analyzer/index.js";
+import { GDScriptFunction, GDScriptToken } from "../analyzer/index.js";
 
 interface LineInfo {
 	line: number;
@@ -23,23 +23,60 @@ interface FlowGroup {
 	branches: FlowBranch[];
 }
 
+/** Line cache keyed by the shared token stream, released with it. */
+const lineCache = new WeakMap<readonly GDScriptToken[], Map<string, LineInfo[]>>();
+
+/** First token index whose start is at or after `offset`; tokens are source-ordered. */
+function firstStartAtOrAfter(
+	tokens: readonly GDScriptToken[],
+	offset: number,
+	low = 0,
+	high = tokens.length,
+): number {
+	if (low >= high) return low;
+	const middle = (low + high) >>> 1;
+	return tokens[middle].start >= offset
+		? firstStartAtOrAfter(tokens, offset, low, middle)
+		: firstStartAtOrAfter(tokens, offset, middle + 1, high);
+}
+
+/** First token index whose end is past `offset`; tokens are source-ordered. */
+function firstEndAfter(
+	tokens: readonly GDScriptToken[],
+	offset: number,
+	low = 0,
+	high = tokens.length,
+): number {
+	if (low >= high) return low;
+	const middle = (low + high) >>> 1;
+	return tokens[middle].end > offset
+		? firstEndAfter(tokens, offset, low, middle)
+		: firstEndAfter(tokens, offset, middle + 1, high);
+}
+
 /** Tokens of `bodyRange` grouped by line, in source order. */
-function collectLines(source: string, bodyRange: GDScriptFunction["bodyRange"]): LineInfo[] {
+function collectLines(tokens: readonly GDScriptToken[], bodyRange: GDScriptFunction["bodyRange"]): LineInfo[] {
 	if (!bodyRange) return [];
-	const tokens = lexGDScript(source).filter(
-		(token) =>
-			token.kind !== "eof" &&
-			token.kind !== "newline" &&
-			token.start >= bodyRange.start.offset &&
-			token.end <= bodyRange.end.offset,
-	);
+	const key = `${bodyRange.start.offset}:${bodyRange.end.offset}`;
+	const cachedRanges = lineCache.get(tokens);
+	const ranges = cachedRanges ?? new Map<string, LineInfo[]>();
+	if (!cachedRanges) {
+		lineCache.set(tokens, ranges);
+	}
+	const cached = ranges.get(key);
+	if (cached) return cached;
+	const start = firstStartAtOrAfter(tokens, bodyRange.start.offset);
+	const end = Math.max(start, firstEndAfter(tokens, bodyRange.end.offset));
+	const bodyTokens = tokens
+		.slice(start, end)
+		.filter((token) => token.kind !== "eof" && token.kind !== "newline");
 	const byLine = new Map<number, GDScriptToken[]>();
-	tokens.map((token) => {
+	bodyTokens.map((token) => {
 		const line = byLine.get(token.line) ?? [];
 		line.push(token);
 		byLine.set(token.line, line);
 	});
-	return [...byLine].map(([line, lineTokens]) => ({
+	const lines = [...byLine].map(([line, lineTokens]) => ({
 		line,
 		indent: lineTokens[0].indent,
 		start: lineTokens[0].start,
@@ -47,6 +84,8 @@ function collectLines(source: string, bodyRange: GDScriptFunction["bodyRange"]):
 		end: lineTokens[lineTokens.length - 1].end,
 		tokens: lineTokens,
 	}));
+	ranges.set(key, lines);
+	return lines;
 }
 
 /** Token index of the `=` that assigns to the name starting at `nameIndex`. */
@@ -130,12 +169,12 @@ function branchValues(group: FlowGroup, lines: LineInfo[], name: string): string
  * an empty array means relevant control flow exists but its post-branch type is ambiguous.
  */
 export function collectControlFlowAssignments(
-	source: string,
+	tokens: readonly GDScriptToken[],
 	bodyRange: GDScriptFunction["bodyRange"],
 	name: string,
 	offset: number,
 ): string[] | undefined {
-	const lines = collectLines(source, bodyRange);
+	const lines = collectLines(tokens, bodyRange);
 	if (!lines.length) return undefined;
 
 	const lineStart = (lineIndex: number): number => lines[lineIndex]?.lineStart ?? Number.POSITIVE_INFINITY;

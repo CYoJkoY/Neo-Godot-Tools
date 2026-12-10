@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
+import * as fs from "node:fs";
 import * as vscode from "vscode";
 import { DefinitionFallback } from "../fallback/definition.js";
 import { ReferencesFallback } from "../fallback/references.js";
@@ -7,6 +8,9 @@ import { RenameFallback } from "../fallback/rename.js";
 import { LanguageService } from "../language/service.js";
 import type { GDDocumentSymbolProvider } from "./document_symbols.js";
 import { createDocumentSymbolProvider } from "./document_symbols.js";
+import { createZigBackend, resolveZigBackendExecutable, zigBackendRequiresBuiltBinary } from "../backend/zig_backend.js";
+import { parseGDScript } from "../analyzer/parser.js";
+import { collectSymbols } from "../index/symbol.js";
 
 interface StubSurface {
 	__documentSymbolProviders: Array<{ selector: unknown; provider: unknown }>;
@@ -14,7 +18,7 @@ interface StubSurface {
 
 const stub = vscode as unknown as StubSurface;
 
-function fakeDocument(file: string, source: string): vscode.TextDocument {
+function fakeDocument(file: string, source: string, version = 1): vscode.TextDocument {
 	const lineStarts = [0];
 	for (let index = 0; index < source.length; index++) if (source[index] === "\n") lineStarts.push(index + 1);
 	const positionAt = (offset: number): vscode.Position => {
@@ -26,7 +30,7 @@ function fakeDocument(file: string, source: string): vscode.TextDocument {
 		uri: vscode.Uri.file(file),
 		fileName: file,
 		languageId: "gdscript",
-		version: 1,
+		version,
 		getText: (range?: vscode.Range) => (range ? source.slice(offsetAt(range.start), offsetAt(range.end)) : source),
 		offsetAt,
 		positionAt,
@@ -79,6 +83,67 @@ function find(symbols: readonly vscode.DocumentSymbol[], name: string): vscode.D
 }
 
 describe("document symbols", () => {
+	it("matches the TypeScript outline through the resident Zig store", {
+		skip: resolveZigBackendExecutable(__dirname, process.env, process.platform, fs.existsSync).kind !== "resolved"
+			&& !zigBackendRequiresBuiltBinary(process.env),
+	}, async () => {
+		const backend = createZigBackend();
+		const service = new LanguageService(new DefinitionFallback(), new ReferencesFallback(), new RenameFallback());
+		const context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+		const native = createDocumentSymbolProvider(context, { languageService: service, nativeDocuments: backend });
+		const reference = createDocumentSymbolProvider(context, { languageService: service });
+		const sources = [
+			'class_name Player\r\nextends Node\r\nsignal hit(amount: int)\r\nvar title: String = "😀"\r\nfunc heal(value: int = 1) -> int:\r\n\treturn value\r\n',
+			'class Outer extends RefCounted:\n\tenum State { Idle, Busy }\n\tclass Inner:\n\t\tenum { Up, Down }\n\t\tfunc run(text: String = "\uD800") -> void:\n\t\t\tpass\n',
+			'class First:\n\tclass Repeated:\n\t\tenum Mode { A, B }\nclass Second:\n\tclass Repeated:\n\t\tenum Mode { A, B }\n',
+			'extends Node\nexport(int) var health = 10\nsignal ready\nstatic func run(value = "hello"):\n\tpass\n',
+			'enum { One, Two }\nenum Named { First, Last }\nconst MAX: int = 10\n',
+			'',
+			'func unfinished(value: int =\n',
+		];
+		try {
+			await backend.start();
+			assert.equal(backend.capabilities.documents, true);
+			await sources.reduce(async (pending, source, index) => {
+				await pending;
+				const document = fakeDocument(`/game/native_${index}.gd`, source);
+				const actual = await native.provideDocumentSymbols(document, token);
+				assert.equal(service.files.get(document.uri.toString()), undefined, "native outline must not invoke the TypeScript parser");
+				assert.deepEqual(actual, await reference.provideDocumentSymbols(document, token), `corpus ${index}`);
+				assert.ok(backend.documentSymbols);
+				const edited = `${source}\nvar appended: int = 1\n`;
+				const second = await backend.documentSymbols(document.uri.toString(), edited, 2);
+				assert.deepEqual(second.map((symbol) => symbol.name), collectSymbols(parseGDScript(edited).ast, document.uri.toString()).map((symbol) => symbol.name));
+				const renamed = edited.replace("appended", "rewritten");
+				await backend.documentSymbols(document.uri.toString(), renamed, 3);
+				const renamedDocument = fakeDocument(document.fileName, renamed, 3);
+				assert.deepEqual(await native.provideDocumentSymbols(renamedDocument, token), await reference.provideDocumentSymbols(renamedDocument, token));
+				await backend.closeDocument?.(document.uri.toString());
+				const reopened = await backend.documentSymbols(document.uri.toString(), source, 1);
+				assert.equal(reopened.some((symbol) => symbol.name === "appended"), false);
+			}, Promise.resolve());
+		} finally {
+			context.subscriptions.map((subscription) => subscription.dispose());
+			service.dispose();
+			await backend.shutdown();
+		}
+	});
+
+	it("falls back when native document queries fail", async () => {
+		const service = new LanguageService(new DefinitionFallback(), new ReferencesFallback(), new RenameFallback());
+		const context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+		try {
+			const provider = createDocumentSymbolProvider(context, {
+				languageService: service,
+				nativeDocuments: { documentSymbols: () => Promise.reject(new Error("unavailable")) },
+			});
+			const symbols = await provider.provideDocumentSymbols(fakeDocument("/game/fallback.gd", "var value = 1\n"), token) as vscode.DocumentSymbol[];
+			assert.deepEqual(names(symbols), ["value"]);
+		} finally {
+			context.subscriptions.map((subscription) => subscription.dispose());
+			service.dispose();
+		}
+	});
 	it("registers for GDScript and releases the registration on disposal", () => {
 		const context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
 		const service = new LanguageService(new DefinitionFallback(), new ReferencesFallback(), new RenameFallback());

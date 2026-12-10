@@ -3,8 +3,11 @@ import * as fs from "node:fs";
 import { after, test } from "node:test";
 
 import { lexGDScript } from "../analyzer/lexer.js";
+import { parseGDScript } from "../analyzer/parser.js";
+import { collectSymbols } from "../index/symbol.js";
 import {
 	createZigBackend,
+	decodeRenameResult,
 	readZigBackendCapabilities,
 	resolveZigBackendExecutable,
 	zigBackendRequiresBuiltBinary,
@@ -34,6 +37,14 @@ const backend = createZigBackend();
 after(() => backend.shutdown());
 
 const lexCases: readonly LexCase[] = [
+	{
+		name: "bitwise operators and NodePath prefixes",
+		source: 'var bits := ~1 ^ 2\nvar path := ^"Node"\n',
+	},
+	{
+		name: "semicolon statements and multiline triple quoted strings",
+		source: 'var first := 1; var second := 2\r\nvar text := """😀 # not a comment\r\nvar fake := 0;\nend"""\r\nvar last := true\n',
+	},
 	{
 		name: "declarations with indented bodies",
 		source: [
@@ -175,11 +186,31 @@ test("pre-aborted requests reject without starting the backend", { skip: binaryS
 
 test("advertises the symbol capability only after the handshake", { skip: binarySkip }, async () => {
 	const adapter = createZigBackend();
-	assert.deepEqual(adapter.capabilities, { lex: false, parse: false, symbols: false, status: false });
-	await assert.rejects(adapter.ingestSymbols(1, []), /symbols capability/);
-	await adapter.lex("var x = 1\n");
-	assert.deepEqual(adapter.capabilities, { lex: true, parse: true, symbols: true, status: true });
-	await adapter.shutdown();
+	try {
+		assert.deepEqual(adapter.capabilities, { lex: false, parse: false, symbols: false, status: false });
+		await assert.rejects(adapter.ingestSymbols(1, []), /symbols capability/);
+		await adapter.lex("var x = 1\n");
+		assert.deepEqual(adapter.capabilities, {
+			lex: true,
+			parse: true,
+			symbols: true,
+			status: true,
+			documents: true,
+			declarations: true,
+			references: true,
+			rename: true,
+			highlights: true,
+			definition: true,
+			hover: true,
+			signatureHelp: true,
+			completion: true,
+			foldingRange: true,
+			workspace: true,
+			workspaceMetadata: true,
+		});
+	} finally {
+		await adapter.shutdown();
+	}
 });
 
 test("ingest returns ids in input order and queries them in workspace order", { skip: binarySkip }, async () => {
@@ -318,10 +349,94 @@ test("reads capabilities from health and treats an older backend as parse-free",
 		symbols: true,
 		status: true,
 	});
+	assert.deepEqual(readZigBackendCapabilities({ capabilities: ["lex", "documents", "declarations"] }), {
+		lex: true,
+		parse: false,
+		symbols: false,
+		status: false,
+		documents: true,
+		declarations: true,
+	});
+	assert.deepEqual(
+		readZigBackendCapabilities({ capabilities: ["lex", "workspace", "documents", "workspaceMetadata"] }),
+		{ lex: true, parse: false, symbols: false, status: false, documents: true, workspace: true, workspaceMetadata: true },
+	);
 	assert.equal(readZigBackendCapabilities({ capabilities: "parse" }), undefined);
 	assert.equal(readZigBackendCapabilities(undefined), undefined);
 });
 
+test("queries native declarations against the synchronized TypeScript index", { skip: binarySkip }, async () => {
+	const adapter = createZigBackend();
+	try {
+		assert.ok(adapter.queryDeclarations);
+		const sources = [
+			"var health = 1\nvar health = 2\nclass Box:\n\tvar health = 3\n",
+			"class First:\n\tclass Repeated:\n\t\tenum Mode { A, B }\nclass Second:\n\tclass Repeated:\n\t\tenum Mode { A, B }\n",
+			'class_name Player\r\nextends Node\r\nsignal hit(amount: int)\r\nvar text = "😀"\r\nfunc run():\r\n\tpass\r\n',
+			"enum { Up, Down }\nenum Mode { Up, Down }\nclass Box:\n\tenum { Left, Right }\n",
+			"var Name = 1\nvar name = 2\n",
+			"func unfinished(value: int =\n",
+			"",
+		];
+		for (const [caseIndex, source] of sources.entries()) {
+			const uri = `file:///query-${caseIndex}.gd`;
+			const symbols = collectSymbols(parseGDScript(source).ast, uri);
+			const entries = symbols.map((symbol) => ({
+				symbol,
+				parent: symbols.reduce<number | null>(
+					(parent, candidate, index) =>
+						candidate.name === symbol.containerName &&
+						(candidate.kind === "class" || candidate.kind === "enum") &&
+						candidate.range.start.offset < symbol.range.start.offset &&
+						candidate.range.end.offset >= symbol.range.end.offset
+							? index
+							: parent,
+					null,
+				),
+			}));
+			const parents = [
+				null,
+				...symbols.flatMap((symbol, index) =>
+					symbol.kind === "class" || symbol.kind === "enum" ? [index] : [],
+				),
+			];
+			for (const parent of parents) {
+				for (const name of [undefined, "missing", "", ...new Set(symbols.map((symbol) => symbol.name))]) {
+					const actual = await adapter.queryDeclarations(uri, source, 1, parent, name);
+					const expected = entries.filter(
+						(entry) => entry.parent === parent && (name === undefined || entry.symbol.name === name),
+					);
+					assert.deepEqual(
+						actual.map(({ name, kind, range, nameOffset }) => ({ name, kind, range, nameOffset })),
+						expected.map(({ symbol: { name, kind, range, nameOffset } }) => ({
+							name,
+							kind,
+							range,
+							nameOffset,
+						})),
+						`case ${caseIndex}, parent ${parent}, name ${name}`,
+					);
+				}
+			}
+			const changed = `${source}\nvar appended = 1\n`;
+			assert.deepEqual(
+				(await adapter.queryDeclarations(uri, changed, 2, null, "appended")).map((symbol) => symbol.name),
+				collectSymbols(parseGDScript(changed).ast, uri)
+					.filter((symbol) => symbol.name === "appended" && symbol.containerName === undefined)
+					.map((symbol) => symbol.name),
+			);
+			await assert.rejects(adapter.queryDeclarations(uri, source, 1, null), /StaleVersion/);
+			await adapter.closeDocument?.(uri);
+			assert.deepEqual(
+				(await adapter.queryDeclarations(uri, source, 1, null)).map((symbol) => symbol.name),
+				entries.filter((entry) => entry.parent === null).map((entry) => entry.symbol.name),
+			);
+		}
+		assert.equal(adapter.capabilities.declarations, true);
+	} finally {
+		await adapter.shutdown();
+	}
+});
 test(
 	"status starts a fresh adapter and reports versions, counters and scratch usage",
 	{ skip: binarySkip },
@@ -357,8 +472,49 @@ test("start completes the handshake without issuing a feature request", { skip: 
 	const adapter = createZigBackend();
 	try {
 		await adapter.start();
-		assert.deepEqual(adapter.capabilities, { lex: true, parse: true, symbols: true, status: true });
+		assert.deepEqual(adapter.capabilities, {
+			lex: true,
+			parse: true,
+			symbols: true,
+			status: true,
+			documents: true,
+			declarations: true,
+			references: true,
+			rename: true,
+			highlights: true,
+			definition: true,
+			hover: true,
+			signatureHelp: true,
+			completion: true,
+			foldingRange: true,
+			workspace: true,
+			workspaceMetadata: true,
+		});
 	} finally {
 		await adapter.shutdown();
 	}
+});
+test("rename results decode UTF-16 names and reject malformed edits", () => {
+	const range = { start: { offset: 4, line: 0, character: 4 }, end: { offset: 9, line: 0, character: 9 } };
+	const newNameBase64 = Buffer.from("velocity", "utf16le").toString("base64");
+	assert.deepEqual(decodeRenameResult({ version: 1, resolved: true, edits: [{ newNameBase64, range }] }), {
+		version: 1,
+		resolved: true,
+		edits: [{ newName: "velocity", range }],
+	});
+	assert.deepEqual(decodeRenameResult({ version: 1, resolved: false, edits: [] }), {
+		version: 1,
+		resolved: false,
+		edits: [],
+	});
+	assert.equal(
+		decodeRenameResult({ version: 1, resolved: true, edits: [{ newNameBase64: null, range }] }),
+		undefined,
+	);
+	assert.equal(
+		decodeRenameResult({ version: 1, resolved: true, edits: [{ newNameBase64, range: null }] }),
+		undefined,
+	);
+	assert.equal(decodeRenameResult({ version: 1, resolved: "yes", edits: [] }), undefined);
+	assert.equal(decodeRenameResult({ version: -1, resolved: true, edits: [] }), undefined);
 });
