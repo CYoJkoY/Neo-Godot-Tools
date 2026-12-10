@@ -337,12 +337,14 @@ fn readVariant(reader: *Reader, allocator: Allocator, strings: [][]const u8, ext
         },
         Variant.legacy_image => {
             if (!is3) return error.Unsupported;
+            // Godot 3 stores an Image as an encoding tag. RAW follows with
+            // width/height/mipmaps/format, and every non-empty encoding ends
+            // with a padded byte payload. The format's version bits only
+            // affect how the engine interprets the pixels, not the layout, so
+            // the payload is skipped for any format.
             switch (try reader.int(u32)) {
                 0 => return .other,
-                1 => {
-                    _ = try reader.take(12);
-                    if ((try reader.int(u32)) >> 24 != 0) return error.Unsupported;
-                },
+                1 => _ = try reader.take(16),
                 2, 3 => {},
                 else => return error.Unsupported,
             }
@@ -946,11 +948,15 @@ test "Godot 3 packed real and color arrays follow the file real precision" {
 }
 
 test "Godot 3 legacy image variants are skipped through their declared payload" {
-    var bytes: [96]u8 = @splat(0);
+    var bytes: [160]u8 = @splat(0);
     var end: usize = 0;
     const raw = [_]struct { encoding: u32, extra: []const u32, length: u32 }{
         .{ .encoding = 0, .extra = &.{}, .length = 0 },
-        .{ .encoding = 1, .extra = &.{ 2, 2, 0, 0 }, .length = 5 },
+        // RAW: width, height, mipmaps, then a format with a version tag in its
+        // high byte. The version only selects pixel interpretation, so the
+        // payload is skipped for every format.
+        .{ .encoding = 1, .extra = &.{ 2, 2, 0, 0x0100_0005 }, .length = 5 },
+        .{ .encoding = 1, .extra = &.{ 2, 2, 0, 0xff00_0002 }, .length = 3 },
         .{ .encoding = 2, .extra = &.{}, .length = 7 },
         .{ .encoding = 3, .extra = &.{}, .length = 9 },
     };
@@ -984,8 +990,10 @@ test "Godot 3 legacy image variants are skipped through their declared payload" 
     var truncated = Reader{ .source = &(.{ 21, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 1, 2, 3 }) };
     try std.testing.expectError(error.InvalidScene, readVariant(&truncated, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
 
-    var compressed = Reader{ .source = &(.{ 21, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }) };
-    try std.testing.expectError(error.Unsupported, readVariant(&compressed, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
+    // A RAW payload whose declared length exceeds the remaining bytes is
+    // rejected as a truncated scene rather than read past the buffer.
+    var oversized = Reader{ .source = &(.{ 21, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }) };
+    try std.testing.expectError(error.InvalidScene, readVariant(&oversized, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
 }
 
 test "binary scene propagates external UIDs and rejects invalid root parents" {
@@ -1016,7 +1024,7 @@ test "binary scene propagates external UIDs and rejects invalid root parents" {
 test "bundled scene node count is bounded by records rather than an arbitrary cap" {
     const child_count = 8192;
     const node_count = child_count + 1;
-    const names = [_]Value{.{ .text = "Root" }, .{ .text = "Child" }};
+    const names = [_]Value{ .{ .text = "Root" }, .{ .text = "Child" } };
     const node_values = try std.testing.allocator.alloc(Value, node_count * 7);
     defer std.testing.allocator.free(node_values);
     for (0..node_count) |index| {
@@ -1029,7 +1037,7 @@ test "bundled scene node count is bounded by records rather than an arbitrary ca
         node_values[offset + 5] = .{ .integer = 0 };
         node_values[offset + 6] = .{ .integer = 0 };
     }
-    const keys = [_]Value{.{ .text = "node_count" }, .{ .text = "nodes" }, .{ .text = "names" }, .{ .text = "variants" }};
+    const keys = [_]Value{ .{ .text = "node_count" }, .{ .text = "nodes" }, .{ .text = "names" }, .{ .text = "variants" } };
     const values = [_]Value{ .{ .integer = node_count }, .{ .array = node_values }, .{ .array = @constCast(&names) }, .{ .array = &.{} } };
     const bundle = Dictionary{ .keys = @constCast(&keys), .values = @constCast(&values) };
     var scene = try fromBundledScene(std.testing.allocator, bundle, null, .{ .externals = .{ .paths = &.{}, .uids = &.{} }, .scripts = &.{}, .named = true }, 3);
@@ -1039,8 +1047,8 @@ test "bundled scene node count is bounded by records rather than an arbitrary ca
 
 test "bundled scene rejects versions newer than the matching engine" {
     const names = [_]Value{.{ .text = "Root" }};
-    const node_values = [_]Value{.{ .integer = -1 }, .{ .integer = -1 }, .{ .integer = 0x7fffffff }, .{ .integer = 0 }, .{ .integer = -1 }, .{ .integer = 0 }, .{ .integer = 0 }};
-    const keys = [_]Value{.{ .text = "node_count" }, .{ .text = "nodes" }, .{ .text = "names" }, .{ .text = "variants" }, .{ .text = "version" }};
+    const node_values = [_]Value{ .{ .integer = -1 }, .{ .integer = -1 }, .{ .integer = 0x7fffffff }, .{ .integer = 0 }, .{ .integer = -1 }, .{ .integer = 0 }, .{ .integer = 0 } };
+    const keys = [_]Value{ .{ .text = "node_count" }, .{ .text = "nodes" }, .{ .text = "names" }, .{ .text = "variants" }, .{ .text = "version" } };
     const values = [_]Value{ .{ .integer = 1 }, .{ .array = @constCast(&node_values) }, .{ .array = @constCast(&names) }, .{ .array = &.{} }, .{ .integer = 4 } };
     const bundle = Dictionary{ .keys = @constCast(&keys), .values = @constCast(&values) };
     try std.testing.expectError(error.Unsupported, fromBundledScene(std.testing.allocator, bundle, null, .{ .externals = .{ .paths = &.{}, .uids = &.{} }, .scripts = &.{}, .named = true }, 3));
