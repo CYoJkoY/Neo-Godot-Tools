@@ -186,7 +186,7 @@ const Walk = struct {
                 break;
             }
             const value = equals orelse continue;
-            if (self.nodePath(value + 1, end) == null) continue;
+            if (try self.nodePath(value + 1, end) == null) continue;
             self.member_mode = true;
             const before = self.result.nodes.items.len;
             const before_members = self.result.members.items.len;
@@ -207,7 +207,7 @@ const Walk = struct {
 
     /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`
     /// initializer, relative to the script's own node.
-    fn nodePath(self: *Walk, begin: usize, end: usize) ?[]const u16 {
+    fn nodePath(self: *Walk, begin: usize, end: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         const tokens = input.tokens;
         if (begin >= end) return null;
@@ -217,8 +217,9 @@ const Walk = struct {
             return quotedPath(input.text(begin + 2));
         }
         if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
-        const tree = receiver.between(input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
-        const root = tree.nodes[tree.root].value;
+        var tree = try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
+        defer tree.deinit();
+        const root = tree.nodes.items[tree.root].value;
         if (root != .node_path) return null;
         const bounds = root.node_path;
         if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
@@ -444,7 +445,7 @@ const Walk = struct {
             var initializer: ?receiver.Bounds = null;
             if (end != after_name) {
                 if (!input.is(after_name, "=") and (annotation != null or !input.is(after_name, ":="))) return false;
-                if (self.nodePath(after_name + 1, end)) |found| {
+                if (try self.nodePath(after_name + 1, end)) |found| {
                     path = found;
                 } else if (annotation == null and end == after_name + 2 and tokens[after_name + 1].kind == .identifier) {
                     const binding = input.local(result, first, depth, after_name + 1) orelse return false;
@@ -477,7 +478,7 @@ const Walk = struct {
             if (input.is(begin + 1, "=")) {
                 if (binding.alias_of != null or binding.initializer != null) return false;
                 const node = &result.nodes.items[node_index];
-                if (self.nodePath(begin + 2, end)) |path| {
+                if (try self.nodePath(begin + 2, end)) |path| {
                     node.path = path;
                     node.path_alias = true;
                     return true;
