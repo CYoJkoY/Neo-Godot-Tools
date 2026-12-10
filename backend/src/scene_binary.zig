@@ -829,10 +829,13 @@ test "FastLZ containers handle padded short blocks and Brotli validates output b
     const fast = try decompress(allocator, source[0..37]);
     defer allocator.free(fast);
     try std.testing.expectEqualStrings("abc", fast);
-    const block = [_]u8{ 11, 22, 128, 82, 83, 82, 67, 32, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 32, 112, 97, 121, 108, 111, 97, 100, 32, 102, 111, 114, 32, 116, 104, 101, 32, 115, 99, 101, 110, 101, 32, 100, 101, 99, 111, 100, 101, 114, 3 };
+    // Brotli (quality 1) encoding of the payload below. The first bytes are a
+    // stored metablock, so the fixture stays readable and regenerable with
+    // `printf '<payload>' | brotli -q 1`.
+    const block = [_]u8{ 15, 22, 128, 82, 83, 82, 67, 32, 99, 111, 109, 112, 114, 101, 115, 115, 101, 100, 32, 112, 97, 121, 108, 111, 97, 100, 32, 102, 111, 114, 32, 116, 104, 101, 32, 115, 99, 101, 110, 101, 32, 100, 101, 99, 111, 100, 101, 114, 3 };
     const payload = "RSRC compressed payload for the scene decoder";
     std.mem.writeInt(u32, source[4..8], 4, .little);
-    std.mem.writeInt(u32, source[8..12], 128, .little);
+    std.mem.writeInt(u32, source[8..12], 64, .little);
     std.mem.writeInt(u32, source[12..16], payload.len, .little);
     std.mem.writeInt(u32, source[16..20], block.len, .little);
     @memcpy(source[20..][0..block.len], &block);
