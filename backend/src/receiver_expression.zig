@@ -19,6 +19,7 @@ pub const Node = struct {
         container: Container,
         group: usize,
         unary: struct { operator: usize, operand: usize },
+        await: struct { keyword: usize, operand: usize },
         binary: struct { operator: usize, left: usize, right: usize },
         conditional: struct { condition: usize, when_true: usize, when_false: usize },
     },
@@ -299,6 +300,11 @@ const Parser = struct {
     }
 
     fn prefix(self: *Parser, context: Context) std.mem.Allocator.Error!?Expression {
+        if (self.is(context.start, "await") or self.is(context.start, "yield")) {
+            const operand = try self.operation(.{ .start = context.start + 1, .end = context.end, .precedence = 17, .depth = context.depth + 1 }) orelse return null;
+            const node = try self.tree.append(self.allocator, .{ .start = context.start, .end = operand.next, .value = .{ .await = .{ .keyword = context.start, .operand = operand.node } } });
+            return .{ .node = node, .next = operand.next };
+        }
         const logical = self.is(context.start, "not") or self.is(context.start, "!");
         const sign = self.is(context.start, "+") or self.is(context.start, "-") or self.is(context.start, "~");
         if (!logical and !sign) return self.atom(context);
