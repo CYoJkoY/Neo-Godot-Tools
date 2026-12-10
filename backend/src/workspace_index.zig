@@ -2815,6 +2815,44 @@ test "literal containers select exact elements through aliases nested keys and g
     }
 }
 
+test "constant bitwise container keys preserve cross file ownership and reject division overflow" {
+    @setEvalBranchQuota(30000);
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const result_uri = root ++ "/result.gd";
+    const factory_uri = root ++ "/factory.gd";
+    const caller_uri = root ++ "/caller.gd";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, result_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
+        const factory = std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nconst Local = preload(\"res://result.gd\")\nvar nodes := {3 & 1: Local.new()}\n");
+        try store.put(2, factory_uri, factory);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("func run(typed: Factory):\n\ttyped.nodes[~(-2)].health\n\ttyped.nodes[3 ^ 2].health\n\ttyped.nodes[0 | 1].health\n\ttyped.nodes[(-9223372036854775807 - 1) / -1].health\n");
+        try store.put(3, caller_uri, source);
+        inline for (.{ "typed.nodes[~(-2)].health", "typed.nodes[3 ^ 2].health", "typed.nodes[0 | 1].health" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const definition = try store.query(3, caller_uri, offset, true, true);
+            try std.testing.expect(definition.resolved);
+            try std.testing.expectEqualStrings(result_uri, definition.locations[0].uri);
+            const completions = try store.completions(caller_uri, offset);
+            try std.testing.expectEqual(@as(usize, 1), completions.len);
+            try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("health"), completions[0].name);
+        }
+        const overflow_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).? + "health".len;
+        try std.testing.expect(!(try store.query(3, caller_uri, overflow_offset, true, true)).resolved);
+        const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).? + "health".len;
+        try store.put(4, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nvar nodes := {3 & 1: Node.new()}\n"));
+        try std.testing.expect(!(try store.query(4, caller_uri, offset, true, true)).resolved);
+        try store.put(5, factory_uri, factory);
+        try std.testing.expect((try store.query(5, caller_uri, offset, true, true)).resolved);
+        try store.remove(6, result_uri);
+        try std.testing.expect(!(try store.query(6, caller_uri, offset, true, true)).resolved);
+    }
+}
+
 test "literal container script origins refresh cross file queries after edits and removal" {
     @setEvalBranchQuota(30000);
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
