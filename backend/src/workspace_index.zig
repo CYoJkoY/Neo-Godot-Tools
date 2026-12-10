@@ -1857,6 +1857,15 @@ pub const Store = struct {
                 const name = scalar_expression.unary(.{ .source = file.document.source, .tokens = file.snapshot.tokens }, .{ .index = operation.operator, .operand = value.native orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
                 return catalogValue(name, catalog);
             },
+            .await => |operation| {
+                // Godot 4's `await` evaluates to its operand's type, except that
+                // waiting for a signal has no inferable result. Godot 3's analyzer
+                // says "yield can return anything", so `yield()` stays unknown.
+                if (self.godot3) return null;
+                const value = (try self.expressionValue(file, tree, operation.operand, api, depth + 1)) orelse return null;
+                if (value.native) |name| if (std.mem.eql(u8, name, "Signal")) return null;
+                return value;
+            },
             .binary => |operation| {
                 const catalog = api orelse return null;
                 const context: scalar_expression.Context = .{ .source = file.document.source, .tokens = file.snapshot.tokens };
@@ -2518,6 +2527,32 @@ test "workspace receivers infer booleans only for supported Variant equality pai
         inline for (cases) |case| {
             try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (case[1]) "bool" else null, true);
         }
+    }
+}
+
+test "await evaluates to its operand type while signals and Godot 3 yield stay unknown" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const uri = "file:///await.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nsignal finished\n" ++
+                "func make():\n    return Control.new()\n" ++
+                "func run():\n" ++
+                "    (await make()).show()\n" ++
+                "    (await finished).show()\n" ++
+                "    (yield(make(), 'finished')).show()\n" ++
+                "    (await make()).get_parent().show()\n",
+        );
+        try store.put(1, uri, source);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(await make()).show"), catalog.value, if (godot3) null else "Control", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(await make()).get_parent"), catalog.value, if (godot3) null else "Control", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(await finished).show"), catalog.value, null, true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(yield(make(), 'finished')).show"), catalog.value, null, true);
     }
 }
 

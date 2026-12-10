@@ -1573,6 +1573,10 @@ own packed type for Godot 3 `Pool*Array` and Godot 4 `Packed*Array`; mixed array
 array types remain unknown. These results flow through cross-file factory
 returns and initializer aliases; edits invalidate those links. These are bounded result rules, not
 operand compatibility diagnostics. Logical, type-test and membership operators do not validate operands.
+`await` is a prefix operator bound like Godot's `PREC_AWAIT`: in Godot 4 the result is the awaited
+operand's type, except that awaiting a `Signal` stays unknown because a signal's payload is not
+part of its type. Godot 3 has no `await`; its `yield(...)` expression is parsed for structure but
+stays unknown, matching the 3.x analyzer's "yield can return anything".
 Equality and inequality infer `bool` for registered Variant combinations, including typed objects,
 literal `null`, mixed numbers and matching pool/packed types. Godot 3 allows `String`/`NodePath` and
 Godot 4 allows `String`/`StringName`. Dynamic values and unsupported pairs stay unresolved.

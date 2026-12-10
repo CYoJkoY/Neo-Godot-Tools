@@ -290,6 +290,18 @@ test "document capacity is reclaimed on close" {
     _ = try store.put("overflow", &.{}, 1);
 }
 
+test "source unit budget is reclaimed when the only document shrinks to empty" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = try std.testing.allocator.alloc(u16, max_source_units);
+    defer std.testing.allocator.free(source);
+    @memset(source, 'a');
+    _ = try store.put("budget", source, 1);
+    try std.testing.expectEqual(@as(usize, max_source_units), store.source_units);
+    _ = try store.put("budget", &.{}, 2);
+    try std.testing.expectEqual(@as(usize, 0), store.source_units);
+}
+
 test "outline changes omit identical entries and invalidate after structural edits" {
     var store = Store.init(std.testing.allocator);
     defer store.deinit();
