@@ -15,14 +15,11 @@ pub const Node = struct {
 };
 
 pub const Analysis = struct {
-    nodes: [64]Node = undefined,
-    count: usize = 0,
-    members: [16]usize = undefined,
-    member_count: usize = 0,
+    nodes: std.ArrayList(Node),
+    members: std.ArrayList(usize),
     touched: bool = false,
     complete: bool = true,
-    calls: [64]usize = undefined,
-    call_count: usize = 0,
+    calls: std.ArrayList(usize),
 };
 
 const Input = struct {
@@ -40,7 +37,7 @@ const Input = struct {
     }
 
     fn localOnly(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
-        for (result.nodes[first..result.count], first..) |node, node_index| {
+        for (result.nodes.items[first..], first..) |node, node_index| {
             if (node.depth != depth) continue;
             if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return node_index;
         }
@@ -49,11 +46,11 @@ const Input = struct {
 
     fn local(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
         if (self.localOnly(result, first, depth, index)) |found| return found;
-        for (result.nodes[first..result.count]) |node| {
+        for (result.nodes.items[first..]) |node| {
             if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return null;
         }
-        for (result.members[0..result.member_count]) |node_index| {
-            if (std.mem.eql(u16, self.text(result.nodes[node_index].variable), self.text(index))) return node_index;
+        for (result.members.items) |node_index| {
+            if (std.mem.eql(u16, self.text(result.nodes.items[node_index].variable), self.text(index))) return node_index;
         }
         return null;
     }
@@ -66,7 +63,7 @@ pub const ResolveHelper = struct {
 
 pub fn analyze(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, offset: usize, resolver: ResolveHelper) std.mem.Allocator.Error!Analysis {
     const input = Input{ .source = source, .tokens = tokens };
-    var result: Analysis = .{};
+    var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
     var function: ?usize = null;
     for (tokens, 0..) |token, index| {
         if (token.start >= offset) break;
@@ -74,7 +71,7 @@ pub fn analyze(allocator: std.mem.Allocator, source: []const u16, tokens: []cons
     }
     const start = function orelse return result;
     if (offset <= tokens[start].end) return result;
-    var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result };
+    var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result, .parameters = .empty };
     try walk.members(start);
     result.complete = try walk.body(start, offset, 0);
     // Queries only care whether the graph could change before the offset. When
@@ -90,11 +87,11 @@ const Walk = struct {
     input: Input,
     resolver: ResolveHelper,
     result: *Analysis,
-    statements: usize = 0,
+    /// Ancestor stack for cycle detection. Eight nested factory bodies is a
+    /// semantic recursion limit, not a storage capacity.
     active: [8]usize = undefined,
     member_mode: bool = false,
-    parameters: [8]Parameter = undefined,
-    parameter_count: usize = 0,
+    parameters: std.ArrayList(Parameter),
 
     const Parameter = struct {
         name: []const u16,
@@ -178,11 +175,11 @@ const Walk = struct {
             const value = equals orelse continue;
             if (self.nodePath(value + 1, end) == null) continue;
             self.member_mode = true;
-            const before = self.result.count;
-            const before_members = self.result.member_count;
+            const before = self.result.nodes.items.len;
+            const before_members = self.result.members.items.len;
             if (!try self.statement(index, end, before, member_depth)) {
-                self.result.count = before;
-                self.result.member_count = before_members;
+                self.result.nodes.shrinkRetainingCapacity(before);
+                self.result.members.shrinkRetainingCapacity(before_members);
             }
             self.member_mode = false;
         }
@@ -299,17 +296,24 @@ const Walk = struct {
         return .{ .start = open + 1, .end = close };
     }
 
-    fn construction(self: *Walk, begin: usize, end: usize, depth: usize) ?receiver.Bounds {
+    fn construction(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?receiver.Bounds {
         const input = self.input;
         if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
-            var index = self.parameter_count;
+            var index = self.parameters.items.len;
             while (index > 0) {
                 index -= 1;
-                if (std.mem.eql(u16, self.parameters[index].name, input.text(begin))) return self.parameters[index].value;
+                if (std.mem.eql(u16, self.parameters.items[index].name, input.text(begin))) return self.parameters.items[index].value;
             }
         }
-        if (end >= begin + 5 and input.is(end - 4, ".") and input.is(end - 3, "new") and input.is(end - 2, "(") and input.is(end - 1, ")")) {
-            return .{ .start = begin, .end = end };
+        // `Type.new(...)` constructs the receiver's type. Arguments are not
+        // evaluated, so any balanced argument list is accepted; the resolver
+        // validates the type and its call signature separately.
+        if (end >= begin + 5 and input.is(end - 1, ")")) {
+            var index = begin;
+            while (index + 2 < end) : (index += 1) {
+                if (!input.is(index, ".") or !input.is(index + 1, "new") or !input.is(index + 2, "(")) continue;
+                if (self.matching(index + 2, end) == end - 1) return .{ .start = begin, .end = end };
+            }
         }
         // `preload("res://child.tscn").instantiate()` (Godot 4) and
         // `.instance()` (Godot 3) construct a scene root. Static
@@ -337,32 +341,29 @@ const Walk = struct {
         var following = statement_end;
         while (tokens[following].kind == .newline) : (following += 1) {}
         if (tokens[following].kind != .eof and tokens[following].indent > tokens[target].indent) return null;
-        self.statements += 1;
-        if (self.statements > 512) return null;
         const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
         const expected = Segments{ .input = input, .begin = params.start, .end = params.end };
         const parameter_total = expected.count() orelse return null;
         // Extra arguments stay unproven: a default value or a variadic tail
         // could bind them, and the factory body only sees the named parameters.
         if ((arguments.count() orelse return null) != parameter_total) return null;
-        const saved = self.parameter_count;
-        if (saved + parameter_total > self.parameters.len) return null;
-        defer self.parameter_count = saved;
+        const saved = self.parameters.items.len;
+        defer self.parameters.shrinkRetainingCapacity(saved);
+        try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total);
         for (0..parameter_total) |index| {
             const declaration = expected.get(index) orelse return null;
             const argument = arguments.get(index) orelse return null;
-            const value = self.construction(argument.start, argument.end, depth + 1) orelse return null;
-            self.parameters[saved + index] = .{ .name = input.text(declaration.start), .value = value };
-            self.parameter_count = saved + index + 1;
+            const value = (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
+            self.parameters.appendAssumeCapacity(.{ .name = input.text(declaration.start), .value = value });
         }
-        return self.construction(statement_start + 1, statement_end, depth + 1);
+        return try self.construction(statement_start + 1, statement_end, depth + 1);
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
         if (!self.enter(start, depth)) return false;
         const input = self.input;
         const tokens = input.tokens;
-        const first = self.result.count;
+        const first = self.result.nodes.items.len;
         const header_end = self.lineEnd(start);
         if (limit == null and !self.helperHeader(start, header_end, false)) return false;
         var cursor = header_end + 1;
@@ -386,8 +387,6 @@ const Walk = struct {
             awaiting_suite = false;
             while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
             if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
-            self.statements += 1;
-            if (self.statements > 512) return false;
             if (limit != null and self.localCondition(start, begin, cursor)) {
                 awaiting_suite = true;
                 continue;
@@ -403,7 +402,7 @@ const Walk = struct {
         const result = self.result;
         if (end == begin + 1 and input.is(begin, "pass")) return true;
         if (input.is(begin, "var") and begin + 1 < end and tokens[begin + 1].kind == .identifier) {
-            if (result.count == result.nodes.len or input.localOnly(result, first, depth, begin + 1) != null) return false;
+            if (input.localOnly(result, first, depth, begin + 1) != null) return false;
             var after_name = begin + 2;
             var annotation: ?receiver.Bounds = null;
             if (after_name < end and input.is(after_name, ":")) {
@@ -425,17 +424,17 @@ const Walk = struct {
                     path = found;
                 } else if (annotation == null and end == after_name + 2 and tokens[after_name + 1].kind == .identifier) {
                     const binding = input.local(result, first, depth, after_name + 1) orelse return false;
-                    const original = result.nodes[binding].alias_of orelse binding;
-                    if (result.nodes[original].initializer != null) {
+                    const original = result.nodes.items[binding].alias_of orelse binding;
+                    if (result.nodes.items[original].initializer != null) {
                         alias_of = original;
-                    } else if (result.nodes[original].path_alias) {
-                        path = result.nodes[original].path;
+                    } else if (result.nodes.items[original].path_alias) {
+                        path = result.nodes.items[original].path;
                     } else return false;
                 } else {
-                    initializer = self.construction(after_name + 1, end, depth + 1) orelse return false;
+                    initializer = (try self.construction(after_name + 1, end, depth + 1)) orelse return false;
                 }
             }
-            result.nodes[result.count] = .{
+            try result.nodes.append(self.allocator, .{
                 .variable = begin + 1,
                 .initializer = initializer,
                 .annotation = annotation,
@@ -443,20 +442,17 @@ const Walk = struct {
                 .alias_of = alias_of,
                 .path = path,
                 .path_alias = path != null,
-            };
+            });
             if (self.member_mode) {
-                if (result.member_count == result.members.len) return false;
-                result.members[result.member_count] = result.count;
-                result.member_count += 1;
+                try result.members.append(self.allocator, result.nodes.items.len - 1);
             }
-            result.count += 1;
             return true;
         }
         if (input.local(result, first, depth, begin)) |node_index| {
-            const binding = result.nodes[node_index];
+            const binding = result.nodes.items[node_index];
             if (input.is(begin + 1, "=")) {
                 if (binding.alias_of != null or binding.initializer != null) return false;
-                const node = &result.nodes[node_index];
+                const node = &result.nodes.items[node_index];
                 if (self.nodePath(begin + 2, end)) |path| {
                     node.path = path;
                     node.path_alias = true;
@@ -465,7 +461,7 @@ const Walk = struct {
                 // The variable no longer points at the aliased scene node; keep
                 // the rest of the analysis precise only for a provable
                 // constructor.
-                const initializer = self.construction(begin + 2, end, depth + 1) orelse return false;
+                const initializer = (try self.construction(begin + 2, end, depth + 1)) orelse return false;
                 node.initializer = initializer;
                 node.path = null;
                 node.path_alias = false;
@@ -475,7 +471,7 @@ const Walk = struct {
             const name_call = end == begin + 6 and input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and input.is(begin + 5, ")");
             if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[begin + 4].kind == .string) {
                 const literal = input.text(begin + 4);
-                const node = &result.nodes[binding.alias_of orelse node_index];
+                const node = &result.nodes.items[binding.alias_of orelse node_index];
                 if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.path != null or node.initializer == null) return false;
                 node.name = literal[1 .. literal.len - 1];
                 node.calls_set_name = node.calls_set_name or name_call;
@@ -488,8 +484,8 @@ const Walk = struct {
             if (input.is(begin, "self")) {
                 call += 2;
             } else if (input.local(result, first, depth, begin)) |node_index| {
-                const original = result.nodes[node_index].alias_of orelse node_index;
-                parent = result.nodes[original].path orelse return false;
+                const original = result.nodes.items[node_index].alias_of orelse node_index;
+                parent = result.nodes.items[original].path orelse return false;
                 call += 2;
             }
         }
@@ -504,10 +500,10 @@ const Walk = struct {
         // The `internal` argument would hide the node from path lookup.
         const single = end == call + 4;
         const readable = end == call + 6 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
-        if ((!single and !readable) or !input.is(call + 1, "(") or !input.is(end - 1, ")") or result.call_count == result.calls.len) return false;
+        if ((!single and !readable) or !input.is(call + 1, "(") or !input.is(end - 1, ")")) return false;
         const binding = input.local(result, first, depth, call + 2) orelse return false;
-        const child = result.nodes[binding].alias_of orelse binding;
-        const node = &result.nodes[child];
+        const child = result.nodes.items[binding].alias_of orelse binding;
+        const node = &result.nodes.items[child];
         const name = node.name orelse return false;
         if (node.path != null) return false;
         if (parent.len == 0) {
@@ -522,12 +518,11 @@ const Walk = struct {
         // The variable now names the attached node rather than the aliased
         // scene node, so it must appear in the dynamic graph.
         node.path_alias = false;
-        for (result.nodes[0..result.count], 0..) |previous, previous_index| {
+        for (result.nodes.items, 0..) |previous, previous_index| {
             if (previous_index == child) continue;
             if (previous.path) |path| if (std.mem.eql(u16, path, node.path.?)) return false;
         }
-        result.calls[result.call_count] = call;
-        result.call_count += 1;
+        try result.calls.append(self.allocator, call);
         return true;
     }
 };

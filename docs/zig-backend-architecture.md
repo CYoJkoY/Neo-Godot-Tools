@@ -1344,7 +1344,9 @@ literals, side effects, extra arguments and default values stay unproven. Deferr
 owner-relative or cross-file graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
-The local walk is bounded to 64 constructed nodes, 512 statements and 8 nested factory parameters. Unknown side effects, duplicate names,
+The local walk grows its node, member, call and factory-parameter lists with the available memory;
+only the ancestor stack for cycle detection stays at 8 nested factory bodies as a semantic
+recursion limit. Unknown side effects, duplicate names,
 shadowed attachment methods and non-Node constructors invalidate it. Embedded scripts are indexed under
 `<scene-uri>#<subresource-id>` with ranges relative to the decoded script source.
 Standalone clients can use the experimental `gdscript/embeddedScript` request with
@@ -1813,7 +1815,7 @@ backend/
   src/resource_uid.zig Godot 4 resource UID parsing and unique-path registry
   src/scene_metadata.zig text-scene node paths, script assignments, native types and instance metadata
   src/scene_binary.zig Godot 3/4 binary PackedScene decoding (RSRC/RSCC), bundled resources and embedded scripts
-  src/scene_dynamic.zig bounded straight-line analysis of locally constructed and attached runtime nodes
+  src/scene_dynamic.zig straight-line analysis of locally constructed and attached runtime nodes
   src/project_config.zig root project autoload entries, singleton flags and source ranges
   src/engine_api.zig generation-specific embedded engine catalog lookup
   src/lsp.zig        standard LSP requests and native engine API fallback
