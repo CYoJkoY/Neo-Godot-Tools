@@ -983,7 +983,7 @@ pub const Store = struct {
             const path = entry.key_ptr.*;
             if (entry.value_ptr.*) |node| {
                 try self.overlaySceneNode(&graph, path, node);
-            } else if (graph.count() < 8193 or graph.contains(path)) try graph.put(self.scene_links.allocator(), path, null);
+            } else try graph.put(self.scene_links.allocator(), path, null);
         }
         self.scene_graphs.getPtr(uri).?.* = graph;
         return graph;
@@ -1002,7 +1002,6 @@ pub const Store = struct {
         while (children.next()) |entry| {
             const child_path = entry.key_ptr.*;
             if (child_path.len + path.len > 1023) continue;
-            if (graph.count() >= 8193) return;
             var child = entry.value_ptr.*;
             if (child) |*value| if (value.owner) |owner| {
                 value.owner = try sceneJoin(arena, path, owner);
@@ -1012,7 +1011,6 @@ pub const Store = struct {
     }
 
     fn overlaySceneNode(self: *Store, graph: *SceneNodes, path: []const u8, node: SceneNode) Allocator.Error!void {
-        if (graph.count() >= 8193 and !graph.contains(path)) return;
         var effective = node;
         const previous = graph.get(path) orelse null;
         if (previous) |prior| {
@@ -3693,3 +3691,32 @@ test "workspace file and resource indexes grow beyond eight thousand entries" {
     try std.testing.expectEqual(@as(usize, 8193), store.files.count());
     try std.testing.expectEqual(@as(usize, 8193), store.resource_types.count());
 }
+
+test "scene graphs grow beyond eight thousand nodes" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const member_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/main.tscn";
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, "extends Control\nfunc inspect():\n\t$Node8192.marker\n");
+    defer allocator.free(source);
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, caller_uri, source);
+    try store.put(2, member_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    var scene = std.ArrayList(u8).empty;
+    defer scene.deinit(allocator);
+    try scene.appendSlice(allocator, "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id=\"1_caller\"]\n[ext_resource type=\"Script\" path=\"res://widget.gd\" id=\"2_widget\"]\n[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(\"1_caller\")\n");
+    var buffer: [96]u8 = undefined;
+    for (0..8193) |index| {
+        const line = try std.fmt.bufPrint(&buffer, "[node name=\"Node{d}\" type=\"Label\" parent=\".\"]\nscript = ExtResource(\"2_widget\")\n", .{index});
+        try scene.appendSlice(allocator, line);
+    }
+    try store.setScene(scene_uri, scene.items);
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral(".marker")).? + 1;
+    const result = try store.query(2, caller_uri, offset, true, true);
+    try std.testing.expect(result.resolved);
+    try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
+}
+

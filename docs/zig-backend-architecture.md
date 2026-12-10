@@ -1120,7 +1120,9 @@ echoes `revision`. Single-file `workspace/update`, `workspace/remove` and `works
 incremental changes.
 
 Workspace file, scene, resource-header and resource-UID maps grow with allocator capacity and do not
-impose an entry-count ceiling. Workspace source text remains bounded to 128 Mi UTF-16 code units in
+impose an entry-count ceiling. Expanded scene graphs (root nodes, inherited branches, instances and
+overlays) grow with the scene arena the same way, so a scene with more than eight thousand nodes
+still resolves every path. Workspace source text remains bounded to 128 Mi UTF-16 code units in
 aggregate to keep memory use explicit; a batch is rejected only when its revision range overflows or
 an individual update exceeds that source budget. The separate editor-document cache retains its own
 128-document and 32 Mi UTF-16 code-unit limits.
