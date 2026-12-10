@@ -47,6 +47,10 @@ test("rejects malformed base64 in backend payloads", () => {
 
 const parseCases: readonly ParseCase[] = [
 	{
+		name: "nested class frames retain annotations inheritance siblings and dedents",
+		source: 'class Outer extends Node:\n\t## Inner class.\n\t@tool\n\tclass Inner extends RefCounted:\n\t\tvar value = 1\n\tclass Empty:\n\t\tpass\n\tvar sibling = 2\nclass Last:\n\tclass :\n\tvar recovered = 3\nvar after = 4\n',
+	},
+	{
 		name: "multiline decorating annotations with CRLF and blank lines",
 		source: 'class_name Sample\r\n@export_group("Stats")\r\n## Speed.\r\n@export_range(\r\n\t0, 10\r\n)\r\n@onready\r\n\r\nvar speed = 1\r\nvar plain = 2\r\n',
 	},
@@ -189,14 +193,24 @@ const nestedClassSource = (depth: number): string => {
 };
 
 test("matches parseGDScript for deeply nested classes", { skip: binarySkip }, async () => {
-	const source = nestedClassSource(100);
+	const source = nestedClassSource(300);
 	assert.deepEqual(await backend.parse(source), parseGDScript(source));
 });
 
 test("rejects nesting past the parser limit and keeps serving", { skip: binarySkip }, async () => {
 	const adapter = createZigBackend();
 	try {
-		await assert.rejects(adapter.parse(nestedClassSource(300)), /class nesting exceeds the parser limit/);
+		const nested = await adapter.parse(nestedClassSource(1024));
+		let declarations = nested.ast.declarations;
+		for (let level = 0; level < 1024; level += 1) {
+			assert.equal(declarations.length, 1);
+			const declaration = declarations[0];
+			assert.equal(declaration.kind, "class");
+			if (declaration.kind !== "class") throw new Error("Expected inner class");
+			declarations = declaration.declarations;
+		}
+		assert.equal(declarations[0].kind, "variable");
+		await assert.rejects(adapter.parse(nestedClassSource(1025)), /class nesting exceeds the parser limit/);
 		const source = "var after = 1\n";
 		assert.deepEqual(await adapter.parse(source), parseGDScript(source));
 	} finally {

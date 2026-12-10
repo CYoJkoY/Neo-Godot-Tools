@@ -611,16 +611,6 @@ const StringTable = struct {
     }
 };
 
-/// Maximum number of inner-class levels serialised by one std.json.Stringify.
-///
-/// Stringify keeps a fixed 256-entry nesting stack in safety-checked builds.
-/// Every class costs two entries (the declaration object and its declarations
-/// array), so a source with enough nested classes would otherwise abort the
-/// process from inside the encoder. Deeper subtrees are rendered by a fresh
-/// encoder and copied in as a raw value, which keeps the wire bytes identical
-/// and makes encoder depth independent of source depth.
-const max_inline_class_depth: usize = 48;
-
 fn writePosition(stringify: *std.json.Stringify, position: parser.Position) BuilderError!void {
     try stringify.beginObject();
     try stringify.objectField("offset");
@@ -681,27 +671,50 @@ fn writeDeclarations(
     stringify: *std.json.Stringify,
     table: *StringTable,
     declarations: []const parser.Declaration,
-    depth: usize,
 ) BuilderError!void {
-    try stringify.beginArray();
-    for (declarations) |declaration| {
-        if (depth >= max_inline_class_depth and declaration.kind == .class) {
-            try stringify.beginWriteRaw();
-            var nested: std.json.Stringify = .{ .writer = stringify.writer };
-            try writeDeclaration(&nested, table, declaration, 0);
-            stringify.endWriteRaw();
+    const Frame = struct {
+        declarations: []const parser.Declaration,
+        index: usize = 0,
+        closing_range: ?parser.Range = null,
+    };
+    var frames: std.ArrayList(Frame) = .empty;
+    defer frames.deinit(table.allocator);
+    try frames.append(table.allocator, .{ .declarations = declarations });
+    try stringify.beginWriteRaw();
+    try stringify.writer.writeAll("[");
+    while (frames.items.len > 0) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.index == frame.declarations.len) {
+            try stringify.writer.writeAll("]");
+            if (frame.closing_range) |range| {
+                try stringify.writer.writeAll(",\"range\":");
+                var tail: std.json.Stringify = .{ .writer = stringify.writer };
+                try writeRange(&tail, range);
+                try stringify.writer.writeAll("}");
+            }
+            _ = frames.pop();
             continue;
         }
-        try writeDeclaration(stringify, table, declaration, depth);
+        if (frame.index > 0) try stringify.writer.writeAll(",");
+        const declaration = frame.declarations[frame.index];
+        frame.index += 1;
+        var item: std.json.Stringify = .{ .writer = stringify.writer };
+        try writeDeclaration(&item, table, declaration);
+        if (declaration.kind == .class) {
+            try stringify.writer.writeAll("[");
+            try frames.append(table.allocator, .{
+                .declarations = declaration.declarations,
+                .closing_range = declaration.range,
+            });
+        }
     }
-    try stringify.endArray();
+    stringify.endWriteRaw();
 }
 
 fn writeDeclaration(
     stringify: *std.json.Stringify,
     table: *StringTable,
     declaration: parser.Declaration,
-    depth: usize,
 ) BuilderError!void {
     try stringify.beginObject();
     try stringify.objectField("kind");
@@ -777,7 +790,8 @@ fn writeDeclaration(
         },
         .class => {
             try stringify.objectField("declarations");
-            try writeDeclarations(stringify, table, declaration.declarations, depth + 1);
+            try stringify.beginWriteRaw();
+            return;
         },
         else => {},
     }
@@ -890,7 +904,7 @@ fn writeAST(stringify: *std.json.Stringify, table: *StringTable, parsed: parser.
     try stringify.objectField("range");
     try writeRange(stringify, parsed.script.range);
     try stringify.objectField("declarations");
-    try writeDeclarations(stringify, table, parsed.script.declarations, 0);
+    try writeDeclarations(stringify, table, parsed.script.declarations);
     try stringify.endObject();
 }
 
@@ -3087,8 +3101,8 @@ fn nestedClassParseBody(allocator: Allocator, id: usize, depth: usize) ![]u8 {
     );
 }
 
-test "parse serialises nested classes past the inline encoder depth" {
-    const depth: usize = 60;
+test "parse serialises nested classes up to the parser limit" {
+    const depth = parser.max_class_nesting;
     const request = try nestedClassParseBody(std.testing.allocator, 17, depth);
     defer std.testing.allocator.free(request);
     const result = try handleBody(std.testing.allocator, request);
@@ -3115,8 +3129,7 @@ test "parse serialises nested classes past the inline encoder depth" {
 }
 
 test "parse rejects nesting past the parser limit and keeps serving" {
-    const depth = parser.max_class_nesting + 1;
-    const request = try nestedClassParseBody(std.testing.allocator, 18, depth);
+    const request = try nestedClassParseBody(std.testing.allocator, 18, parser.max_class_nesting + 1);
     defer std.testing.allocator.free(request);
     const result = try handleBody(std.testing.allocator, request);
     defer if (result.response) |body| std.testing.allocator.free(body);
