@@ -229,7 +229,6 @@ pub const Store = struct {
     }
 
     fn setSceneMetadata(self: *Store, uri: []const u8, metadata: scene_metadata.Metadata) !void {
-        if (self.scenes.count() >= 8192 and !self.scenes.contains(uri)) return error.CapacityExceeded;
         const root = self.root_uri orelse return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
@@ -328,7 +327,6 @@ pub const Store = struct {
     pub fn setResource(self: *Store, uri: []const u8, info: scene_metadata.ResourceHeader) !void {
         const previous = self.resource_types.getPtr(uri);
         const key = if (previous == null) blk: {
-            if (self.resource_types.count() >= 8192) return error.CapacityExceeded;
             try self.resource_types.ensureUnusedCapacity(1);
             break :blk try self.allocator.dupe(u8, uri);
         } else null;
@@ -468,7 +466,6 @@ pub const Store = struct {
         const old = self.files.getPtr(uri);
         const old_length = if (old) |file| file.document.source.len else 0;
         if (source.len > 128 * 1024 * 1024 - (self.source_units - old_length)) return error.CapacityExceeded;
-        if (old == null and self.files.count() >= 8192) return error.CapacityExceeded;
         if (old) |file| {
             if (std.mem.eql(u16, source, file.document.source)) {
                 return;
@@ -3612,4 +3609,18 @@ test "workspace prefers resource uids in godot 4 scenes and ignores them in godo
     try std.testing.expect(decoy.resolved);
     try std.testing.expectEqualStrings(decoy_uri, decoy.locations[0].uri);
     try std.testing.expect(!(try store.query(3, caller_uri, health_offset, true, true)).resolved);
+}
+
+test "workspace file and resource indexes grow beyond eight thousand entries" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var buffer: [48]u8 = undefined;
+    for (0..8193) |index| {
+        const uri = try std.fmt.bufPrint(&buffer, "file:///project/{d}.gd", .{index});
+        try store.put(index + 1, uri, &.{});
+        const resource_uri = try std.fmt.bufPrint(&buffer, "file:///project/{d}.tres", .{index});
+        try store.setResource(resource_uri, .{ .type_name = "Resource" });
+    }
+    try std.testing.expectEqual(@as(usize, 8193), store.files.count());
+    try std.testing.expectEqual(@as(usize, 8193), store.resource_types.count());
 }

@@ -1576,8 +1576,8 @@ fn buildWorkspaceBatchResult(allocator: Allocator, id: RequestId, params: std.js
         .array => |value| value.items,
         else => return buildError(allocator, id, .invalid_params, "files must be an array"),
     };
-    if (files.len > 8192 or (files.len > 0 and files.len - 1 > std.math.maxInt(u64) - first_revision)) {
-        return buildError(allocator, id, .invalid_params, "workspace batch exceeds capacity");
+    if (files.len > 0 and files.len - 1 > std.math.maxInt(u64) - first_revision) {
+        return buildError(allocator, id, .invalid_params, "workspace batch revision range overflows");
     }
     var decoded_files: std.ArrayList(struct { uri: []const u8, source: []const u16 }) = .empty;
     defer decoded_files.deinit(arena);
