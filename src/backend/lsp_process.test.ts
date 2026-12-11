@@ -1622,9 +1622,8 @@ for (const version of ["3.6.2", "4.5.1"]) {
 					for (const marker of ["\t$PassedChild.scene_marker(33)", "\t$TypedChild.scene_marker(34)", "\t$DefaultChild.scene_marker(35)"]) {
 						assert.deepEqual(await definition(lines.indexOf(marker)), [uri("widget.gd")], marker);
 					}
-					for (const marker of ["\t$TouchedChild.scene_marker(36)", "\t$NonNullDefaultChild.scene_marker(37)"]) {
-						assert.deepEqual(await definition(lines.indexOf(marker)), [], marker);
-					}
+					assert.deepEqual(await definition(lines.indexOf("\t$TouchedChild.scene_marker(36)")), []);
+					assert.deepEqual(await definition(lines.indexOf("\t$NonNullDefaultChild.scene_marker(37)")), [uri("widget.gd")]);
 					assert.deepEqual(await definition(6), version.startsWith("4") ? [uri("widget.gd")] : []);
 					for (const line of [7, 30, 48, 66]) assert.deepEqual(await definition(line), []);
 					const branchLookup = lines.indexOf("\t\t\t$BranchChild.scene_marker(18)");
