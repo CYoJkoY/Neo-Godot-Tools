@@ -1190,9 +1190,10 @@ pub const Store = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const allocator = scratch.allocator();
-        var buffer: [1024]u8 = undefined;
-        if (literal.len - 2 > buffer.len) return null;
-        const path = buffer[0 .. std.unicode.utf16LeToUtf8(&buffer, literal[1 .. literal.len - 1]) catch return null];
+        const path = std.unicode.utf16LeToUtf8Alloc(allocator, literal[1 .. literal.len - 1]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         const uri = self.resolveResourceUri(allocator, file.uri, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
@@ -1930,11 +1931,11 @@ pub const Store = struct {
                     if (self.godot3) return null;
                     if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
                         const unique = quotedScenePath(raw[1..]) orelse return null;
-                        var path: [1024]u16 = undefined;
-                        if (unique.len >= path.len) return null;
+                        const path = try self.allocator.alloc(u16, unique.len + 1);
+                        defer self.allocator.free(path);
                         path[0] = '%';
-                        @memcpy(path[1 .. unique.len + 1], unique);
-                        return self.scenePathValue(file, bounds.start, path[0 .. unique.len + 1], api);
+                        @memcpy(path[1..], unique);
+                        return self.scenePathValue(file, bounds.start, path, api);
                     }
                 }
                 const path = if (raw[0] == '"' or raw[0] == '\'') quotedScenePath(raw) orelse return null else raw;
@@ -3412,6 +3413,62 @@ test "instantiated scene expressions type plain assignments from static preloads
                 try std.testing.expectEqual(@as(usize, 1), result.locations.len);
                 try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
             }
+        }
+    }
+}
+
+test "scene paths and constructors use long literals beyond the former 1024-byte buffers" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const long_name = comptime blk: {
+            var data: [604]u8 = undefined;
+            @memcpy(data[0..4], "Node");
+            @memset(data[4..], 'x');
+            break :blk data;
+        };
+        const long_directory = comptime blk: {
+            var data: [1100]u8 = undefined;
+            @memset(&data, 'a');
+            break :blk data;
+        };
+        const widget_uri = root ++ "/widget.gd";
+        const scene_uri = root ++ "/main.tscn";
+        const long_scene_uri = try std.fmt.allocPrint(allocator, "{s}/{s}/runtime_scene.tscn", .{ root, long_directory });
+        defer allocator.free(long_scene_uri);
+        try store.put(1, widget_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(scene_uri, "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"" ++ long_name ++ "\" type=\"Label\" parent=\".\"]\nunique_name_in_owner = true\nscript = ExtResource(2)\n");
+        try store.setScene(long_scene_uri, "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\n" ++
+            "script = ExtResource(1)\n");
+        const method = if (godot3) "instance" else "instantiate";
+        const unique = if (godot3)
+            try std.fmt.allocPrint(allocator, "\tget_node(\"%{s}\").marker\n", .{long_name})
+        else
+            try std.fmt.allocPrint(allocator, "\t$%\"{s}\".marker\n", .{long_name});
+        defer allocator.free(unique);
+        const source_text = try std.fmt.allocPrint(allocator, "extends Control\nfunc run():\n{s}\tvar node = preload(\"res://{s}/runtime_scene.tscn\").{s}()\n\tnode.marker\n", .{ unique, long_directory, method });
+        defer allocator.free(source_text);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, source_text);
+        defer allocator.free(source);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        var cursor: usize = 0;
+        for (0..2) |_| {
+            const offset = std.mem.indexOfPos(u16, source, cursor, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            cursor = offset + 6;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(widget_uri, result.locations[0].uri);
         }
     }
 }
