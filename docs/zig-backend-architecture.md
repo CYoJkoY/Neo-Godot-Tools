@@ -1357,8 +1357,9 @@ child is hidden from path lookup.
 the same way, including through a literal parent such as `$Panel.call_deferred(...)`. The method name
 must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
 computed argument or any other deferred method stays unproven.
-Same-file top-level attachment helpers and factories with a single return can contribute
-recursively when every traversed step stays explicit. A factory may take plain parameters (an optional
+Top-level attachment helpers and factories with a single return can contribute recursively when
+every traversed step stays explicit; attachment helpers may also be inherited from a base script in
+the same project tree, while factories are followed only within the file being walked. A factory may take plain parameters (an optional
 single `: Type` annotation, no defaults or variadics) and must be called with exactly one argument per
 parameter: each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type, while
@@ -1368,8 +1369,11 @@ incomplete dynamic analysis exposes the conservative `Node` API without derived 
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
 An attachment helper such as `func attach(child): add_child(child)` follows the same parameter rules:
 each argument must be a plain local node in the caller, it is bound to the parameter as a local of the
-helper body, and the helper's `add_child` then attaches it. Recursive helpers stop at the ancestor
-cycle check and leave the node unattached.
+helper body, and the helper's `add_child` then attaches it. A helper declared in an inherited script is
+followed across files; method lookup returns the most derived declaration, so a subclass override is
+what gets walked, and a helper outside the queried file's project tree is ignored. Recursive helpers
+stop at the ancestor cycle check, which is keyed by `(file, function)` across scripts, and leave the
+node unattached.
 A helper argument may also be a literal node path such as `$Panel`,
 `get_node("Panel")` or Godot 4's `%Unique`: `func attach_to(parent, child): parent.add_child(child)`
 called as `attach_to($Panel, made)` attaches the node under that existing scene node. The path is
@@ -1377,8 +1381,10 @@ carried on the parameter binding only; it never becomes a dynamic node itself. R
 parameter inside the helper, passing a runtime-computed parent, or passing a path where the helper
 only calls `add_child(child)` without using the parameter stays unproven.
 The local walk grows its node, member, call, factory-parameter and helper-ancestor lists with the
-available memory. Helper cycles are rejected by tracking the active call chain, which is bounded by
-the source token count rather than a fixed nesting limit. Unknown side effects, duplicate names,
+available memory. Helper cycles are rejected by tracking the active call chain of `(file, function)`
+origins, and helper depth is bounded by the workspace source size rather than a fixed nesting limit.
+Token origins carry their file, so a node constructed or annotated inside an inherited helper is
+typed against that helper's script. Unknown side effects, duplicate names,
 shadowed attachment methods and non-Node constructors invalidate it. Embedded scripts are indexed under
 `<scene-uri>#<subresource-id>` with ranges relative to the decoded script source.
 Standalone clients can use the experimental `gdscript/embeddedScript` request with
@@ -1398,8 +1404,8 @@ evaluates a constant node lookup on that owner. Godot 4.5.1's
 handles the `GET_NODE` expression with `get_node_or_null`. Zig uses the indexed static scene graph for both
 profiles and only infers dynamic nodes when construction and attachment are locally explicit and
 unambiguous: a node built with a Node constructor and then attached by `add_child` is followed, including
-calls to same-file top-level functions that attach it, recursively and with per-scope local bindings and
-ancestor loops bounded. Cross-file helpers and attachments that depend on
+calls to top-level functions that attach it, in the same file or inherited from a base script, recursively
+and with per-scope local bindings and ancestor loops bounded. Cross-file factories and attachments that depend on
 runtime conditions outside the active suite leave receivers at `Node`; owner-relative names and
 member path aliases resolve through the same graph when they are statically followable. Both pinned `scene/main/node.cpp`
 implementations bind `set_name` as a native method, accepting `String` in 3.6.2 and `StringName` in 4.5.1.

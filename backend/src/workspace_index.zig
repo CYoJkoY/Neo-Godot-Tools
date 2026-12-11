@@ -1108,7 +1108,7 @@ pub const Store = struct {
         var common: ?Value = null;
         for (origins.items) |origin| {
             const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return null;
-            const graph = (try self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api)) orelse {
+            const graph = (try self.dynamicSceneGraph(allocator, origin, base, dynamic, api)) orelse {
                 if (!dynamic.touched and dynamic.complete) return null;
                 common = .{ .native = "Node" };
                 continue;
@@ -1137,33 +1137,42 @@ pub const Store = struct {
 
     const DynamicSceneScope = struct {
         store: *Store,
-        file: *const File,
+        /// Workspace root of the queried file; inherited helpers must live
+        /// inside it.
+        root: []const u8,
+        allocator: Allocator,
 
-        fn helper(context: *const anyopaque, call: usize) ?usize {
+        fn files(context: *const anyopaque, id: u32) ?scene_dynamic.FileData {
             const scope: *const DynamicSceneScope = @ptrCast(@alignCast(context));
-            const file = scope.file;
-            const name = text(file, call);
-            const member_index = switch (directMember(file, .{ .symbol = null }, name)) {
-                .found => |index| index,
-                else => return null,
-            };
-            const symbol = file.document.symbols[member_index];
-            if (!std.mem.eql(u8, symbol.kind, "function")) return null;
-            const target = scope.store.resolve(file, call) orelse return null;
-            if (target.file != file.id or target.offset != symbol.name_offset) return null;
+            const file = scope.store.fileFor(id) orelse return null;
+            return .{ .source = file.document.source, .tokens = file.snapshot.tokens };
+        }
+
+        /// Resolves a helper call to the top-level `func` token of its most
+        /// derived declaration, which may live in an inherited script.
+        fn helper(context: *const anyopaque, call: scene_dynamic.Origin) ?scene_dynamic.Origin {
+            const scope: *const DynamicSceneScope = @ptrCast(@alignCast(context));
+            const caller = scope.store.fileFor(call.file) orelse return null;
+            if (call.index >= caller.snapshot.tokens.len) return null;
+            const target = scope.store.resolve(caller, call.index) orelse return null;
+            const file = scope.store.fileFor(target.file) orelse return null;
+            // A helper outside the queried file's project tree is not indexed
+            // workspace code; following it would read arbitrary local scripts.
+            if (scope.root.len != 0) _ = workspace_io.relativeScript(scope.allocator, scope.root, file.uri) catch return null;
             for (file.snapshot.tokens, 0..) |token, index| {
                 if (token.start != target.offset) continue;
                 if (index == 0 or !is(file, index - 1, "func")) return null;
                 if (index >= 2 and file.snapshot.tokens[index - 2].line == token.line) return null;
-                return index - 1;
+                return .{ .file = file.id, .index = index - 1 };
             }
             return null;
         }
     };
 
     fn analyzeDynamicScene(self: *Store, allocator: Allocator, file: *const File, offset: usize) Allocator.Error!scene_dynamic.Analysis {
-        const scope = DynamicSceneScope{ .store = self, .file = file };
-        return scene_dynamic.analyze(allocator, file.document.source, file.snapshot.tokens, offset, .{ .context = &scope, .find = DynamicSceneScope.helper });
+        const scope = DynamicSceneScope{ .store = self, .root = self.root_uri orelse "", .allocator = allocator };
+        const files = scene_dynamic.FileSet{ .context = &scope, .get = DynamicSceneScope.files, .budget = @max(self.source_units, 1) };
+        return scene_dynamic.analyze(allocator, file.id, file.document.source, file.snapshot.tokens, offset, .{ .context = &scope, .files = files, .find = DynamicSceneScope.helper });
     }
 
     /// Resolves `preload("res://child.tscn").instantiate()` (Godot 4) or
@@ -1229,12 +1238,13 @@ pub const Store = struct {
         return value;
     }
 
-    fn dynamicSceneGraph(self: *Store, allocator: Allocator, file: *const File, origin: SceneOrigin, base: SceneNodes, analysis: scene_dynamic.Analysis, api: ?engine_api.Api) Allocator.Error!?SceneNodes {
+    fn dynamicSceneGraph(self: *Store, allocator: Allocator, origin: SceneOrigin, base: SceneNodes, analysis: scene_dynamic.Analysis, api: ?engine_api.Api) Allocator.Error!?SceneNodes {
         if (analysis.nodes.items.len == 0 and !analysis.touched) return base;
         if (!analysis.complete) return null;
         const catalog = api orelse try self.cachedCatalog();
         for (analysis.calls.items) |call| {
-            if (self.resolve(file, call) != null or self.member(rootClass(file), text(file, call), 0) != null) return null;
+            const call_file = self.fileFor(call.file) orelse return null;
+            if (self.resolve(call_file, call.index) != null or self.member(rootClass(call_file), text(call_file, call.index), 0) != null) return null;
         }
         var graph = base;
         if (analysis.touched) graph = try base.clone(allocator);
@@ -1249,11 +1259,12 @@ pub const Store = struct {
             };
             const absolute = (try dynamicScenePath(allocator, graph, origin, path, self.godot3)) orelse return null;
             if (graph.contains(absolute)) return null;
-            const value = (try self.dynamicSceneConstructor(file, node.initializer orelse return null, catalog)) orelse return null;
+            const initializer = node.initializer orelse return null;
+            const value = (try self.dynamicSceneConstructor(self.fileFor(initializer.file) orelse return null, initializer.bounds, catalog)) orelse return null;
             if (value.script) |script| {
                 if (node.calls_set_name and self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("set_name"), 0) != null) return null;
             }
-            const annotation = if (node.annotation) |bounds| (try self.resolveTypeName(file, bounds.start, bounds.end, catalog, 0)) orelse return null else null;
+            const annotation = if (node.annotation) |expression| (try self.resolveTypeName(self.fileFor(expression.file) orelse return null, expression.bounds.start, expression.bounds.end, catalog, 0)) orelse return null else null;
             if (annotation) |expected| {
                 if (expected.script != null and !std.meta.eql(expected.script, value.script)) return null;
             }
@@ -1417,7 +1428,7 @@ pub const Store = struct {
         const origin = origins.items[0];
         const dynamic = try self.analyzeDynamicScene(allocator, file, offset);
         const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return result;
-        const graph = (try self.dynamicSceneGraph(allocator, file, origin, base, dynamic, api)) orelse return result;
+        const graph = (try self.dynamicSceneGraph(allocator, origin, base, dynamic, api)) orelse return result;
         var candidates = std.StringHashMap(void).init(allocator);
         var nodes = graph.iterator();
         while (nodes.next()) |entry| {
@@ -1438,7 +1449,7 @@ pub const Store = struct {
                     valid = false;
                     break;
                 };
-                const attached_graph = (try self.dynamicSceneGraph(allocator, file, attachment, attached_base, dynamic, api)) orelse {
+                const attached_graph = (try self.dynamicSceneGraph(allocator, attachment, attached_base, dynamic, api)) orelse {
                     valid = false;
                     break;
                 };
@@ -3640,6 +3651,93 @@ test "dynamic scene analysis follows same-script helpers that attach nodes" {
         const recursive_marker = std.mem.indexOfPos(u16, source, recursive, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
         const recursive_result = try store.query(store.revision, root ++ "/caller.gd", recursive_marker, true, true);
         try std.testing.expect(!recursive_result.resolved);
+    }
+}
+
+test "dynamic scene analysis follows inherited cross-script helpers" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/base.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "func attach(child):\n\tadd_child(child)\n" ++
+                "func overridden(child):\n\tadd_child(child)\n" ++
+                "func make_and_attach():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Made\"\n\tadd_child(made)\n" ++
+                "func wrap(node):\n\treturn node\n",
+        ));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends \"res://base.gd\"\n" ++
+                "func overridden(child):\n\tpass\n" ++
+                "func run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tmade.name = \"Inherited\"\n" ++
+                "\tattach(made)\n" ++
+                "\t$Inherited.marker\n" ++
+                "func overridden_run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tmade.name = \"Overridden\"\n" ++
+                "\toverridden(made)\n" ++
+                "\t$Overridden.marker\n" ++
+                "func member_run():\n" ++
+                "\tmake_and_attach()\n" ++
+                "\t$Made.marker\n" ++
+                "func factory_run():\n" ++
+                "\tvar made = wrap(preload(\"res://widget.gd\").new())\n" ++
+                "\tmade.name = \"Wrapped\"\n" ++
+                "\tadd_child(made)\n" ++
+                "\t$Wrapped.marker\n",
+        );
+        try store.put(3, root ++ "/caller.gd", source);
+        inline for (.{
+            .{ "$Inherited.marker", true },
+            .{ "$Overridden.marker", false },
+            .{ "$Made.marker", true },
+            .{ "$Wrapped.marker", false },
+        }) |case| {
+            const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0])).? + std.unicode.utf8ToUtf16LeStringLiteral(case[0]).len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "inherited helper recursion across scripts terminates without resolving" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/base.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc attach(child):\n\tchild.attach(child)\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends \"res://base.gd\"\n" ++
+                "func attach(child):\n\tattach(child)\n" ++
+                "func run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tmade.name = \"Looped\"\n" ++
+                "\tattach(made)\n" ++
+                "\t$Looped.marker\n",
+        );
+        try store.put(3, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expect(!result.resolved);
     }
 }
 
