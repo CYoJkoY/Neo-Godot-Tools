@@ -5,7 +5,6 @@ const brotli = @import("brotli");
 
 pub const Error = Allocator.Error || error{ InvalidScene, Unsupported };
 const max_entries = 1_000_000;
-const max_depth = 48;
 
 const Reader = struct {
     source: []const u8,
@@ -195,7 +194,7 @@ fn readBinaryResourceScript(header: *Reader, allocator: Allocator, info: Header)
     var attachment: Value = .none;
     for (0..properties) |_| {
         const name = try resource.getName(allocator, tables.strings);
-        const value = try readVariant(&resource, allocator, tables.strings, tables.externals, tables.offsets, info.format, info.major == 3, 0);
+        const value = try readVariant(&resource, allocator, tables.strings, tables.externals, info.format, info.major == 3);
         if (std.mem.eql(u8, name, "script")) attachment = value;
     }
     switch (attachment) {
@@ -216,7 +215,7 @@ fn readBinaryResourceScript(header: *Reader, allocator: Allocator, info: Header)
             var source: ?[]const u8 = null;
             for (0..try boundedCount(&resource)) |_| {
                 const name = try resource.getName(allocator, tables.strings);
-                const value = try readVariant(&resource, allocator, tables.strings, tables.externals, tables.offsets, info.format, info.major == 3, 0);
+                const value = try readVariant(&resource, allocator, tables.strings, tables.externals, info.format, info.major == 3);
                 if (std.mem.eql(u8, name, "script/source")) source = if (value == .text) value.text else null;
             }
             if (source) |script_source| return .{ .embedded = .{ .id = localId(tables.ids[index]), .source = script_source } };
@@ -249,7 +248,7 @@ fn createResource(allocator: Allocator, source: []const u8, offset: usize) Error
         const properties = try boundedCount(&resource);
         for (0..properties) |_| {
             const name = try resource.getName(arena.allocator(), tables.strings);
-            const value = try readVariant(&resource, arena.allocator(), tables.strings, tables.externals, offsets, info.format, info.major == 3, 0);
+            const value = try readVariant(&resource, arena.allocator(), tables.strings, tables.externals, info.format, info.major == 3);
             if (std.mem.eql(u8, type_name, "PackedScene") and std.mem.eql(u8, name, "_bundled") and value == .dictionary) bundles[resource_index] = value.dictionary;
             if (std.mem.eql(u8, type_name, "GDScript") and std.mem.eql(u8, name, "script/source") and value == .text) {
                 scripts[resource_index] = .{ .id = ids[resource_index], .source = value.text };
@@ -288,52 +287,95 @@ fn readStrings(reader: *Reader, allocator: Allocator) Error![][]const u8 {
     return strings;
 }
 
-fn readVariant(reader: *Reader, allocator: Allocator, strings: [][]const u8, externals: Externals, offsets: []const u64, format: u32, is3: bool, depth: usize) Error!Value {
-    if (depth >= max_depth) return error.InvalidScene;
+/// Variants nest through arrays and dictionaries, so the decoder keeps an
+/// explicit stack of pending containers instead of recursing. The stack grows
+/// with the input, which bounds nesting only by the source length and the
+/// available memory rather than a fixed depth.
+const Pending = struct { target: *Value, remaining: usize };
+
+/// A decoded variant plus the number of child variants still to read for it.
+/// Arrays and dictionaries report their slot count; packed arrays decode
+/// their elements inline and report zero so the stack never refills them.
+const Scalar = struct { value: Value, slots: usize = 0 };
+
+fn readVariant(reader: *Reader, allocator: Allocator, strings: [][]const u8, externals: Externals, format: u32, is3: bool) Error!Value {
+    var stack: std.ArrayList(Pending) = .empty;
+    defer stack.deinit(allocator);
+    var result: Value = .none;
+    var target: *Value = &result;
+    while (true) {
+        const scalar = try readScalar(reader, allocator, strings, externals, format, is3);
+        target.* = scalar.value;
+        if (scalar.slots != 0) try stack.append(allocator, .{ .target = target, .remaining = scalar.slots });
+        while (stack.items.len != 0 and stack.items[stack.items.len - 1].remaining == 0) _ = stack.pop();
+        if (stack.items.len == 0) return result;
+        const top = &stack.items[stack.items.len - 1];
+        top.remaining -= 1;
+        target = nextPending(top);
+    }
+}
+
+/// Selects the next slot of the innermost pending container. Array elements
+/// fill forward; dictionary entries alternate key then value.
+fn nextPending(top: *Pending) *Value {
+    const container = top.target.*;
+    const filled = switch (container) {
+        .array => |values| values.len - top.remaining - 1,
+        .dictionary => |entries| (entries.keys.len * 2) - top.remaining - 1,
+        else => unreachable,
+    };
+    return switch (container) {
+        .array => |values| &values[filled],
+        .dictionary => |entries| if (filled % 2 == 0) &entries.keys[filled / 2] else &entries.values[filled / 2],
+        else => unreachable,
+    };
+}
+
+fn readScalar(reader: *Reader, allocator: Allocator, strings: [][]const u8, externals: Externals, format: u32, is3: bool) Error!Scalar {
     const kind = try reader.int(u32);
     switch (kind) {
-        Variant.nil => return .none,
-        Variant.callable, Variant.signal => return .other,
-        Variant.boolean => return .{ .integer = if (try reader.int(u32) != 0) 1 else 0 },
-        Variant.integer => return .{ .integer = @as(i32, @bitCast(try reader.int(u32))) },
-        Variant.int64 => return .{ .integer = @bitCast(try reader.int(u64)) },
+        Variant.nil => return .{ .value = .none },
+        Variant.callable, Variant.signal => return .{ .value = .other },
+        Variant.boolean => return .{ .value = .{ .integer = if (try reader.int(u32) != 0) 1 else 0 } },
+        Variant.integer => return .{ .value = .{ .integer = @as(i32, @bitCast(try reader.int(u32))) } },
+        Variant.int64 => return .{ .value = .{ .integer = @bitCast(try reader.int(u64)) } },
         Variant.real => {
             try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.double => {
             _ = try reader.take(8);
-            return .other;
+            return .{ .value = .other };
         },
-        Variant.string => return .{ .text = try reader.text(allocator) },
-        Variant.string_name => return .{ .text = try reader.text(allocator) },
+        Variant.string => return .{ .value = .{ .text = try reader.text(allocator) } },
+        Variant.string_name => return .{ .value = .{ .text = try reader.text(allocator) } },
         Variant.vector2, Variant.vector3, Variant.vector4 => {
             for (0..if (kind == Variant.vector2) 2 else if (kind == Variant.vector3) 3 else 4) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.rect2, Variant.plane, Variant.quaternion => {
             for (0..4) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.aabb => {
             for (0..6) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.basis => {
             for (0..9) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.transform => {
             for (0..12) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.transform2d => {
             for (0..6) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.color => {
             _ = try reader.take(if (is3 and reader.real64) 32 else 16);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.legacy_image => {
             if (!is3) return error.Unsupported;
@@ -343,13 +385,13 @@ fn readVariant(reader: *Reader, allocator: Allocator, strings: [][]const u8, ext
             // affect how the engine interprets the pixels, not the layout, so
             // the payload is skipped for any format.
             switch (try reader.int(u32)) {
-                0 => return .other,
+                0 => return .{ .value = .other },
                 1 => _ = try reader.take(16),
                 2, 3 => {},
                 else => return error.Unsupported,
             }
             try skipBytePayload(reader);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.node_path => {
             const names = try reader.int(u16);
@@ -367,91 +409,96 @@ fn readVariant(reader: *Reader, allocator: Allocator, strings: [][]const u8, ext
                 try path.append(allocator, ':');
                 try path.appendSlice(allocator, try reader.getName(allocator, strings));
             }
-            return .{ .text = path.items };
+            return .{ .value = .{ .text = path.items } };
         },
         Variant.rid => {
             _ = try reader.int(u32);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.object => {
             const subtype = try reader.int(u32);
             if (subtype == 1) {
                 _ = try reader.text(allocator);
-                return .{ .text = try reader.text(allocator) };
+                return .{ .value = .{ .text = try reader.text(allocator) } };
             } else if (subtype == 2 or subtype == 3) {
                 const id = try reader.int(u32);
-                if (subtype == 2) return .{ .internal = id };
+                if (subtype == 2) return .{ .value = .{ .internal = id } };
                 if (id >= externals.paths.len) return error.InvalidScene;
-                return .{ .external = id };
+                return .{ .value = .{ .external = id } };
+            } else if (subtype == 4) {
+                // A built-in engine object stored inline carries its class name
+                // and a property list whose values are ordinary variants.
+                _ = try reader.text(allocator);
+                const properties = try boundedCount(reader);
+                for (0..properties) |_| {
+                    _ = try reader.text(allocator);
+                    _ = try readVariant(reader, allocator, strings, externals, format, is3);
+                }
+                return .{ .value = .other };
             } else if (subtype != 0) {
                 return error.InvalidScene;
             }
-            return .other;
+            return .{ .value = .other };
         },
         Variant.dictionary => {
             const count = try containerCount(reader);
             const keys = try allocator.alloc(Value, count);
             const values = try allocator.alloc(Value, count);
-            for (keys, values) |*key, *value| {
-                key.* = try readVariant(reader, allocator, strings, externals, offsets, format, is3, depth + 1);
-                value.* = try readVariant(reader, allocator, strings, externals, offsets, format, is3, depth + 1);
-            }
-            return .{ .dictionary = .{ .keys = keys, .values = values } };
+            return .{ .value = .{ .dictionary = .{ .keys = keys, .values = values } }, .slots = count * 2 };
         },
         Variant.array => {
             const count = try containerCount(reader);
             const values = try allocator.alloc(Value, count);
-            for (values) |*value| value.* = try readVariant(reader, allocator, strings, externals, offsets, format, is3, depth + 1);
-            return .{ .array = values };
+            return .{ .value = .{ .array = values }, .slots = count };
         },
         Variant.byte_array => {
             try skipBytePayload(reader);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.int32_array => {
             const count = try boundedCount(reader);
             const values = try allocator.alloc(Value, count);
             for (values) |*value| value.* = .{ .integer = @as(i32, @bitCast(try reader.int(u32))) };
-            return .{ .array = values };
+            return .{ .value = .{ .array = values } };
         },
         Variant.float32_array => {
             const count = try boundedCount(reader);
             const stride: usize = if (is3 and reader.real64) 8 else 4;
             _ = try reader.take(count * stride);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.string_array => {
             const count = try boundedCount(reader);
             const values = try allocator.alloc(Value, count);
             for (values) |*value| value.* = .{ .text = try reader.text(allocator) };
-            return .{ .array = values };
+            return .{ .value = .{ .array = values } };
         },
         Variant.vector2_array, Variant.vector3_array, Variant.color_array => {
             const count = try boundedCount(reader);
             const real: usize = if (reader.real64) 8 else 4;
             const stride: usize = if (kind == Variant.vector2_array) 2 * real else if (kind == Variant.vector3_array) 3 * real else if (is3 and reader.real64) 32 else 16;
             _ = try reader.take(count * stride);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.packed_int64, Variant.packed_float64 => {
             const count = try boundedCount(reader);
             _ = try reader.take(count * 8);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.vector2i, Variant.rect2i, Variant.vector3i, Variant.vector4i => {
             const count: usize = if (kind == Variant.vector2i) 2 else if (kind == Variant.vector3i) 3 else 4;
             _ = try reader.take(count * 4);
-            return .other;
+            return .{ .value = .other };
         },
         Variant.projection => {
             for (0..16) |_| try reader.real();
-            return .other;
+            return .{ .value = .other };
         },
         Variant.packed_vector4 => {
             const count = try boundedCount(reader);
             const stride: usize = if (reader.real64) 32 else 16;
             _ = try reader.take(count * stride);
-            return .other;
+            return .{ .value = .other };
         },
         else => {
             return error.Unsupported;
@@ -920,8 +967,8 @@ test "binary numeric variants preserve alignment for both real precisions" {
             std.mem.writeInt(u32, bytes[end + 4 ..][0..4], 42, .little);
             var reader = Reader{ .source = &bytes, .real64 = real64 };
             const externals = Externals{ .paths = &.{}, .uids = &.{} };
-            _ = try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 6, false, 0);
-            const following = try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 6, false, 0);
+            _ = try readVariant(&reader, std.testing.allocator, &.{}, externals, 6, false);
+            const following = try readVariant(&reader, std.testing.allocator, &.{}, externals, 6, false);
             try std.testing.expectEqual(@as(i64, 42), following.integer);
         }
     }
@@ -940,8 +987,8 @@ test "Godot 3 packed real and color arrays follow the file real precision" {
             std.mem.writeInt(u32, bytes[end + 4 ..][0..4], 42, .little);
             var reader = Reader{ .source = &bytes, .real64 = real64 };
             const externals = Externals{ .paths = &.{}, .uids = &.{} };
-            _ = try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0);
-            const following = try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0);
+            _ = try readVariant(&reader, std.testing.allocator, &.{}, externals, 3, true);
+            const following = try readVariant(&reader, std.testing.allocator, &.{}, externals, 3, true);
             try std.testing.expectEqual(@as(i64, 42), following.integer);
         }
     }
@@ -977,23 +1024,102 @@ test "Godot 3 legacy image variants are skipped through their declared payload" 
     var reader = Reader{ .source = bytes[0 .. end + 8] };
     const externals = Externals{ .paths = &.{}, .uids = &.{} };
     for (raw) |_| {
-        const image = try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0);
+        const image = try readVariant(&reader, std.testing.allocator, &.{}, externals, 3, true);
         try std.testing.expectEqual(Value.other, image);
     }
-    try std.testing.expectEqual(@as(i64, 42), (try readVariant(&reader, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0)).integer);
+    try std.testing.expectEqual(@as(i64, 42), (try readVariant(&reader, std.testing.allocator, &.{}, externals, 3, true)).integer);
     var modern = Reader{ .source = bytes[0..8] };
-    try std.testing.expectError(error.Unsupported, readVariant(&modern, std.testing.allocator, &.{}, externals, &.{}, 6, false, 0));
+    try std.testing.expectError(error.Unsupported, readVariant(&modern, std.testing.allocator, &.{}, externals, 6, false));
 
     var unknown = Reader{ .source = &(.{ 21, 0, 0, 0, 9, 0, 0, 0 }) };
-    try std.testing.expectError(error.Unsupported, readVariant(&unknown, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
+    try std.testing.expectError(error.Unsupported, readVariant(&unknown, std.testing.allocator, &.{}, externals, 3, true));
 
     var truncated = Reader{ .source = &(.{ 21, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 1, 2, 3 }) };
-    try std.testing.expectError(error.InvalidScene, readVariant(&truncated, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
+    try std.testing.expectError(error.InvalidScene, readVariant(&truncated, std.testing.allocator, &.{}, externals, 3, true));
 
     // A RAW payload whose declared length exceeds the remaining bytes is
     // rejected as a truncated scene rather than read past the buffer.
     var oversized = Reader{ .source = &(.{ 21, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }) };
-    try std.testing.expectError(error.InvalidScene, readVariant(&oversized, std.testing.allocator, &.{}, externals, &.{}, 3, true, 0));
+    try std.testing.expectError(error.InvalidScene, readVariant(&oversized, std.testing.allocator, &.{}, externals, 3, true));
+}
+
+test "binary variants decode nesting far past the former fixed depth" {
+    // Each level is an array header holding one element, so the depth equals
+    // the level count and the innermost value is a single integer.
+    const levels = 2048;
+    const bytes = try std.testing.allocator.alloc(u8, levels * 8 + 8);
+    defer std.testing.allocator.free(bytes);
+    for (0..levels) |level| {
+        std.mem.writeInt(u32, bytes[level * 8 ..][0..4], Variant.array, .little);
+        std.mem.writeInt(u32, bytes[level * 8 + 4 ..][0..4], 1, .little);
+    }
+    std.mem.writeInt(u32, bytes[levels * 8 ..][0..4], Variant.integer, .little);
+    std.mem.writeInt(u32, bytes[levels * 8 + 4 ..][0..4], 7, .little);
+    var reader = Reader{ .source = bytes };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var value = try readVariant(&reader, arena.allocator(), &.{}, .{ .paths = &.{}, .uids = &.{} }, 6, false);
+    var depth: usize = 0;
+    while (value == .array) : (depth += 1) value = value.array[0];
+    try std.testing.expectEqual(levels, depth);
+    try std.testing.expectEqual(@as(i64, 7), value.integer);
+}
+
+test "binary variants fill nested dictionaries in stream order" {
+    // {"a": [1, 2], "b": 5} with every header and scalar in little-endian form.
+    const bytes = [_]u8{
+        Variant.dictionary, 0, 0,               0,
+        2,                  0, 0,               0,
+        Variant.string,     0, 0,               0,
+        2,                  0, 0,               0,
+        'a',                0, Variant.array,   0,
+        0,                  0, 2,               0,
+        0,                  0, Variant.integer, 0,
+        0,                  0, 1,               0,
+        0,                  0, Variant.integer, 0,
+        0,                  0, 2,               0,
+        0,                  0, Variant.string,  0,
+        0,                  0, 2,               0,
+        0,                  0, 'b',             0,
+        Variant.integer,    0, 0,               0,
+        5,                  0, 0,               0,
+    };
+    var reader = Reader{ .source = &bytes };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try readVariant(&reader, arena.allocator(), &.{}, .{ .paths = &.{}, .uids = &.{} }, 6, false);
+    try std.testing.expectEqual(@as(usize, 2), value.dictionary.keys.len);
+    try std.testing.expectEqualStrings("a", value.dictionary.keys[0].text);
+    try std.testing.expectEqual(@as(i64, 1), value.dictionary.values[0].array[0].integer);
+    try std.testing.expectEqual(@as(i64, 2), value.dictionary.values[0].array[1].integer);
+    try std.testing.expectEqualStrings("b", value.dictionary.keys[1].text);
+    try std.testing.expectEqual(@as(i64, 5), value.dictionary.values[1].integer);
+    try std.testing.expectEqual(@as(usize, bytes.len), reader.offset);
+}
+
+test "binary variants skip inline engine objects with their properties" {
+    const bytes = [_]u8{
+        Variant.object, 0,   0,               0,
+        4,              0,   0,               0,
+        9,              0,   0,               0,
+        'N',            'o', 'd',             'e',
+        'P',            'a', 't',             'h',
+        0,              1,   0,               0,
+        0,              5,   0,               0,
+        0,              'p', 'a',             't',
+        'h',            0,   Variant.string,  0,
+        0,              0,   4,               0,
+        0,              0,   '.',             '.',
+        '/',            0,   Variant.integer, 0,
+        0,              0,   42,              0,
+        0,              0,
+    };
+    var reader = Reader{ .source = &bytes };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const externals = Externals{ .paths = &.{}, .uids = &.{} };
+    try std.testing.expectEqual(Value.other, try readVariant(&reader, arena.allocator(), &.{}, externals, 6, false));
+    try std.testing.expectEqual(@as(i64, 42), (try readVariant(&reader, arena.allocator(), &.{}, externals, 6, false)).integer);
 }
 
 test "binary scene propagates external UIDs and rejects invalid root parents" {
