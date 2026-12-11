@@ -1015,9 +1015,10 @@ a space for keywords the editor writes with trailing whitespace, and completes a
 comes from `src/annotation_arguments.zig` and the versioned rules in `src/annotation_arguments.json`,
 transcribed from `_find_annotation_arguments` in Godot 4.5.1 `modules/gdscript/gdscript_editor.cpp`
 (pin `f62fdbde`). Godot 3.6.2 has no annotation argument completion. The context scanner reuses the
-lexer, matches delimiters with a bounded 128-entry stack, counts commas at the annotation's own call
-level and only accepts a cursor inside `@name(`. It replaces the whole current identifier or quoted
-string through a standard `textEdit` range, so an existing closing quote is not duplicated.
+lexer, matches delimiters with an allocator-backed stack that grows with the source, counts commas at
+the annotation's own call level and only accepts a cursor inside `@name(`. It replaces the whole
+current identifier or quoted string through a standard `textEdit` range, so an existing closing quote
+is not duplicated.
 
 Static candidates cover `export_range` (`or_greater`, `or_less`, `hide_slider`), `export_exp_easing`,
 `rpc` flags, the nondeprecated `warning_ignore*` warning names, and `export_custom` property hints and
