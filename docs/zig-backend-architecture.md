@@ -1370,6 +1370,12 @@ An attachment helper such as `func attach(child): add_child(child)` follows the 
 each argument must be a plain local node in the caller, it is bound to the parameter as a local of the
 helper body, and the helper's `add_child` then attaches it. Recursive helpers stop at the ancestor
 cycle check and leave the node unattached.
+A helper argument may also be a literal node path such as `$Panel`,
+`get_node("Panel")` or Godot 4's `%Unique`: `func attach_to(parent, child): parent.add_child(child)`
+called as `attach_to($Panel, made)` attaches the node under that existing scene node. The path is
+carried on the parameter binding only; it never becomes a dynamic node itself. Rebinding the
+parameter inside the helper, passing a runtime-computed parent, or passing a path where the helper
+only calls `add_child(child)` without using the parameter stays unproven.
 The local walk grows its node, member, call, factory-parameter and helper-ancestor lists with the
 available memory. Helper cycles are rejected by tracking the active call chain, which is bounded by
 the source token count rather than a fixed nesting limit. Unknown side effects, duplicate names,

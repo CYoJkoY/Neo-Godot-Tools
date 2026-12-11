@@ -42,7 +42,7 @@ const Input = struct {
 
     fn localOnly(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
         for (self.bindings) |binding| {
-            if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return binding.node;
+            if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return binding.node orelse return null;
         }
         for (result.nodes.items[first..], first..) |node, node_index| {
             if (node.depth != depth) continue;
@@ -53,6 +53,11 @@ const Input = struct {
 
     fn local(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
         if (self.localOnly(result, first, depth, index)) |found| return found;
+        // A helper parameter bound to a node path is a local too: it shadows a
+        // same-named member even though it has no node entry of its own.
+        for (self.bindings) |binding| {
+            if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return null;
+        }
         for (result.nodes.items[first..]) |node| {
             if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return null;
         }
@@ -61,12 +66,23 @@ const Input = struct {
         }
         return null;
     }
+
+    /// Returns the node path bound to a helper parameter, if the argument at
+    /// the call site was a literal path such as `$Panel`.
+    fn bindingPath(self: Input, depth: usize, index: usize) ?[]const u16 {
+        for (self.bindings) |binding| {
+            if (binding.depth != depth or !std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
+            return binding.path;
+        }
+        return null;
+    }
 };
 
 const Binding = struct {
     name: usize,
     depth: usize,
-    node: usize,
+    node: ?usize = null,
+    path: ?[]const u16 = null,
 };
 
 pub const ResolveHelper = struct {
@@ -533,6 +549,9 @@ const Walk = struct {
         if (input.is(begin + 1, ".")) {
             if (input.is(begin, "self")) {
                 call += 2;
+            } else if (input.bindingPath(depth, begin)) |path| {
+                parent = path;
+                call += 2;
             } else if (input.local(result, first, depth, begin)) |node_index| {
                 const original = result.nodes.items[node_index].alias_of orelse node_index;
                 parent = result.nodes.items[original].path orelse return false;
@@ -559,10 +578,11 @@ const Walk = struct {
     }
 
     /// Follows a same-file top-level helper such as
-    /// `func build(child): add_child(child)`. Every argument must be a plain
-    /// local node in the caller; it is bound to the helper parameter so the
-    /// helper body sees it as its own local. Other argument expressions stay
-    /// unproven.
+    /// `func build(child): add_child(child)`. Every argument must be either a
+    /// plain local node or a literal node path in the caller; it is bound to
+    /// the helper parameter so the helper body sees it as its own local. A
+    /// path argument can only serve as an attachment parent. Other argument
+    /// expressions stay unproven.
     fn helperCall(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
         const result = self.result;
@@ -581,9 +601,17 @@ const Walk = struct {
         for (0..total) |index| {
             const declaration = expected.get(index) orelse return false;
             const argument = arguments.get(index) orelse return false;
-            if (argument.end != argument.start + 1 or input.tokens[argument.start].kind != .identifier) return false;
-            const binding = input.local(result, first, depth, argument.start) orelse return false;
-            bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
+            if (argument.end == argument.start + 1 and input.tokens[argument.start].kind == .identifier) {
+                if (input.local(result, first, depth, argument.start)) |binding| {
+                    bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
+                    continue;
+                }
+            }
+            // `attach_to($Panel, child)` binds `parent` to the existing scene
+            // node at that path. It is not a new node, so it never enters the
+            // dynamic graph; only `parent.add_child(...)` can use it.
+            const path = (try self.nodePath(argument.start, argument.end)) orelse return false;
+            bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
         }
         const saved = input.bindings;
         self.input.bindings = bindings;
