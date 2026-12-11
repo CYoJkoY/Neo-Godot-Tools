@@ -469,7 +469,7 @@ pub const Store = struct {
     fn putFile(self: *Store, revision: u64, uri: []const u8, source: []const u16) IndexError!void {
         const old = self.files.getPtr(uri);
         const old_length = if (old) |file| file.document.source.len else 0;
-        if (source.len > 128 * 1024 * 1024 - (self.source_units - old_length)) return error.CapacityExceeded;
+        const source_units = std.math.add(usize, self.source_units - old_length, source.len) catch return error.CapacityExceeded;
         if (old) |file| {
             if (std.mem.eql(u16, source, file.document.source)) {
                 return;
@@ -490,7 +490,7 @@ pub const Store = struct {
             self.next_id += 1;
             self.invalidate();
         }
-        self.source_units = self.source_units - old_length + source.len;
+        self.source_units = source_units;
         self.parses += 1;
     }
 
