@@ -3643,6 +3643,42 @@ test "dynamic scene analysis follows same-script helpers that attach nodes" {
     }
 }
 
+test "helper parameters accept literal parent paths while runtime parents stay unproven" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n");
+        inline for (.{
+            .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
+            .{ "\tattach_to(get_node(\"Panel\"), made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
+            .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent = $Missing\n\tparent.add_child(child)\n", false },
+            .{ "\tvar runtime_parent = compute()\n\tattach_to(runtime_parent, made)\n\t$Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", false },
+            .{ "\tattach_to($Panel, made)\n\t$Helper.marker\n", "func attach_to(parent, child):\n\tadd_child(child)\n", true },
+            .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n\tparent.add_child(child)\n", false },
+            .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tvar parent = $Missing\n\tadd_child(child)\n", false },
+            .{ "\tvar local_parent = $Panel\n\tattach_to(local_parent, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
+        }) |case| {
+            const expected = case[2];
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Helper\"\n" ++ case[0] ++ case[1]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(expected, result.resolved);
+            if (expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic scene analysis follows explicit deferred add_child calls" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
