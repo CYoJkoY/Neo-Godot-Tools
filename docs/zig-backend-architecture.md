@@ -1450,7 +1450,8 @@ block same-name native method fallback, including through inferred aliases. Type
 declared results for the generic native chain: a plain `Node`-typed expression is not refined by a node path.
 A literal `$Path` or `get_node` scene receiver is resolved separately by the workspace scene graph, which
 does supply the attached script and native type. The tree's node, entry and delimiter
-storage grows with the expression; only the 32-step recursion depth remains a semantic limit.
+storage grows with the expression; only the 64-step recursion depth remains a semantic limit
+(`receiver_expression.max_nesting_depth`, shared with workspace resolution).
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
@@ -1507,7 +1508,7 @@ ownership, with links invalidated on edits or removal. Simple quoted
 strings preserve UTF-16, but escaped, prefixed and multiline
 keys and dynamic indices remain unresolved. A dictionary with an unknown key or
 duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
-expression, while recursion is bounded to 32 steps. Selection follows initializers without tracking later
+expression, while recursion is bounded to 64 steps. Selection follows initializers without tracking later
 container mutation or arbitrary assignments. Distinct literal origins in return branches do not
 merge into a generic element type. Typed-container annotations continue to use their declared element
 type independently of the index or literal contents.
@@ -1607,7 +1608,7 @@ declared range contains the token, so sibling or outer classes with identical sp
 An `extends` name is first matched against class members visible from the current class scope
 outward, then against global `class_name` registrations and autoloads. `class A extends B` therefore
 follows the nearest `B`, including an inner class of the same name as an outer one, and chain
-resolution is bounded to 32 steps. Ambiguous duplicate declarations and inheritance cycles stay
+resolution is bounded to 64 steps. Ambiguous duplicate declarations and inheritance cycles stay
 unresolved instead of picking an arbitrary candidate.
 
 For branchless code with several returns, the bounded walk stops after the first reachable return;
