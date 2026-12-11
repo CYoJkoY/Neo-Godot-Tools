@@ -3701,7 +3701,7 @@ test "dynamic scene analysis follows inherited cross-script helpers" {
             .{ "$Inherited.marker", true },
             .{ "$Overridden.marker", false },
             .{ "$Made.marker", true },
-            .{ "$Wrapped.marker", false },
+            .{ "$Wrapped.marker", true },
         }) |case| {
             const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0])).? + std.unicode.utf8ToUtf16LeStringLiteral(case[0]).len;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
@@ -3738,6 +3738,48 @@ test "inherited helper recursion across scripts terminates without resolving" {
         const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
         const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
         try std.testing.expect(!result.resolved);
+    }
+}
+
+test "cross-file factories returning constructed nodes follow inherited scripts" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/factory.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "func make():\n\treturn preload(\"res://widget.gd\").new()\n" ++
+                "func rebind(made):\n\tmade = null\n\treturn made\n",
+        ));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends \"res://factory.gd\"\n" ++
+                "func run():\n" ++
+                "\tvar made = make()\n" ++
+                "\tmade.name = \"Cross\"\n" ++
+                "\tadd_child(made)\n" ++
+                "\t$Cross.marker\n" ++
+                "func uncertain():\n" ++
+                "\tvar made = rebind(preload(\"res://widget.gd\").new())\n" ++
+                "\tmade.name = \"Rebound\"\n" ++
+                "\tadd_child(made)\n" ++
+                "\t$Rebound.marker\n",
+        );
+        try store.put(3, root ++ "/caller.gd", source);
+        inline for (.{ .{ "$Cross.marker", true }, .{ "$Rebound.marker", false } }) |case| {
+            const marker = std.unicode.utf8ToUtf16LeStringLiteral(case[0]);
+            const offset = std.mem.indexOf(u16, source, marker).? + marker.len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
     }
 }
 

@@ -173,7 +173,7 @@ const Walk = struct {
 
     const Parameter = struct {
         name: []const u16,
-        value: receiver.Bounds,
+        value: Expression,
     };
 
     const Segments = struct {
@@ -390,7 +390,10 @@ const Walk = struct {
         return .{ .start = open + 1, .end = close };
     }
 
-    fn construction(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?receiver.Bounds {
+    /// Returns a provable constructor expression together with the file that
+    /// owns its token bounds. A factory may live in an inherited script, so
+    /// the result can point at a different file than the caller.
+    fn construction(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?Expression {
         const input = self.input;
         if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
             var index = self.parameters.items.len;
@@ -406,7 +409,7 @@ const Walk = struct {
             var index = begin;
             while (index + 2 < end) : (index += 1) {
                 if (!input.is(index, ".") or !input.is(index + 1, "new") or !input.is(index + 2, "(")) continue;
-                if (self.matching(index + 2, end) == end - 1) return .{ .start = begin, .end = end };
+                if (self.matching(index + 2, end) == end - 1) return .{ .file = input.file, .bounds = .{ .start = begin, .end = end } };
             }
         }
         // `preload("res://child.tscn").instantiate()` (Godot 4) and
@@ -417,29 +420,45 @@ const Walk = struct {
             (input.is(begin + 5, "instantiate") or input.is(begin + 5, "instance")) and
             input.is(begin + 6, "(") and input.is(begin + 7, ")"))
         {
-            return .{ .start = begin, .end = end };
+            return .{ .file = input.file, .bounds = .{ .start = begin, .end = end } };
         }
         const call = if (input.is(begin, "self") and input.is(begin + 1, ".")) begin + 2 else begin;
         if (!input.is(call + 1, "(")) return null;
         const close = self.matching(call + 1, end) orelse return null;
         if (close != end - 1) return null;
         const target = self.resolver.find(self.resolver.context, .{ .file = input.file, .index = call }) orelse return null;
-        // Factories are still followed only in the file being walked; crossing
-        // files needs the body walk below, which handles attachment helpers.
-        if (target.file != input.file) return null;
+        return self.followFactory(target, call, close, depth);
+    }
+
+    /// Follows a factory returning a constructed node. The factory may be
+    /// declared in an inherited script: its header and return statement are
+    /// read in that file, while arguments are evaluated in the caller and
+    /// bound to the parameters.
+    fn followFactory(self: *Walk, target: Origin, call: usize, close: usize, depth: usize) std.mem.Allocator.Error!?Expression {
+        const caller = self.input;
+        const data = caller.files.get(caller.files.context, target.file) orelse return null;
         if (!try self.enter(target, depth)) return null;
+        const target_input = Input{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = caller.bindings };
+        // The header and the return statement are read in the target file,
+        // while the arguments belong to the caller.
+        const saved_input = self.input;
+        defer self.input = saved_input;
+        self.input = target_input;
         const header_end = self.lineEnd(target.index);
         const params = self.factoryParameters(target.index) orelse return null;
-        const tokens = input.tokens;
+        const tokens = target_input.tokens;
         var statement_start = header_end;
-        while (tokens[statement_start].kind == .newline) : (statement_start += 1) {}
-        if (tokens[statement_start].indent <= tokens[target.index].indent or !input.is(statement_start, "return")) return null;
+        while (statement_start < tokens.len and tokens[statement_start].kind == .newline) : (statement_start += 1) {}
+        if (statement_start >= tokens.len) return null;
+        if (tokens[statement_start].indent <= tokens[target.index].indent or !target_input.is(statement_start, "return")) return null;
         const statement_end = self.lineEnd(statement_start);
+        self.input = saved_input;
         var following = statement_end;
-        while (tokens[following].kind == .newline) : (following += 1) {}
+        while (following < tokens.len and tokens[following].kind == .newline) : (following += 1) {}
+        if (following >= tokens.len) return null;
         if (tokens[following].kind != .eof and tokens[following].indent > tokens[target.index].indent) return null;
-        const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
-        const expected = Segments{ .input = input, .begin = params.start, .end = params.end };
+        const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
+        const expected = Segments{ .input = target_input, .begin = params.start, .end = params.end };
         const parameter_total = expected.count() orelse return null;
         // Extra arguments stay unproven: a default value or a variadic tail
         // could bind them, and the factory body only sees the named parameters.
@@ -451,8 +470,9 @@ const Walk = struct {
             const declaration = expected.get(index) orelse return null;
             const argument = arguments.get(index) orelse return null;
             const value = (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
-            self.parameters.appendAssumeCapacity(.{ .name = input.text(declaration.start), .value = value });
+            self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value });
         }
+        self.input = target_input;
         return try self.construction(statement_start + 1, statement_end, depth + 1);
     }
 
@@ -531,7 +551,7 @@ const Walk = struct {
             }
             var alias_of: ?usize = null;
             var path: ?[]const u16 = null;
-            var initializer: ?receiver.Bounds = null;
+            var initializer: ?Expression = null;
             if (end != after_name) {
                 if (!input.is(after_name, "=") and (annotation != null or !input.is(after_name, ":="))) return false;
                 if (try self.nodePath(after_name + 1, end)) |found| {
@@ -550,7 +570,7 @@ const Walk = struct {
             }
             try result.nodes.append(self.allocator, .{
                 .variable = .{ .file = input.file, .index = begin + 1 },
-                .initializer = if (initializer) |bounds| Expression{ .file = input.file, .bounds = bounds } else null,
+                .initializer = initializer,
                 .annotation = if (annotation) |bounds| Expression{ .file = input.file, .bounds = bounds } else null,
                 .depth = depth,
                 .alias_of = alias_of,
@@ -576,7 +596,7 @@ const Walk = struct {
                 // the rest of the analysis precise only for a provable
                 // constructor.
                 const initializer = (try self.construction(begin + 2, end, depth + 1)) orelse return false;
-                node.initializer = .{ .file = input.file, .bounds = initializer };
+                node.initializer = initializer;
                 node.path = null;
                 node.path_alias = false;
                 return true;
