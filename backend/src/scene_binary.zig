@@ -425,16 +425,6 @@ fn readScalar(reader: *Reader, allocator: Allocator, strings: [][]const u8, exte
                 if (subtype == 2) return .{ .value = .{ .internal = id } };
                 if (id >= externals.paths.len) return error.InvalidScene;
                 return .{ .value = .{ .external = id } };
-            } else if (subtype == 4) {
-                // A built-in engine object stored inline carries its class name
-                // and a property list whose values are ordinary variants.
-                _ = try reader.text(allocator);
-                const properties = try boundedCount(reader);
-                for (0..properties) |_| {
-                    _ = try reader.text(allocator);
-                    _ = try readVariant(reader, allocator, strings, externals, format, is3);
-                }
-                return .{ .value = .other };
             } else if (subtype != 0) {
                 return error.InvalidScene;
             }
@@ -1095,31 +1085,6 @@ test "binary variants fill nested dictionaries in stream order" {
     try std.testing.expectEqualStrings("b", value.dictionary.keys[1].text);
     try std.testing.expectEqual(@as(i64, 5), value.dictionary.values[1].integer);
     try std.testing.expectEqual(@as(usize, bytes.len), reader.offset);
-}
-
-test "binary variants skip inline engine objects with their properties" {
-    const bytes = [_]u8{
-        Variant.object, 0,   0,               0,
-        4,              0,   0,               0,
-        9,              0,   0,               0,
-        'N',            'o', 'd',             'e',
-        'P',            'a', 't',             'h',
-        0,              1,   0,               0,
-        0,              5,   0,               0,
-        0,              'p', 'a',             't',
-        'h',            0,   Variant.string,  0,
-        0,              0,   4,               0,
-        0,              0,   '.',             '.',
-        '/',            0,   Variant.integer, 0,
-        0,              0,   42,              0,
-        0,              0,
-    };
-    var reader = Reader{ .source = &bytes };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const externals = Externals{ .paths = &.{}, .uids = &.{} };
-    try std.testing.expectEqual(Value.other, try readVariant(&reader, arena.allocator(), &.{}, externals, 6, false));
-    try std.testing.expectEqual(@as(i64, 42), (try readVariant(&reader, arena.allocator(), &.{}, externals, 6, false)).integer);
 }
 
 test "binary scene propagates external UIDs and rejects invalid root parents" {
