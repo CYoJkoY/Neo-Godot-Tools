@@ -1,9 +1,9 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 
-/// Nesting budget shared by the initializer, operator and container parsers.
-/// One recursive step consumes one unit, so a single expression can nest at
-/// most this many levels before it is left unresolved.
+/// Nesting budget for recursive groups, operators and container contents.
+/// Postfix chains use an allocator-backed stack and do not consume this budget.
+/// Recursive workspace lookups share the same guard.
 pub const max_nesting_depth = 64;
 
 pub const Container = struct { kind: enum { array, dictionary }, first: ?usize = null };
@@ -155,54 +155,80 @@ const Parser = struct {
 
     fn parse(self: *Parser, lower: usize, end: usize, depth: usize) !?usize {
         if (depth >= max_nesting_depth or end <= lower or end > self.tokens.len) return null;
-        const last = end - 1;
-        if (self.tokens[last].kind == .newline) return self.parse(lower, last, depth + 1);
-        if (self.trailingPath(lower, end)) |start| {
-            const bounds: Bounds = .{ .start = self.tokens[start].start, .end = self.tokens[last].end };
-            return try self.tree.append(self.allocator, .{ .start = start, .end = end, .value = .{ .node_path = bounds } });
-        }
-        if (last > lower and self.is(last - 1, "%")) return null;
-        if (end == lower + 2 and self.prefixedLiteral(lower, end)) {
-            return try self.tree.append(self.allocator, .{ .start = lower, .end = end, .value = .{ .literal = lower + 1 } });
-        }
-        if (self.tokens[last].kind == .string or self.tokens[last].kind == .number or self.is(last, "true") or self.is(last, "false") or self.is(last, "null")) {
-            return try self.tree.append(self.allocator, .{ .start = last, .end = end, .value = .{ .literal = last } });
-        }
-        if (self.name(last)) {
-            if (last > lower and self.is(last - 1, "as")) {
-                const operand = try self.parse(lower, last - 1, depth + 1) orelse return null;
-                return try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[operand].start, .end = end, .value = .{ .cast = .{ .operand = operand, .target = last } } });
+        const Suffix = struct { kind: enum { cast, member, call, subscript }, token: usize, end: usize };
+        var suffixes: std.ArrayList(Suffix) = .empty;
+        defer suffixes.deinit(self.allocator);
+        var cursor = end;
+        var node: ?usize = scan: while (cursor > lower) {
+            const last = cursor - 1;
+            if (self.tokens[last].kind == .newline) {
+                cursor = last;
+                continue;
             }
-            if (last > lower and self.is(last - 1, ".")) {
-                const base = try self.parse(lower, last - 1, depth + 1) orelse return null;
-                return try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = end, .value = .{ .member = .{ .base = base, .name = last } } });
+            if (self.trailingPath(lower, cursor)) |start| {
+                const bounds: Bounds = .{ .start = self.tokens[start].start, .end = self.tokens[last].end };
+                break :scan try self.tree.append(self.allocator, .{ .start = start, .end = cursor, .value = .{ .node_path = bounds } });
             }
-            return try self.tree.append(self.allocator, .{ .start = last, .end = end, .value = .{ .name = last } });
-        }
-        if (self.is(last, "]")) {
-            const open = try self.opening(lower, end) orelse return null;
-            if (open == lower or self.tokens[open - 1].kind == .newline) return self.container(.{ .start = open, .end = end, .depth = depth + 1 });
-            if (open >= lower + 2 and self.name(open - 1) and self.is(open - 2, "as")) {
-                const operand = try self.parse(lower, open - 2, depth + 1) orelse return null;
-                return try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[operand].start, .end = end, .value = .{ .cast = .{ .operand = operand, .target = open - 1 } } });
+            if (last > lower and self.is(last - 1, "%")) break :scan null;
+            if (cursor == lower + 2 and self.prefixedLiteral(lower, cursor)) {
+                break :scan try self.tree.append(self.allocator, .{ .start = lower, .end = cursor, .value = .{ .literal = lower + 1 } });
             }
-            const base = try self.parse(lower, open, depth + 1) orelse return self.container(.{ .start = open, .end = end, .depth = depth + 1 });
-            if (open + 1 >= last) return null;
-            const index = try self.expression(open + 1, last, depth + 1) orelse return null;
-            return try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = end, .value = .{ .subscript = .{ .base = base, .index = index } } });
+            if (self.tokens[last].kind == .string or self.tokens[last].kind == .number or self.is(last, "true") or self.is(last, "false") or self.is(last, "null")) {
+                break :scan try self.tree.append(self.allocator, .{ .start = last, .end = cursor, .value = .{ .literal = last } });
+            }
+            if (self.name(last)) {
+                if (last > lower and (self.is(last - 1, "as") or self.is(last - 1, "."))) {
+                    try suffixes.append(self.allocator, .{ .kind = if (self.is(last - 1, "as")) .cast else .member, .token = last, .end = cursor });
+                    cursor = last - 1;
+                    continue;
+                }
+                break :scan try self.tree.append(self.allocator, .{ .start = last, .end = cursor, .value = .{ .name = last } });
+            }
+            if (self.is(last, "]")) {
+                const open = try self.opening(lower, cursor) orelse break :scan null;
+                if (open == lower or self.tokens[open - 1].kind == .newline) break :scan try self.container(.{ .start = open, .end = cursor, .depth = depth + 1 });
+                if (open >= lower + 2 and self.name(open - 1) and self.is(open - 2, "as")) {
+                    try suffixes.append(self.allocator, .{ .kind = .cast, .token = open - 1, .end = cursor });
+                    cursor = open - 2;
+                    continue;
+                }
+                try suffixes.append(self.allocator, .{ .kind = .subscript, .token = open, .end = cursor });
+                cursor = open;
+                continue;
+            }
+            if (self.is(last, "}")) break :scan try self.container(.{ .start = try self.opening(lower, cursor) orelse break :scan null, .end = cursor, .depth = depth + 1 });
+            if (!self.is(last, ")")) break :scan null;
+            const open = try self.opening(lower, cursor) orelse break :scan null;
+            if (open > lower and (self.name(open - 1) or self.is(open - 1, ")"))) {
+                try suffixes.append(self.allocator, .{ .kind = .call, .token = open, .end = cursor });
+                cursor = open;
+                continue;
+            }
+            const value = try self.expression(open + 1, last, depth + 1) orelse break :scan null;
+            const first = self.skip(open + 1, last);
+            if (self.tree.nodes.items[value].start != first) break :scan null;
+            break :scan try self.tree.append(self.allocator, .{ .start = open, .end = cursor, .value = .{ .group = value } });
+        } else null;
+        while (suffixes.pop()) |suffix| {
+            const base = node orelse {
+                if (suffix.kind == .subscript) node = try self.container(.{ .start = suffix.token, .end = suffix.end, .depth = depth + 1 });
+                continue;
+            };
+            const value: @FieldType(Node, "value") = switch (suffix.kind) {
+                .cast => .{ .cast = .{ .operand = base, .target = suffix.token } },
+                .member => .{ .member = .{ .base = base, .name = suffix.token } },
+                .call => .{ .call = base },
+                .subscript => value: {
+                    const index = try self.expression(suffix.token + 1, suffix.end - 1, depth + 1) orelse {
+                        node = null;
+                        continue;
+                    };
+                    break :value .{ .subscript = .{ .base = base, .index = index } };
+                },
+            };
+            node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = suffix.end, .value = value });
         }
-        if (self.is(last, "}")) return self.container(.{ .start = try self.opening(lower, end) orelse return null, .end = end, .depth = depth + 1 });
-        if (!self.is(last, ")")) return null;
-        const open = try self.opening(lower, end) orelse return null;
-        if (open > lower and (self.name(open - 1) or self.is(open - 1, ")"))) {
-            const callee = try self.parse(lower, open, depth + 1) orelse return null;
-            return try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[callee].start, .end = end, .value = .{ .call = callee } });
-        }
-        const value = try self.expression(open + 1, last, depth + 1) orelse return null;
-        var first = open + 1;
-        while (first < last and self.tokens[first].kind == .newline) first += 1;
-        if (self.tree.nodes.items[value].start != first) return null;
-        return try self.tree.append(self.allocator, .{ .start = open, .end = end, .value = .{ .group = value } });
+        return node;
     }
 
     const Expression = struct { node: usize, next: usize };
@@ -458,8 +484,8 @@ test "receiver trees accept subscripts and reject unsupported groups malformed c
     }
 }
 
-test "receiver trees bound recursion and accept multiline grouped initializers" {
-    @setEvalBranchQuota(10000);
+test "receiver trees accept long postfix chains and bound recursive grouped initializers" {
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const source = std.unicode.utf8ToUtf16LeStringLiteral("(\n Node.new()\n).get_parent()\n");
     const tokens = try lexer.lex(allocator, source);
@@ -469,7 +495,7 @@ test "receiver trees bound recursion and accept multiline grouped initializers" 
     try std.testing.expect(tree.nodes.items.len > 0);
     const accepted_text = comptime blk: {
         var value: []const u8 = "Node";
-        for (0..16) |_| value = value ++ ".get_parent()";
+        for (0..256) |_| value = value ++ ".get_parent()";
         break :blk value;
     };
     const accepted = std.unicode.utf8ToUtf16LeStringLiteral(accepted_text);
@@ -479,13 +505,39 @@ test "receiver trees bound recursion and accept multiline grouped initializers" 
     accepted_tree.deinit();
     const rejected_text = comptime blk: {
         var value: []const u8 = "Node";
-        for (0..max_nesting_depth) |_| value = value ++ ".get_parent()";
+        for (0..max_nesting_depth) |_| value = "(" ++ value ++ ")";
         break :blk value;
     };
     const rejected = std.unicode.utf8ToUtf16LeStringLiteral(rejected_text);
     const rejected_tokens = try lexer.lex(allocator, rejected);
     defer allocator.free(rejected_tokens);
     try std.testing.expect(try endingAt(allocator, rejected, rejected_tokens, rejected_tokens.len - 1) == null);
+}
+
+test "receiver trees retain long subscript and cast chains in order" {
+    const allocator = std.testing.allocator;
+    inline for (.{ "[0]", " as Node", " as Array[Node]" }) |suffix| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("value"));
+        for (0..256) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(suffix));
+        const tokens = try lexer.lex(allocator, source.items);
+        defer allocator.free(tokens);
+        var tree = try initializer(allocator, source.items, tokens, 0) orelse return error.TestUnexpectedResult;
+        defer tree.deinit();
+        var node = tree.root;
+        for (0..256) |_| {
+            const expression = tree.nodes.items[node];
+            try std.testing.expectEqual(@as(usize, 0), expression.start);
+            node = switch (expression.value) {
+                .subscript => |access| access.base,
+                .cast => |cast| cast.operand,
+                else => return error.TestUnexpectedResult,
+            };
+            try std.testing.expect(tree.nodes.items[node].end < expression.end);
+        }
+        try std.testing.expectEqual(@as(usize, 0), tree.nodes.items[node].value.name);
+    }
 }
 
 test "receiver casts preserve their operand target and postfix grouping" {
