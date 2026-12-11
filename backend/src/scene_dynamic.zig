@@ -545,7 +545,7 @@ const Walk = struct {
         if (!input.is(call, "add_child")) {
             var dot = call;
             while (dot + 2 < end) : (dot += 1) {
-                if (!input.is(dot, ".") or !input.is(dot + 1, "add_child") or !input.is(dot + 2, "(")) continue;
+                if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred")) or !input.is(dot + 2, "(")) continue;
                 const close = self.matching(dot + 2, end) orelse return false;
                 if (close != end - 1) return false;
                 parent = (try self.nodePath(begin, dot)) orelse return false;
@@ -553,6 +553,7 @@ const Walk = struct {
                 break;
             }
         }
+        if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, parent, first, depth);
         if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
         return self.attach(end, call, parent, first, depth);
     }
@@ -595,18 +596,40 @@ const Walk = struct {
 
     fn attach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
-        const result = self.result;
-        result.touched = true;
-        // `add_child(child)` and `add_child(child, <literal bool>)` keep the
-        // explicit name when it is unique; a path collision is rejected below.
-        // The `internal` argument would hide the node from path lookup.
-        // `end` is the statement boundary of the function being walked, which
-        // is the helper body when a helper call is followed.
         const close = self.matching(call + 1, end) orelse return false;
         const single = close == call + 3;
         const readable = close == call + 5 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
         if ((!single and !readable) or close != end - 1) return false;
-        const binding = input.local(result, first, depth, call + 2) orelse return false;
+        const binding = input.local(self.result, first, depth, call + 2) orelse return false;
+        return self.attachNode(binding, call, parent);
+    }
+
+    fn deferredAttach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (!input.is(call + 1, "(") or !input.is(call + 3, ",")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const method = quotedPath(input.text(call + 2)) orelse return false;
+        if (!std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("add_child"))) return false;
+        const args = Segments{ .input = input, .begin = call + 4, .end = close };
+        const total = args.count() orelse return false;
+        if (total != 1 and total != 2) return false;
+        if (total == 2) {
+            const readable = args.get(1) orelse return false;
+            if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
+        }
+        const child = args.get(0) orelse return false;
+        if (child.end != child.start + 1 or input.tokens[child.start].kind != .identifier) return false;
+        const binding = input.local(self.result, first, depth, child.start) orelse return false;
+        return self.attachNode(binding, call, parent);
+    }
+
+    fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16) std.mem.Allocator.Error!bool {
+        const result = self.result;
+        result.touched = true;
+        // Direct and deferred add_child calls keep the
+        // explicit name when it is unique; a path collision is rejected below.
+        // The `internal` argument would hide the node from path lookup.
         const child = result.nodes.items[binding].alias_of orelse binding;
         const node = &result.nodes.items[child];
         const name = node.name orelse return false;
