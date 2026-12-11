@@ -1573,8 +1573,9 @@ digit, while Godot 4 rejects adjacent underscores, underscores after a prefix or
 valueless exponents but allows a trailing underscore and uppercase prefixes. The same function
 decides integer versus float, so a spelling is never accepted with the wrong scalar kind.
 The shared lexer tokenizes signed exponents, leading decimal points and (Godot 4) trailing decimal
-points, and the scalar rules accept the spellings each generation's engine accepts (`10.` is a
-Godot 4 float but not a Godot 3 number). Unary signs are parsed as operators independently of
+points, decimal exponents accept either `e` or `E` (including a signed exponent such as `1E+3`),
+and the scalar rules accept the spellings each generation's engine accepts (`10.` is a Godot 4
+float but not a Godot 3 number). Unary signs are parsed as operators independently of
 literal tokens. A string token directly preceded by `^`, `&`, `@` or `r` keeps that prefix as part
 of one value: Godot 4 infers `NodePath`, `StringName` and `String`, while Godot 3 infers `NodePath`
 only for `@` and leaves the other prefixes unproven. `null` does not imply a native receiver. These

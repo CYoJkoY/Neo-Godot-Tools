@@ -1934,7 +1934,7 @@ for (const version of ["3.6.2", "4.5.1"]) {
 						textDocument,
 						position: { line, character: lines[line].lastIndexOf("(") + 1 },
 					});
-					if (line > 12 && version.startsWith("3.")) assert.equal(signature.result, null);
+					if (line === 13 && version.startsWith("3.")) assert.equal(signature.result, null);
 					else assert.match(signature.result?.signatures[0].label ?? "", /^length\(/);
 				}
 				const completion = await client.request<{ readonly items: readonly { readonly label: string }[] }>(

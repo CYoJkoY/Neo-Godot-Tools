@@ -149,7 +149,7 @@ fn numberKind3(value: []const u16) ?NumberKind {
         } else if (unit == 'b') {
             if (hexa or binary or logical != 1 or first != '0') return null;
             binary = true;
-        } else if (unit == 'e') {
+        } else if (unit == 'e' or unit == 'E') {
             if (hexa or binary or exponent) return null;
             exponent = true;
         } else if (unit >= '0' and unit <= '9') {
@@ -274,19 +274,19 @@ test "container keys accept bounded integers and reject malformed separators ove
 }
 
 const number_cases_3 = [_]struct { []const u8, ?NumberKind }{
-    .{ "1", .integer },      .{ "1.", null },       .{ ".5", .float },     .{ "1.5", .float },
-    .{ "1.e2", .float },     .{ "1.E2", null },     .{ "1e2", .float },    .{ "1e+2", .float },
-    .{ "1e-2", .float },     .{ "1e", null },       .{ "1.5e2", .float },  .{ ".5e2", .float },
-    .{ "1._2", .float },     .{ "1.2.3", null },    .{ "0xE1", .integer }, .{ "0x1e2", .integer },
-    .{ "0X1", null },        .{ "0B10", null },     .{ "0b10", .integer }, .{ "0b1_0", .integer },
-    .{ "1_0", .integer },    .{ "1_e2", .float },   .{ "1._", null },      .{ "1._2e3", .float },
-    .{ "1_.2", .float },     .{ "1_e", null },      .{ "1e2_", .float },   .{ "1e_2", .float },
-    .{ "1e2_3", .float },    .{ "1.e_2", .float },  .{ "0x_1", .integer }, .{ "0x1_", .integer },
-    .{ "0b_1", .integer },   .{ "0b1_", .integer }, .{ "1__2", .integer }, .{ "1._2_", .float },
-    .{ "1_._2", .float },    .{ "1_", .integer },   .{ "1__", .integer },  .{ "0x", null },
-    .{ "0b", null },         .{ "0x_", null },      .{ "0b_", null },      .{ "0b12", .integer },
-    .{ "1e2__", .float },    .{ ".5_", .float },    .{ "1_.", null },      .{ "1e+_2", .float },
-    .{ "0x1__2", .integer },
+    .{ "1", .integer },    .{ "1.", null },       .{ ".5", .float },      .{ "1.5", .float },
+    .{ "1.e2", .float },   .{ "1.E2", .float },   .{ "1e2", .float },     .{ "1E2", .float },
+    .{ "1e+2", .float },   .{ "1E+2", .float },   .{ "1e-2", .float },    .{ "1E-2", .float },
+    .{ "1e", null },       .{ "1.5e2", .float },  .{ ".5e2", .float },    .{ "1._2", .float },
+    .{ "1.2.3", null },    .{ "0xE1", .integer }, .{ "0x1e2", .integer }, .{ "0X1", null },
+    .{ "0B10", null },     .{ "0b10", .integer }, .{ "0b1_0", .integer }, .{ "1_0", .integer },
+    .{ "1_e2", .float },   .{ "1._", null },      .{ "1._2e3", .float },  .{ "1_.2", .float },
+    .{ "1_e", null },      .{ "1e2_", .float },   .{ "1e_2", .float },    .{ "1e2_3", .float },
+    .{ "1.e_2", .float },  .{ "0x_1", .integer }, .{ "0x1_", .integer },  .{ "0b_1", .integer },
+    .{ "0b1_", .integer }, .{ "1__2", .integer }, .{ "1._2_", .float },   .{ "1_._2", .float },
+    .{ "1_", .integer },   .{ "1__", .integer },  .{ "0x", null },        .{ "0b", null },
+    .{ "0x_", null },      .{ "0b_", null },      .{ "0b12", .integer },  .{ "1e2__", .float },
+    .{ ".5_", .float },    .{ "1_.", null },      .{ "1e+_2", .float },   .{ "0x1__2", .integer },
 };
 
 const number_cases_4 = [_]struct { []const u8, ?NumberKind }{
