@@ -471,16 +471,17 @@ const Walk = struct {
     }
 
     /// Follows a factory returning a constructed node. The factory may be
-    /// declared in an inherited script: its header and return statement are
-    /// read in that file, while arguments are evaluated in the caller and
-    /// bound to the parameters.
+    /// declared in an inherited script: its header and body are read in that
+    /// file, while arguments are evaluated in the caller and bound to the
+    /// parameters. The body may bind locals from provable constructions before
+    /// its single `return`; any other statement keeps the result unproven.
     fn followFactory(self: *Walk, target: Origin, call: usize, close: usize, depth: usize) std.mem.Allocator.Error!?Expression {
         const caller = self.input;
         const data = caller.files.get(caller.files.context, target.file) orelse return null;
         if (!try self.enter(target, depth)) return null;
         const target_input = Input{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = caller.bindings };
-        // The header and the return statement are read in the target file,
-        // while the arguments belong to the caller.
+        // The header and body are read in the target file, while the arguments
+        // belong to the caller.
         const saved_input = self.input;
         defer self.input = saved_input;
         self.input = target_input;
@@ -490,13 +491,8 @@ const Walk = struct {
         var statement_start = header_end;
         while (statement_start < tokens.len and tokens[statement_start].kind == .newline) : (statement_start += 1) {}
         if (statement_start >= tokens.len) return null;
-        if (tokens[statement_start].indent <= tokens[target.index].indent or !target_input.is(statement_start, "return")) return null;
-        const statement_end = self.lineEnd(statement_start);
-        self.input = saved_input;
-        var following = statement_end;
-        while (following < tokens.len and tokens[following].kind == .newline) : (following += 1) {}
-        if (following >= tokens.len) return null;
-        if (tokens[following].kind != .eof and tokens[following].indent > tokens[target.index].indent) return null;
+        if (tokens[statement_start].indent <= tokens[target.index].indent) return null;
+        const body_indent = tokens[statement_start].indent;
         const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
         const expected = Segments{ .input = target_input, .begin = params.start, .end = params.end };
         const parameter_total = expected.count() orelse return null;
@@ -507,6 +503,9 @@ const Walk = struct {
         try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total);
         const values = try self.allocator.alloc(?Expression, parameter_total);
         defer self.allocator.free(values);
+        // Argument expressions belong to the caller's file, so they are
+        // evaluated there; parameter names come from the factory's header.
+        self.input = caller;
         for (0..parameter_total) |index| {
             const declaration = expected.get(index) orelse return null;
             if (index >= argument_total) {
@@ -521,7 +520,51 @@ const Walk = struct {
             self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value });
         }
         self.input = target_input;
-        return try self.construction(statement_start + 1, statement_end, depth + 1);
+        while (statement_start < tokens.len and tokens[statement_start].kind != .eof) {
+            if (tokens[statement_start].indent != body_indent) return null;
+            const statement_end = self.lineEnd(statement_start);
+            if (target_input.is(statement_start, "return")) {
+                if (statement_start + 1 >= statement_end) return null;
+                const result = try self.construction(statement_start + 1, statement_end, depth + 1);
+                var following = statement_end;
+                while (following < tokens.len and tokens[following].kind == .newline) : (following += 1) {}
+                if (following < tokens.len and tokens[following].kind != .eof and tokens[following].indent > tokens[target.index].indent) return null;
+                return result;
+            }
+            if (target_input.is(statement_start, "var") and statement_start + 1 < statement_end and tokens[statement_start + 1].kind == .identifier) {
+                var value_start = statement_start + 2;
+                // An explicit type annotation does not change the value; only
+                // the initializer after `=` or `:=` is followed.
+                if (value_start < statement_end and target_input.is(value_start, ":")) {
+                    value_start += 1;
+                    if (value_start >= statement_end or tokens[value_start].kind != .identifier) return null;
+                    value_start += 1;
+                    while (value_start + 1 < statement_end and target_input.is(value_start, ".")) : (value_start += 2) {
+                        if (tokens[value_start + 1].kind != .identifier) return null;
+                    }
+                }
+                if (value_start + 1 >= statement_end or !(target_input.is(value_start, "=") or target_input.is(value_start, ":="))) return null;
+                const value = try self.construction(value_start + 1, statement_end, depth + 1);
+                try self.parameters.append(self.allocator, .{ .name = target_input.text(statement_start + 1), .value = value });
+            } else if (tokens[statement_start].kind == .identifier and target_input.is(statement_start + 1, "=") and statement_start + 2 < statement_end) {
+                // Reassigning a known local keeps its new value for the return;
+                // an assignment to anything else (a member, a property) is not
+                // a provable construction.
+                var known = false;
+                for (self.parameters.items) |parameter| {
+                    if (std.mem.eql(u16, parameter.name, target_input.text(statement_start))) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) return null;
+                const value = try self.construction(statement_start + 2, statement_end, depth + 1);
+                try self.parameters.append(self.allocator, .{ .name = target_input.text(statement_start), .value = value });
+            } else return null;
+            statement_start = statement_end;
+            while (statement_start < tokens.len and tokens[statement_start].kind == .newline) : (statement_start += 1) {}
+        }
+        return null;
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
