@@ -1112,7 +1112,7 @@ regions rather than comment or import folds.
 
 This slice owns source-backed workspace declarations and reference links in Zig. The host sends
 file updates and removals with a monotonically increasing workspace revision; queries must name that
-exact revision. This store is separate from the bounded editor-document cache and the symbol mirror.
+exact revision. This store is separate from the editor-document cache and the symbol mirror.
 
 The private protocol exposes `workspace/updateBatch` for batched workspace updates. The host sends
 only files whose contents changed since the last successful sync, plus removals, so an edit to one
@@ -1473,8 +1473,13 @@ block same-name native method fallback, including through inferred aliases. Type
 declared results for the generic native chain: a plain `Node`-typed expression is not refined by a node path.
 A literal `$Path` or `get_node` scene receiver is resolved separately by the workspace scene graph, which
 does supply the attached script and native type. The tree's node, entry and delimiter
-storage grows with the expression; only the 64-step recursion depth remains a semantic limit
-(`receiver_expression.max_nesting_depth`, shared with workspace resolution).
+storage grows with the expression. Postfix parsing and workspace value resolution use allocator-backed
+stacks for member, call and subscript chains, so chain length does not consume the recursive lookup
+budget. Tests cover 256 repeated calls, properties, casts and subscripts, plus an inferred alias of a
+cross-file script method chain under both engine profiles. Unknown bases and shadowed methods retain
+their conservative behavior. Recursively nested groups, operators and containers, and recursive
+cross-file lookups still share a 64-step safety budget (`receiver_expression.max_nesting_depth`);
+that guard remains necessary while those paths use the native call stack.
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value

@@ -1846,6 +1846,80 @@ pub const Store = struct {
 
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= max_resolution_depth) return null;
+        var suffixes: std.ArrayList(usize) = .empty;
+        defer suffixes.deinit(self.allocator);
+        var index = node_index;
+        var value = scan: while (true) {
+            switch (tree.nodes.items[index].value) {
+                .group => |operand| index = operand,
+                .member => |access| {
+                    try suffixes.append(self.allocator, index);
+                    index = access.base;
+                },
+                .subscript => |access| {
+                    try suffixes.append(self.allocator, index);
+                    index = access.base;
+                },
+                .call => |callee| {
+                    if (tree.nodes.items[callee].value != .member) break :scan (try self.expressionAtomValue(file, tree, index, api, depth)) orelse return null;
+                    const access = tree.nodes.items[callee].value.member;
+                    const base_node = tree.nodes.items[access.base];
+                    const scene_method = if (self.godot3) "instance" else "instantiate";
+                    if (is(file, access.name, scene_method) and base_node.value == .call) {
+                        if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |result| break :scan result;
+                    }
+                    try suffixes.append(self.allocator, index);
+                    index = access.base;
+                },
+                else => break :scan (try self.expressionAtomValue(file, tree, index, api, depth)) orelse return null,
+            }
+        };
+        while (suffixes.pop()) |suffix| {
+            value = switch (tree.nodes.items[suffix].value) {
+                .member => |access| (try self.memberValue(value, text(file, access.name), false, api, depth + 1)) orelse return null,
+                .subscript => |access| (try self.subscriptValue(file, tree, access.index, value, api, depth)) orelse return null,
+                .call => (try self.calledMemberValue(file, tree, suffix, value, api, depth)) orelse return null,
+                else => unreachable,
+            };
+        }
+        return value;
+    }
+
+    fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        if (value.literal != null) {
+            const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false };
+            return self.literalMember(value, .{ .key = contents.key(index) orelse return null, .api = api, .depth = depth + 1 });
+        }
+        if (value.element) |element| {
+            return switch (element) {
+                .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
+                .catalog => |name| catalogValue(name, api orelse return null),
+            };
+        }
+        if (value.script != null) return null;
+        const catalog = api orelse return null;
+        if (engine_api.subscriptElement(catalog, value.native orelse return null)) |element| return catalogValue(element, catalog);
+        const element = engine_api.packedArrayElement(catalog, value.native orelse return null) orelse return null;
+        return catalogValue(element, catalog);
+    }
+
+    fn calledMemberValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, base: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        const access = tree.nodes.items[tree.nodes.items[node_index].value.call].value.member;
+        if (tree.nodes.items[access.base].value == .name and is(file, tree.nodes.items[access.base].value.name, "self")) {
+            if (base.script) |script| {
+                if (self.member(script, text(file, access.name), 0) == null) {
+                    if (try self.sceneCallValue(file, access.name, tree.nodes.items[node_index].end, api)) |value| return value;
+                }
+            }
+        }
+        if (is(file, access.name, "new")) {
+            if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
+            return if (base.element == null) base else null;
+        }
+        return self.memberValue(base, text(file, access.name), true, api, depth + 1);
+    }
+
+    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         switch (tree.nodes.items[node_index].value) {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
@@ -1907,51 +1981,10 @@ pub const Store = struct {
                 if (annotation.end != tree.nodes.items[node_index].end) return null;
                 return self.annotationValue(file, cast.target, api, depth + 1);
             },
-            .group => |value| return self.expressionValue(file, tree, value, api, depth + 1),
+            .group, .member, .subscript => unreachable,
             .container => |value| return .{ .native = if (value.kind == .array) "Array" else "Dictionary", .literal = .{ .file = file.id, .bounds = .{ .start = tree.nodes.items[node_index].start, .end = tree.nodes.items[node_index].end } } },
-            .subscript => |access| {
-                const value = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
-                if (value.literal != null) {
-                    const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false };
-                    return self.literalMember(value, .{ .key = contents.key(access.index) orelse return null, .api = api, .depth = depth + 1 });
-                }
-                if (value.element) |element| {
-                    return switch (element) {
-                        .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
-                        .catalog => |name| catalogValue(name, api orelse return null),
-                    };
-                }
-                if (value.script != null) return null;
-                const catalog = api orelse return null;
-                if (engine_api.subscriptElement(catalog, value.native orelse return null)) |element| return catalogValue(element, catalog);
-                const element = engine_api.packedArrayElement(catalog, value.native orelse return null) orelse return null;
-                return catalogValue(element, catalog);
-            },
-            .member => |access| {
-                const base = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
-                return self.memberValue(base, text(file, access.name), false, api, depth + 1);
-            },
             .call => |callee| switch (tree.nodes.items[callee].value) {
-                .member => |access| {
-                    const base_node = tree.nodes.items[access.base];
-                    const scene_method = if (self.godot3) "instance" else "instantiate";
-                    if (is(file, access.name, scene_method) and base_node.value == .call) {
-                        if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |value| return value;
-                    }
-                    const base = (try self.expressionValue(file, tree, access.base, api, depth + 1)) orelse return null;
-                    if (tree.nodes.items[access.base].value == .name and is(file, tree.nodes.items[access.base].value.name, "self")) {
-                        if (base.script) |script| {
-                            if (self.member(script, text(file, access.name), 0) == null) {
-                                if (try self.sceneCallValue(file, access.name, tree.nodes.items[node_index].end, api)) |value| return value;
-                            }
-                        }
-                    }
-                    if (is(file, access.name, "new")) {
-                        if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
-                        return if (base.element == null) base else null;
-                    }
-                    return self.memberValue(base, text(file, access.name), true, api, depth + 1);
-                },
+                .member => unreachable,
                 .name => |index| {
                     const script = enclosingClass(file, file.snapshot.tokens[index].start);
                     if (self.member(script, text(file, index), 0)) |target| {
@@ -2359,6 +2392,47 @@ test "native postfix inference follows method returns property chains and groupe
         }
         const shadow_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("get_tree().root")).?;
         try std.testing.expect((try store.nativeContext("caller", shadow_offset + "get_tree().root".len, catalog.value)).owner == null);
+    }
+}
+
+test "long postfix chains resolve catalog and script owners without consuming recursive lookup depth" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        inline for (.{
+            .{ "Node.new()", ".get_parent()", "Node" },
+            .{ "self", ".get_tree().root", if (godot3) "Viewport" else "Window" },
+            .{ "\"text\"", "[0]", "String" },
+            .{ "unknown", ".get_parent()", "" },
+        }) |case| {
+            var source: std.ArrayList(u16) = .empty;
+            defer source.deinit(allocator);
+            try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\t" ++ case[0]));
+            for (0..256) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(case[1]));
+            try source.append(allocator, '.');
+            try store.put(store.revision + 1, "caller", source.items);
+            const context = try store.nativeContext("caller", source.items.len, catalog.value);
+            try std.testing.expect(context.member);
+            if (case[2].len == 0) {
+                try std.testing.expect(context.owner == null);
+            } else try std.testing.expectEqualStrings(case[2], context.owner orelse return error.TestUnexpectedResult);
+        }
+        try store.put(store.revision + 1, "chain", std.unicode.utf8ToUtf16LeStringLiteral("class_name Chain\nextends Control\nvar marker: int\nfunc next() -> Chain:\n\treturn self\n"));
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(node: Chain):\n\tvar alias = node"));
+        for (0..256) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".next()"));
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\n\talias.marker"));
+        try store.put(store.revision + 1, "caller", source.items);
+        const query = try store.query(store.revision, "caller", source.items.len, true, true);
+        try std.testing.expect(query.resolved);
+        try std.testing.expectEqual(@as(usize, 1), query.locations.len);
+        try std.testing.expectEqualStrings("chain", query.locations[0].uri);
     }
 }
 
