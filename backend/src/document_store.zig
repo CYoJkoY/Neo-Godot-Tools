@@ -3,7 +3,6 @@ const parser = @import("parser.zig");
 const declaration_index = @import("declaration_index.zig");
 const Allocator = std.mem.Allocator;
 
-pub const max_source_units = 32 * 1024 * 1024;
 pub const StoreError = parser.ParserError || error{ MissingDocument, StaleVersion, InvalidEdit, InvalidContainer, CapacityExceeded };
 
 pub fn offsetAt(source: []const u16, line: usize, character: usize) ?usize {
@@ -215,7 +214,7 @@ pub const Store = struct {
             }
         }
         const old_length = if (previous) |document| document.source.len else 0;
-        if (source.len > max_source_units - (self.source_units - old_length)) return error.CapacityExceeded;
+        const source_units = std.math.add(usize, self.source_units - old_length, source.len) catch return error.CapacityExceeded;
         var replacement = try Document.create(self.allocator, source, version);
         errdefer replacement.arena.deinit();
         if (previous) |document| {
@@ -234,7 +233,7 @@ pub const Store = struct {
             errdefer self.allocator.free(key);
             try self.documents.put(key, replacement);
         }
-        self.source_units = self.source_units - old_length + source.len;
+        self.source_units = source_units;
         self.parses += 1;
         return self.documents.getPtr(uri).?;
     }
@@ -244,8 +243,8 @@ pub const Store = struct {
         if (version <= base_version) return error.StaleVersion;
         if (start > end or end > document.source.len) return error.InvalidEdit;
         const retained = document.source.len - (end - start);
-        if (text.len > max_source_units - retained) return error.CapacityExceeded;
-        const source = try self.allocator.alloc(u16, retained + text.len);
+        const source_length = std.math.add(usize, retained, text.len) catch return error.CapacityExceeded;
+        const source = try self.allocator.alloc(u16, source_length);
         defer self.allocator.free(source);
         @memcpy(source[0..start], document.source[0..start]);
         @memcpy(source[start..][0..text.len], text);
@@ -327,14 +326,15 @@ test "document count grows with the allocator while the source budget is reclaim
     try std.testing.expectEqual(@as(usize, 0), store.source_units);
 }
 
-test "source unit budget is reclaimed when the only document shrinks to empty" {
+test "document source storage grows beyond the former budget and is reclaimed on shrink" {
     var store = Store.init(std.testing.allocator);
     defer store.deinit();
-    const source = try std.testing.allocator.alloc(u16, max_source_units);
+    const source_length = 32 * 1024 * 1024 + 1;
+    const source = try std.testing.allocator.alloc(u16, source_length);
     defer std.testing.allocator.free(source);
     @memset(source, 'a');
     _ = try store.put("budget", source, 1);
-    try std.testing.expectEqual(@as(usize, max_source_units), store.source_units);
+    try std.testing.expectEqual(source_length, store.source_units);
     _ = try store.put("budget", &.{}, 2);
     try std.testing.expectEqual(@as(usize, 0), store.source_units);
 }

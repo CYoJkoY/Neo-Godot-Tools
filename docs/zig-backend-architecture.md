@@ -1063,9 +1063,8 @@ unchanged.
 
 ### Limits and sparse responses
 
-The document count grows with allocator capacity; the only hard limit is `max_source_units`, 32 Mi
-UTF-16 code units (64 MiB) of source across all resident URIs. It is enforced before a replacement
-is built and is reclaimed by `documents/close`. The first request for a URI sends the whole source; later requests send a
+The document count and aggregate source storage grow with allocator capacity. A replacement is
+checked for `usize` overflow before it is built and its storage is reclaimed by `documents/close`. The first request for a URI sends the whole source; later requests send a
 prefix/suffix edit (`start`, `end`, `textBase64`) against `baseVersion`. A repeated version with
 identical text is served from the cache without parsing.
 
@@ -1076,11 +1075,11 @@ structural change that alters the entry count has no base for index deltas and t
 full outline. Names and details are base64-encoded UTF-16LE because JSON strings cannot carry
 unpaired surrogates.
 
-The workspace index has no entry-count ceiling: file, scene, resource-header and resource-UID maps
-grow with allocator capacity, and `workspace/updateBatch` no longer rejects batches by file count.
-Aggregate workspace source remains capped at 128 Mi UTF-16 code units, which is an explicit memory
-budget rather than a fixed number of indexed files. These limits are separate from the editor
-document cache above.
+The workspace index has no entry-count or aggregate source-count ceiling: file, scene, resource-header
+and resource-UID maps grow with allocator capacity, and `workspace/updateBatch` no longer rejects
+batches by file count. Both the editor document store and workspace index reject only `usize` size
+overflow before allocating; operating-system allocation failure remains an ordinary allocator error.
+These stores have independent lifetimes and accounting.
 
 ### Measurements
 
@@ -1128,10 +1127,8 @@ incremental changes.
 Workspace file, scene, resource-header and resource-UID maps grow with allocator capacity and do not
 impose an entry-count ceiling. Expanded scene graphs (root nodes, inherited branches, instances and
 overlays) grow with the scene arena the same way, so a scene with more than eight thousand nodes
-still resolves every path. Workspace source text remains bounded to 128 Mi UTF-16 code units in
-aggregate to keep memory use explicit; a batch is rejected only when its revision range overflows or
-an individual update exceeds that source budget. The separate editor-document cache retains its own
-128-document and 32 Mi UTF-16 code-unit limits.
+still resolves every path. Workspace and editor-document source storage also grows with the allocator;
+an update is rejected only when the resulting `usize` length would overflow or allocation fails.
 
 Zig parses changed files and caches their lexical bindings. Linking resolves unique `class_name`
 declarations, named inheritance and explicit class/member access, rejecting ambiguous class names.
