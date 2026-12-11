@@ -2,10 +2,38 @@ const std = @import("std");
 const lexer = @import("lexer.zig");
 const receiver = @import("receiver_expression.zig");
 
+/// A token position in one indexed file. Helper bodies may live in another
+/// script than the queried one, so token indexes alone are not unique.
+pub const Origin = struct { file: u32 = 0, index: usize = 0 };
+
+pub const FileData = struct { source: []const u16, tokens: []const lexer.Token };
+
+pub const FileSet = struct {
+    context: *const anyopaque,
+    get: *const fn (*const anyopaque, u32) ?FileData,
+    /// Upper bound on the tokens reachable from the queried workspace. Helper
+    /// recursion is bounded by it instead of by a fixed nesting limit.
+    budget: usize = std.math.maxInt(usize),
+};
+
+fn tokenText(data: FileData, index: usize) []const u16 {
+    if (index >= data.tokens.len) return &.{};
+    const token = data.tokens[index];
+    return data.source[@min(token.start, data.source.len)..@min(token.end, data.source.len)];
+}
+
+/// A token range together with the file that owns it. Bounds recorded while
+/// walking an inherited helper body point into that helper's script, not the
+/// queried one.
+pub const Expression = struct {
+    file: u32 = 0,
+    bounds: receiver.Bounds,
+};
+
 pub const Node = struct {
-    variable: usize,
-    initializer: ?receiver.Bounds = null,
-    annotation: ?receiver.Bounds = null,
+    variable: Origin,
+    initializer: ?Expression = null,
+    annotation: ?Expression = null,
     depth: usize,
     alias_of: ?usize = null,
     name: ?[]const u16 = null,
@@ -19,12 +47,14 @@ pub const Analysis = struct {
     members: std.ArrayList(usize),
     touched: bool = false,
     complete: bool = true,
-    calls: std.ArrayList(usize),
+    calls: std.ArrayList(Origin),
 };
 
 const Input = struct {
+    file: u32 = 0,
     source: []const u16,
     tokens: []const lexer.Token,
+    files: FileSet,
     /// Arguments bound to the helper parameters of the function currently
     /// being walked. They behave like locals of that body and disappear when
     /// the walk returns to the caller.
@@ -34,6 +64,14 @@ const Input = struct {
         if (index >= self.tokens.len) return &.{};
         const token = self.tokens[index];
         return self.source[token.start..@min(token.end, self.source.len)];
+    }
+
+    /// Text of a token that may belong to another file, such as a node declared
+    /// in an inherited helper body.
+    fn originText(self: Input, origin: Origin) []const u16 {
+        if (origin.file == self.file) return self.text(origin.index);
+        const data = self.files.get(self.files.context, origin.file) orelse return &.{};
+        return tokenText(data, origin.index);
     }
 
     fn is(self: Input, index: usize, comptime name: []const u8) bool {
@@ -46,7 +84,7 @@ const Input = struct {
         }
         for (result.nodes.items[first..], first..) |node, node_index| {
             if (node.depth != depth) continue;
-            if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return node_index;
+            if (std.mem.eql(u16, self.originText(node.variable), self.text(index))) return node_index;
         }
         return null;
     }
@@ -59,10 +97,10 @@ const Input = struct {
             if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return null;
         }
         for (result.nodes.items[first..]) |node| {
-            if (std.mem.eql(u16, self.text(node.variable), self.text(index))) return null;
+            if (std.mem.eql(u16, self.originText(node.variable), self.text(index))) return null;
         }
         for (result.members.items) |node_index| {
-            if (std.mem.eql(u16, self.text(result.nodes.items[node_index].variable), self.text(index))) return node_index;
+            if (std.mem.eql(u16, self.originText(result.nodes.items[node_index].variable), self.text(index))) return node_index;
         }
         return null;
     }
@@ -87,11 +125,12 @@ const Binding = struct {
 
 pub const ResolveHelper = struct {
     context: *const anyopaque,
-    find: *const fn (*const anyopaque, usize) ?usize,
+    files: FileSet,
+    find: *const fn (*const anyopaque, call: Origin) ?Origin,
 };
 
-pub fn analyze(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, offset: usize, resolver: ResolveHelper) std.mem.Allocator.Error!Analysis {
-    const input = Input{ .source = source, .tokens = tokens };
+pub fn analyze(allocator: std.mem.Allocator, file: u32, source: []const u16, tokens: []const lexer.Token, offset: usize, resolver: ResolveHelper) std.mem.Allocator.Error!Analysis {
+    const input = Input{ .file = file, .source = source, .tokens = tokens, .files = resolver.files };
     var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
     var function: ?usize = null;
     for (tokens, 0..) |token, index| {
@@ -100,7 +139,7 @@ pub fn analyze(allocator: std.mem.Allocator, source: []const u16, tokens: []cons
     }
     const start = function orelse return result;
     if (offset <= tokens[start].end) return result;
-    var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result, .parameters = .empty };
+    var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result, .parameters = .empty, .token_budget = @max(resolver.files.budget, 1) };
     try walk.members(start);
     result.complete = try walk.body(start, offset, 0);
     // Queries only care whether the graph could change before the offset. When
@@ -118,15 +157,19 @@ const Walk = struct {
     result: *Analysis,
     /// Active helper ancestors for cycle detection. Storage grows with the
     /// analyzed call chain; recursion is bounded by the source token count.
-    active: std.ArrayList(usize) = .empty,
+    active: std.ArrayList(Origin) = .empty,
     /// Helper bodies currently being walked, innermost last. An unconditional
     /// `return` in one hands control back to its caller and ends the walk.
-    helper_stack: std.ArrayList(usize) = .empty,
+    helper_stack: std.ArrayList(Origin) = .empty,
     /// Set by an unconditional `return` in a helper; the body loop consumes
     /// it at the level where it occurred.
     halted: bool = false,
     member_mode: bool = false,
     parameters: std.ArrayList(Parameter),
+    /// Workspace-wide token bound for helper depth. Cycle detection already
+    /// terminates a walk; this keeps a pathological chain from exhausting the
+    /// native stack.
+    token_budget: usize = 1,
 
     const Parameter = struct {
         name: []const u16,
@@ -254,11 +297,13 @@ const Walk = struct {
         return raw;
     }
 
-    fn enter(self: *Walk, start: usize, depth: usize) std.mem.Allocator.Error!bool {
-        if (depth >= self.input.tokens.len) return false;
-        for (self.active.items[0..@min(depth, self.active.items.len)]) |ancestor| if (ancestor == start) return false;
+    fn enter(self: *Walk, start: Origin, depth: usize) std.mem.Allocator.Error!bool {
+        if (depth >= self.token_budget) return false;
+        for (self.active.items[0..@min(depth, self.active.items.len)]) |ancestor| {
+            if (ancestor.file == start.file and ancestor.index == start.index) return false;
+        }
         try self.active.ensureTotalCapacity(self.allocator, depth + 1);
-        while (self.active.items.len <= depth) self.active.appendAssumeCapacity(0);
+        while (self.active.items.len <= depth) self.active.appendAssumeCapacity(.{});
         self.active.items[depth] = start;
         return true;
     }
@@ -378,18 +423,21 @@ const Walk = struct {
         if (!input.is(call + 1, "(")) return null;
         const close = self.matching(call + 1, end) orelse return null;
         if (close != end - 1) return null;
-        const target = self.resolver.find(self.resolver.context, call) orelse return null;
+        const target = self.resolver.find(self.resolver.context, .{ .file = input.file, .index = call }) orelse return null;
+        // Factories are still followed only in the file being walked; crossing
+        // files needs the body walk below, which handles attachment helpers.
+        if (target.file != input.file) return null;
         if (!try self.enter(target, depth)) return null;
-        const header_end = self.lineEnd(target);
-        const params = self.factoryParameters(target) orelse return null;
+        const header_end = self.lineEnd(target.index);
+        const params = self.factoryParameters(target.index) orelse return null;
         const tokens = input.tokens;
         var statement_start = header_end;
         while (tokens[statement_start].kind == .newline) : (statement_start += 1) {}
-        if (tokens[statement_start].indent <= tokens[target].indent or !input.is(statement_start, "return")) return null;
+        if (tokens[statement_start].indent <= tokens[target.index].indent or !input.is(statement_start, "return")) return null;
         const statement_end = self.lineEnd(statement_start);
         var following = statement_end;
         while (tokens[following].kind == .newline) : (following += 1) {}
-        if (tokens[following].kind != .eof and tokens[following].indent > tokens[target].indent) return null;
+        if (tokens[following].kind != .eof and tokens[following].indent > tokens[target.index].indent) return null;
         const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
         const expected = Segments{ .input = input, .begin = params.start, .end = params.end };
         const parameter_total = expected.count() orelse return null;
@@ -409,7 +457,7 @@ const Walk = struct {
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
-        if (!try self.enter(start, depth)) return false;
+        if (!try self.enter(.{ .file = self.input.file, .index = start }, depth)) return false;
         const input = self.input;
         const tokens = input.tokens;
         const first = self.result.nodes.items.len;
@@ -501,9 +549,9 @@ const Walk = struct {
                 }
             }
             try result.nodes.append(self.allocator, .{
-                .variable = begin + 1,
-                .initializer = initializer,
-                .annotation = annotation,
+                .variable = .{ .file = input.file, .index = begin + 1 },
+                .initializer = if (initializer) |bounds| Expression{ .file = input.file, .bounds = bounds } else null,
+                .annotation = if (annotation) |bounds| Expression{ .file = input.file, .bounds = bounds } else null,
                 .depth = depth,
                 .alias_of = alias_of,
                 .path = path,
@@ -528,7 +576,7 @@ const Walk = struct {
                 // the rest of the analysis precise only for a provable
                 // constructor.
                 const initializer = (try self.construction(begin + 2, end, depth + 1)) orelse return false;
-                node.initializer = initializer;
+                node.initializer = .{ .file = input.file, .bounds = initializer };
                 node.path = null;
                 node.path_alias = false;
                 return true;
@@ -577,32 +625,36 @@ const Walk = struct {
         return self.attach(end, call, parent, first, depth);
     }
 
-    /// Follows a same-file top-level helper such as
-    /// `func build(child): add_child(child)`. Every argument must be either a
-    /// plain local node or a literal node path in the caller; it is bound to
-    /// the helper parameter so the helper body sees it as its own local. A
-    /// path argument can only serve as an attachment parent. Other argument
-    /// expressions stay unproven.
+    /// Follows an attachment helper such as
+    /// `func build(child): add_child(child)`, including one inherited from a
+    /// base script. Every argument must be either a plain local node or a
+    /// literal node path in the caller; it is bound to the helper parameter so
+    /// the helper body sees it as its own local. A path argument can only
+    /// serve as an attachment parent. Other argument expressions stay
+    /// unproven.
     fn helperCall(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
-        const input = self.input;
+        const caller = self.input;
         const result = self.result;
-        if (parent.len != 0 or !input.is(call + 1, "(")) return false;
+        if (parent.len != 0 or !caller.is(call + 1, "(")) return false;
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
-        const target = self.resolver.find(self.resolver.context, call) orelse return false;
-        if (!self.plainHeader(target, self.lineEnd(target))) return false;
-        const parameters = self.factoryParameters(target) orelse return false;
-        const expected = Segments{ .input = input, .begin = parameters.start, .end = parameters.end };
-        const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
+        const target = self.resolver.find(self.resolver.context, .{ .file = caller.file, .index = call }) orelse return false;
+        const data = caller.files.get(caller.files.context, target.file) orelse return false;
+        self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files };
+        defer self.input = caller;
+        if (!self.plainHeader(target.index, self.lineEnd(target.index))) return false;
+        const parameters = self.factoryParameters(target.index) orelse return false;
+        const expected = Segments{ .input = self.input, .begin = parameters.start, .end = parameters.end };
         const total = expected.count() orelse return false;
+        const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
         if ((arguments.count() orelse return false) != total) return false;
         const bindings = try self.allocator.alloc(Binding, total);
         defer self.allocator.free(bindings);
         for (0..total) |index| {
             const declaration = expected.get(index) orelse return false;
             const argument = arguments.get(index) orelse return false;
-            if (argument.end == argument.start + 1 and input.tokens[argument.start].kind == .identifier) {
-                if (input.local(result, first, depth, argument.start)) |binding| {
+            if (argument.end == argument.start + 1 and caller.tokens[argument.start].kind == .identifier) {
+                if (caller.local(result, first, depth, argument.start)) |binding| {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
                     continue;
                 }
@@ -613,13 +665,10 @@ const Walk = struct {
             const path = (try self.nodePath(argument.start, argument.end)) orelse return false;
             bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
         }
-        const saved = input.bindings;
-        self.input.bindings = bindings;
+        self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = bindings };
         try self.helper_stack.append(self.allocator, target);
         defer _ = self.helper_stack.pop();
-        const outcome = try self.body(target, null, depth + 1);
-        self.input.bindings = saved;
-        return outcome;
+        return try self.body(target.index, null, depth + 1);
     }
 
     fn attach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
@@ -678,7 +727,7 @@ const Walk = struct {
             if (previous_index == child) continue;
             if (previous.path) |path| if (std.mem.eql(u16, path, node.path.?)) return false;
         }
-        try result.calls.append(self.allocator, call);
+        try result.calls.append(self.allocator, .{ .file = self.input.file, .index = call });
         return true;
     }
 };
