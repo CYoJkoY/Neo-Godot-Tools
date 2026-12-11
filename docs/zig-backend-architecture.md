@@ -1267,7 +1267,8 @@ return coverage when an unguarded `_` branch makes them exhaustive and all branc
 `when` guards do not make a wildcard exhaustive. Binding `var` patterns and inline match suites stay
 unsupported; Godot 3 match-level `continue` conservatively prevents a complete result. Mixed or
 unresolved returns, bare returns, implicit fallthrough and inline compound suites remain unknown. The walk stops
-conservatively at 32 nested suites or 4,096 statements. Return positions and statement delimiter
+conservatively at 64 nested suites or 65,536 statements, exposed as `max_suite_depth` and
+`max_statements` in `control_flow.zig`. Return positions and statement delimiter
 stacks grow with the allocator rather than stopping at 128 returns or 32 delimiter pairs; allocation
 failures propagate and partial storage is released. This does not expand expression inference's
 separate recursion budget. Supported typed
