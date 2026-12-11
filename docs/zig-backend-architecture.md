@@ -1367,9 +1367,11 @@ body is read in its owning file while its arguments are evaluated in the caller.
 single `: Type` annotation, no variadics) and is called with at most one argument per parameter:
 each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type. A
-trailing parameter may default to `null`; omitting it, or passing a literal `null`, binds no
-constructor, so the factory stays provable only when its return path does not depend on it. Any
-other default, a non-`null` argument in a `null` default, an argument after an omitted parameter,
+parameter may have a default; when the argument is omitted, the default is evaluated in the
+declaring file as a constant and bound like an argument. A literal `null` default, or any default
+that is not a provable construction, binds no constructor, so the factory stays provable only when
+its return path does not depend on it. Passing a literal `null` also binds no constructor, and
+defaults never see the caller's parameter bindings. An argument after an omitted parameter,
 literals, side effects and extra arguments stay unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
 owner-relative or otherwise unprovable graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path

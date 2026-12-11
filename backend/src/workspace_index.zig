@@ -3391,13 +3391,14 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\treturn forward(node)\nfunc forward(node: Node) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node: Node = null) -> Node:\n\treturn node\n", .expected = true },
-            .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = preload(\"res://widget.gd\").new()) -> Node:\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = preload(\"res://widget.gd\").new()) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(null, preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(unused, node: Node) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), null)\n", .helper = "func wrapper(node: Node, unused = null) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(null)\n", .helper = "func wrapper(node: Node = null) -> Node:\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node = 1) -> Node:\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node: Node = null, other = null) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tnode.queue_free()\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = marker):\n\treturn node\n", .expected = false },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++
                 "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++ case.helper);
