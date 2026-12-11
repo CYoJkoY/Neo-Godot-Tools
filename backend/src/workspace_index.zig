@@ -3448,7 +3448,7 @@ test "dynamic scene attachment accepts the readable-name argument only as a lite
 }
 
 test "dynamic scene factories forward plain parameters and null defaults but not other defaults or side effects" {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -3472,6 +3472,11 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node = 1) -> Node:\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node: Node = null, other = null) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tnode.queue_free()\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\treturn result\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result: Node = node\n\tresult = node\n\treturn result\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tvar alias := result\n\treturn alias\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tif result:\n\t\treturn result\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tresult.queue_free()\n\treturn result\n", .expected = false },
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = marker):\n\treturn node\n", .expected = false },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++

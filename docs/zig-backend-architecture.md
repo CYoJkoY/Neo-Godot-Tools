@@ -1357,7 +1357,7 @@ computed argument or any other deferred method stays unproven.
 Godot 4's `add_child.call_deferred(child)` and
 `$Panel.add_child.call_deferred(child, <literal bool>)` method forms are equivalent and follow the
 same conservative argument rules; computed flags and non-`add_child` methods remain unproven.
-Top-level attachment helpers and factories with a single return can contribute recursively when
+Top-level attachment helpers and factories can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
 the same project tree, and factories are followed across inherited scripts the same way: the factory
 body is read in its owning file while its arguments are evaluated in the caller. A factory may take plain parameters (an optional
@@ -1369,7 +1369,14 @@ declaring file as a constant and bound like an argument. A literal `null` defaul
 that is not a provable construction, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
 defaults never see the caller's parameter bindings. An argument after an omitted parameter,
-literals, side effects and extra arguments stay unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
+literals, side effects and extra arguments stay unproven. A factory body may bind locals from
+provable constructions before its return: `var result = node`, an annotated
+`var result: Node = node`, `var alias := result` and reassigning a known local all extend the
+parameter bindings, and a single trailing `return <local or construction>` ends it. A reassigned
+local keeps its latest provable value, while a reassignment that is not itself a provable
+construction invalidates the factory. Any other
+statement in the factory body, including a conditional, a method call or an assignment to an
+unknown name, keeps the factory unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
 owner-relative or otherwise unprovable graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
