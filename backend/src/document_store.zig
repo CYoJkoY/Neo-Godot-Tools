@@ -3,7 +3,6 @@ const parser = @import("parser.zig");
 const declaration_index = @import("declaration_index.zig");
 const Allocator = std.mem.Allocator;
 
-pub const max_documents = 128;
 pub const max_source_units = 32 * 1024 * 1024;
 pub const StoreError = parser.ParserError || error{ MissingDocument, StaleVersion, InvalidEdit, InvalidContainer, CapacityExceeded };
 
@@ -217,7 +216,6 @@ pub const Store = struct {
         }
         const old_length = if (previous) |document| document.source.len else 0;
         if (source.len > max_source_units - (self.source_units - old_length)) return error.CapacityExceeded;
-        if (previous == null and self.documents.count() >= max_documents) return error.CapacityExceeded;
         var replacement = try Document.create(self.allocator, source, version);
         errdefer replacement.arena.deinit();
         if (previous) |document| {
@@ -312,17 +310,21 @@ test "document edits preserve UTF-16 code units including split surrogate pairs"
     try std.testing.expectEqual(@as(u64, 2), (try store.get("unicode", 2)).version);
 }
 
-test "document capacity is reclaimed on close" {
+test "document count grows with the allocator while the source budget is reclaimed on close" {
     var store = Store.init(std.testing.allocator);
     defer store.deinit();
-    for (0..max_documents) |index| {
+    const count = 512;
+    for (0..count) |index| {
         const uri = try std.fmt.allocPrint(std.testing.allocator, "file{d}", .{index});
         defer std.testing.allocator.free(uri);
         _ = try store.put(uri, &.{}, 1);
     }
-    try std.testing.expectError(error.CapacityExceeded, store.put("overflow", &.{}, 1));
-    store.close("file0");
-    _ = try store.put("overflow", &.{}, 1);
+    try std.testing.expectEqual(@as(usize, count), store.documents.count());
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("var value = 1\n");
+    _ = try store.put("budget", source, 1);
+    try std.testing.expectEqual(source.len, store.source_units);
+    store.close("budget");
+    try std.testing.expectEqual(@as(usize, 0), store.source_units);
 }
 
 test "source unit budget is reclaimed when the only document shrinks to empty" {
