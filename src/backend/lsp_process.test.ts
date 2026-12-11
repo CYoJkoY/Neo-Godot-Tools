@@ -1494,6 +1494,13 @@ for (const version of ["3.6.2", "4.5.1"]) {
 						"\t$DefaultChild.scene_marker(35)",
 						"func defaulted(node: Node = null) -> Node:",
 						"\treturn node",
+						"func from_non_null_default_factory():",
+						'\tvar child = non_null_default(preload("res://widget.gd").new())',
+						'\tchild.name = "NonNullDefaultChild"',
+						"\tadd_child(child)",
+						"\t$NonNullDefaultChild.scene_marker(37)",
+						"func non_null_default(node: Node = preload(\"res://widget.gd\").new()) -> Node:",
+						"\treturn node",
 						"func from_side_effect_factory():",
 						'\tvar child = touched(preload("res://widget.gd").new())',
 						'\tchild.name = "TouchedChild"',
@@ -1612,10 +1619,10 @@ for (const version of ["3.6.2", "4.5.1"]) {
 						return response.result.map((location) => location.uri);
 					};
 					for (const line of [2, 3, 4, 10, 16, 24, 32, 33, 35, 39, 57]) assert.deepEqual(await definition(line), [uri("widget.gd")], `${scene}:${line}`);
-					for (const marker of ["\t$PassedChild.scene_marker(33)", "\t$TypedChild.scene_marker(34)"]) {
+					for (const marker of ["\t$PassedChild.scene_marker(33)", "\t$TypedChild.scene_marker(34)", "\t$DefaultChild.scene_marker(35)"]) {
 						assert.deepEqual(await definition(lines.indexOf(marker)), [uri("widget.gd")], marker);
 					}
-					for (const marker of ["\t$DefaultChild.scene_marker(35)", "\t$TouchedChild.scene_marker(36)"]) {
+					for (const marker of ["\t$TouchedChild.scene_marker(36)", "\t$NonNullDefaultChild.scene_marker(37)"]) {
 						assert.deepEqual(await definition(lines.indexOf(marker)), [], marker);
 					}
 					assert.deepEqual(await definition(6), version.startsWith("4") ? [uri("widget.gd")] : []);
