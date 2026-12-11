@@ -746,10 +746,11 @@ pub const Store = struct {
     fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= 32) return null;
         const body = declaration.body_range orelse return null;
-        const flow = control_flow.analyze(.{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
-        if (!flow.always_returns or flow.count == 0) return null;
+        var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
+        defer flow.deinit(self.allocator);
+        if (!flow.always_returns or flow.returns.items.len == 0) return null;
         var inferred: ?Value = null;
-        for (flow.returns[0..flow.count]) |index| {
+        for (flow.returns.items) |index| {
             var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, index + 1) orelse return null;
             defer tree.deinit();
             const value = (try self.expressionValue(file, &tree, tree.root, api, depth + 1)) orelse return null;

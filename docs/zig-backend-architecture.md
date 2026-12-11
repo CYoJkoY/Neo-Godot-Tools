@@ -1267,7 +1267,10 @@ return coverage when an unguarded `_` branch makes them exhaustive and all branc
 `when` guards do not make a wildcard exhaustive. Binding `var` patterns and inline match suites stay
 unsupported; Godot 3 match-level `continue` conservatively prevents a complete result. Mixed or
 unresolved returns, bare returns, implicit fallthrough and inline compound suites remain unknown. The walk stops
-conservatively at 32 nested suites, 128 collected returns or 4,096 statements. Supported typed
+conservatively at 32 nested suites or 4,096 statements. Return positions and statement delimiter
+stacks grow with the allocator rather than stopping at 128 returns or 32 delimiter pairs; allocation
+failures propagate and partial storage is released. This does not expand expression inference's
+separate recursion budget. Supported typed
 non-void functions with incomplete return coverage publish `godot3/missing-return` or
 `godot4/missing-return`; Godot 4's `_init` exception follows its analyzer. Unsupported suites do not
 produce speculative missing-return diagnostics. This is not a general control-flow graph or an

@@ -12,10 +12,13 @@ pub const Input = struct {
 };
 
 pub const Analysis = struct {
-    returns: [128]usize = undefined,
-    count: usize = 0,
+    returns: std.ArrayList(usize) = .empty,
     complete: bool = true,
     always_returns: bool = false,
+
+    pub fn deinit(self: *Analysis, allocator: std.mem.Allocator) void {
+        self.returns.deinit(allocator);
+    }
 };
 
 const Flow = struct {
@@ -32,6 +35,7 @@ const Statement = struct {
 };
 
 const Walker = struct {
+    allocator: std.mem.Allocator,
     input: Input,
     index: usize = 0,
     statements: usize = 0,
@@ -65,36 +69,34 @@ const Walker = struct {
         }
     }
 
-    fn statement(self: *Walker) ?Statement {
+    fn statement(self: *Walker) std.mem.Allocator.Error!?Statement {
         if (self.statements >= 4096) return null;
         self.statements += 1;
         const start = self.index;
-        var expected: [32]u8 = undefined;
-        var depth: usize = 0;
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(self.allocator);
         var nested_function = false;
         while (self.available()) : (self.index += 1) {
-            if (depth == 0 and (self.input.tokens[self.index].kind == .newline or self.is(self.index, ";"))) break;
+            if (expected.items.len == 0 and (self.input.tokens[self.index].kind == .newline or self.is(self.index, ";"))) break;
             const open: ?u8 = if (self.is(self.index, "(")) ')' else if (self.is(self.index, "[")) ']' else if (self.is(self.index, "{")) '}' else null;
             if (open) |close| {
-                if (depth == expected.len) return null;
-                expected[depth] = close;
-                depth += 1;
+                try expected.append(self.allocator, close);
                 continue;
             }
             if (self.is(self.index, ")") or self.is(self.index, "]") or self.is(self.index, "}")) {
-                if (depth == 0 or !self.is(self.index, &.{expected[depth - 1]})) return null;
-                depth -= 1;
+                if (expected.items.len == 0 or !self.is(self.index, &.{expected.items[expected.items.len - 1]})) return null;
+                expected.items.len -= 1;
             }
             nested_function = nested_function or self.is(self.index, "func");
         }
-        if (depth != 0 or self.index == start) return null;
+        if (expected.items.len != 0 or self.index == start) return null;
         const end = self.index;
         if (self.available()) self.index += 1;
         self.skipNewlines();
         return .{ .start = start, .end = end, .colon = self.is(end - 1, ":"), .nested_function = nested_function };
     }
 
-    fn childSuite(self: *Walker, parent: Context) Flow {
+    fn childSuite(self: *Walker, parent: Context) std.mem.Allocator.Error!Flow {
         if (!self.available() or self.input.tokens[self.index].indent <= parent.indent) {
             self.analysis.complete = false;
             return .{};
@@ -105,7 +107,7 @@ const Walker = struct {
         return self.suite(context);
     }
 
-    fn conditional(self: *Walker, first: Statement, context: Context) Flow {
+    fn conditional(self: *Walker, first: Statement, context: Context) std.mem.Allocator.Error!Flow {
         var header = first;
         var all_return = true;
         var any_fallthrough = false;
@@ -115,13 +117,13 @@ const Walker = struct {
                 self.analysis.complete = false;
                 return .{};
             }
-            const branch = self.childSuite(context);
+            const branch = try self.childSuite(context);
             all_return = all_return and branch.always_returns;
             any_fallthrough = any_fallthrough or branch.falls_through;
             if (has_else or !self.available() or self.input.tokens[self.index].indent != context.indent) break;
             if (!self.is(self.index, "elif") and !self.is(self.index, "else")) break;
             has_else = self.is(self.index, "else");
-            header = self.statement() orelse {
+            header = try self.statement() orelse {
                 self.analysis.complete = false;
                 return .{};
             };
@@ -129,13 +131,8 @@ const Walker = struct {
         return .{ .falls_through = !has_else or any_fallthrough, .always_returns = has_else and all_return };
     }
 
-    fn recordReturn(self: *Walker, header: Statement) Flow {
-        if (self.analysis.count == self.analysis.returns.len) {
-            self.analysis.complete = false;
-            return .{};
-        }
-        self.analysis.returns[self.analysis.count] = header.start;
-        self.analysis.count += 1;
+    fn recordReturn(self: *Walker, header: Statement) std.mem.Allocator.Error!Flow {
+        try self.analysis.returns.append(self.allocator, header.start);
         return .{ .falls_through = false, .always_returns = true };
     }
 
@@ -157,7 +154,7 @@ const Walker = struct {
         return wildcard or (header.end == start + 2 and self.is(start, "_"));
     }
 
-    fn matching(self: *Walker, header: Statement, context: Context) Flow {
+    fn matching(self: *Walker, header: Statement, context: Context) std.mem.Allocator.Error!Flow {
         if (!header.colon or !self.available() or self.input.tokens[self.index].indent <= context.indent) {
             self.analysis.complete = false;
             return .{};
@@ -167,7 +164,7 @@ const Walker = struct {
         var all_return = true;
         var any_fallthrough = false;
         while (self.available() and self.analysis.complete and self.input.tokens[self.index].indent == branch_indent) {
-            const pattern = self.statement() orelse {
+            const pattern = try self.statement() orelse {
                 self.analysis.complete = false;
                 break;
             };
@@ -176,7 +173,7 @@ const Walker = struct {
                 break;
             };
             const branch_context: Context = .{ .indent = branch_indent, .depth = context.depth + 1, .loop_depth = context.loop_depth, .in_match = true };
-            const branch = self.childSuite(branch_context);
+            const branch = try self.childSuite(branch_context);
             all_return = all_return and branch.always_returns;
             any_fallthrough = any_fallthrough or branch.falls_through;
             exhaustive = exhaustive or wildcard;
@@ -184,7 +181,7 @@ const Walker = struct {
         return .{ .falls_through = !exhaustive or any_fallthrough, .always_returns = exhaustive and all_return };
     }
 
-    fn visit(self: *Walker, header: Statement, context: Context) Flow {
+    fn visit(self: *Walker, header: Statement, context: Context) std.mem.Allocator.Error!Flow {
         if (self.is(header.start, "return")) return self.recordReturn(header);
         if (self.is(header.start, "if")) return self.conditional(header, context);
         if (self.is(header.start, "match")) return self.matching(header, context);
@@ -194,7 +191,7 @@ const Walker = struct {
             return .{ .falls_through = false, .exits = true };
         }
         if ((self.is(header.start, "for") or self.is(header.start, "while")) and header.colon) {
-            _ = self.childSuite(.{ .indent = context.indent, .depth = context.depth, .loop_depth = context.loop_depth + 1 });
+            _ = try self.childSuite(.{ .indent = context.indent, .depth = context.depth, .loop_depth = context.loop_depth + 1 });
             return .{};
         }
         if (header.nested_function) {
@@ -207,7 +204,7 @@ const Walker = struct {
 
     const Context = struct { indent: usize, depth: usize = 0, loop_depth: usize = 0, in_match: bool = false };
 
-    fn suite(self: *Walker, context: Context) Flow {
+    fn suite(self: *Walker, context: Context) std.mem.Allocator.Error!Flow {
         if (context.depth >= 32) {
             self.analysis.complete = false;
             return .{};
@@ -221,7 +218,7 @@ const Walker = struct {
                 self.analysis.complete = false;
                 break;
             }
-            const header = self.statement() orelse {
+            const header = try self.statement() orelse {
                 self.analysis.complete = false;
                 break;
             };
@@ -229,7 +226,7 @@ const Walker = struct {
                 self.skipChildren(context.indent);
                 continue;
             }
-            flow = self.visit(header, context);
+            flow = try self.visit(header, context);
             exits = exits or flow.exits;
         }
         flow.exits = exits;
@@ -237,12 +234,13 @@ const Walker = struct {
     }
 };
 
-pub fn analyze(input: Input) Analysis {
-    var walker: Walker = .{ .input = input };
+pub fn analyze(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error!Analysis {
+    var walker: Walker = .{ .allocator = allocator, .input = input };
+    errdefer walker.analysis.deinit(allocator);
     while (walker.index < input.tokens.len and input.tokens[walker.index].start < input.body.start.offset) walker.index += 1;
     walker.skipNewlines();
     if (!walker.available()) return walker.analysis;
-    const flow = walker.suite(.{ .indent = input.tokens[walker.index].indent });
+    const flow = try walker.suite(.{ .indent = input.tokens[walker.index].indent });
     walker.analysis.always_returns = walker.analysis.complete and flow.always_returns;
     return walker.analysis;
 }
@@ -251,10 +249,11 @@ fn check(comptime source: []const u8, expected: struct { count: usize, always_re
     const units = std.unicode.utf8ToUtf16LeStringLiteral(source);
     const tokens = try lexer.lex(std.testing.allocator, units);
     defer std.testing.allocator.free(tokens);
-    const result = analyze(.{ .source = units, .tokens = tokens, .body = .{ .start = .{ .offset = 0, .line = 0, .character = 0 }, .end = .{ .offset = units.len, .line = 0, .character = 0 } }, .generation = expected.generation });
+    var result = try analyze(std.testing.allocator, .{ .source = units, .tokens = tokens, .body = .{ .start = .{ .offset = 0, .line = 0, .character = 0 }, .end = .{ .offset = units.len, .line = 0, .character = 0 } }, .generation = expected.generation });
+    defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(expected.complete, result.complete);
     try std.testing.expectEqual(expected.always_returns, result.always_returns);
-    try std.testing.expectEqual(expected.count, result.count);
+    try std.testing.expectEqual(expected.count, result.returns.items.len);
 }
 
 test "return flow requires a complete conditional or a later unconditional return" {
@@ -314,7 +313,7 @@ test "match flow rejects malformed branches and keeps loop continue distinct" {
     try check("match value:\n    _:\n        for item in items:\n            continue\n        return Node.new()\n", .{ .count = 1, .always_returns = true, .generation = .godot3 });
 }
 
-test "return flow bounds deeply nested suites and return accumulation" {
+test "return flow bounds deeply nested suites and grows return accumulation" {
     @setEvalBranchQuota(100000);
     const deep = comptime block: {
         var value: []const u8 = "";
@@ -331,5 +330,43 @@ test "return flow bounds deeply nested suites and return accumulation" {
         for (0..129) |_| value = value ++ "if flag:\n    return Node.new()\n";
         break :block value ++ "return Node.new()\n";
     };
-    try check(many, .{ .count = 128, .always_returns = false, .complete = false });
+    try check(many, .{ .count = 130, .always_returns = true });
+}
+
+test "return flow grows delimiter stacks and rejects deep mismatches" {
+    @setEvalBranchQuota(100000);
+    const grouped = comptime block: {
+        var opening: []const u8 = "";
+        var closing: []const u8 = "";
+        for (0..96) |_| {
+            opening = opening ++ "([{";
+            closing = "}])" ++ closing;
+        }
+        break :block "return " ++ opening ++ "0" ++ closing;
+    };
+    try check(grouped, .{ .count = 1, .always_returns = true });
+    try check(grouped ++ "]", .{ .count = 0, .always_returns = false, .complete = false });
+    try check(grouped[0 .. grouped.len - 1], .{ .count = 0, .always_returns = false, .complete = false });
+}
+
+fn exerciseFlowAllocations(allocator: std.mem.Allocator, input: Input) !void {
+    var result = try analyze(allocator, input);
+    defer result.deinit(allocator);
+    try std.testing.expect(result.complete);
+    try std.testing.expect(result.always_returns);
+    try std.testing.expectEqual(@as(usize, 161), result.returns.items.len);
+}
+
+test "return flow releases storage at every failed allocation" {
+    const text = comptime block: {
+        @setEvalBranchQuota(100000);
+        var value: []const u8 = "";
+        for (0..160) |_| value = value ++ "if flag:\n    return (Node.new())\n";
+        break :block value ++ "return Node.new()\n";
+    };
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(text);
+    const tokens = try lexer.lex(std.testing.allocator, source);
+    defer std.testing.allocator.free(tokens);
+    const input: Input = .{ .source = source, .tokens = tokens, .body = .{ .start = .{ .offset = 0, .line = 0, .character = 0 }, .end = .{ .offset = source.len, .line = 0, .character = 0 } } };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseFlowAllocations, .{input});
 }
