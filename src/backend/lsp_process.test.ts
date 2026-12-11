@@ -2094,6 +2094,14 @@ for (const version of ["3.6.2", "4.5.1"]) {
 					"func loop_only(items):",
 					"    for item in items:",
 					"        return Control.new()",
+					"func many(flag):",
+					...Array.from({ length: 160 }, () => "    if flag:\n        return Control.new()"),
+					"    return Control.new()",
+					"func late_mixed(flag):",
+					...Array.from({ length: 160 }, () => "    if flag:\n        return Control.new()"),
+					"    return Resource.new()",
+					"func many_partial(flag):",
+					...Array.from({ length: 160 }, () => "    if flag:\n        return Control.new()"),
 				].join("\n");
 				client.notify("textDocument/didOpen", {
 					textDocument: { ...factory, languageId: "gdscript", version: 1, text: factoryText },
@@ -2104,18 +2112,21 @@ for (const version of ["3.6.2", "4.5.1"]) {
 					"    factory.exhaustive(true).show()",
 					"    factory.dead().show()",
 					"    factory.loop_only([]).show()",
+					"    factory.many(true).show()",
+					"    factory.late_mixed(true).show()",
+					"    factory.many_partial(true).show()",
 				];
 				client.notify("textDocument/didOpen", {
 					textDocument: { ...textDocument, languageId: "gdscript", version: 1, text: lines.join("\n") },
 				});
-				for (const line of [1, 4]) {
+				for (const line of [1, 4, 6, 7]) {
 					const result = await client.request("textDocument/signatureHelp", {
 						textDocument,
 						position: { line, character: lines[line].lastIndexOf("(") + 1 },
 					});
 					assert.equal(result.result, null);
 				}
-				for (const line of [2, 3]) {
+				for (const line of [2, 3, 5]) {
 					const result = await client.request<SignatureResult>("textDocument/signatureHelp", {
 						textDocument,
 						position: { line, character: lines[line].lastIndexOf("(") + 1 },

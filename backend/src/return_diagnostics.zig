@@ -34,7 +34,8 @@ const Context = struct {
     fn checkFunction(self: *Context, declaration: parser.Declaration) std.mem.Allocator.Error!void {
         if (!self.needsReturn(declaration)) return;
         const body = declaration.body_range orelse return;
-        const flow = control_flow.analyze(.{ .source = self.input.source, .tokens = self.tokens, .body = body, .generation = if (self.input.generation == .godot3) .godot3 else .godot4 });
+        var flow = try control_flow.analyze(self.allocator, .{ .source = self.input.source, .tokens = self.tokens, .body = body, .generation = if (self.input.generation == .godot3) .godot3 else .godot4 });
+        defer flow.deinit(self.allocator);
         if (!flow.complete or flow.always_returns) return;
         const rule = rules.get(self.input.generation);
         const offset = declaration.name_offset orelse declaration.range.start.offset;
@@ -104,5 +105,28 @@ test "match diagnostics require a wildcard and account for guard fallthrough" {
         defer std.testing.allocator.free(diagnostics);
         try std.testing.expectEqual(@as(usize, if (generation == .godot3) 1 else 2), diagnostics.len);
         try std.testing.expectEqualStrings(rules.get(generation).code, diagnostics[0].code);
+    }
+}
+
+test "typed return diagnostics retain coverage beyond 128 returns" {
+    const branches = comptime block: {
+        @setEvalBranchQuota(100000);
+        var value: []const u8 = "";
+        for (0..160) |_| value = value ++ "    if flag:\n        return Node.new()\n";
+        break :block value;
+    };
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "func partial(flag) -> Node:\n" ++ branches ++
+            "func covered(flag) -> Node:\n" ++ branches ++ "    return Node.new()\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    for ([_]generation_diagnostics.Generation{ .godot3, .godot4 }) |generation| {
+        const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .generation = generation });
+        defer std.testing.allocator.free(diagnostics);
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+        try std.testing.expectEqualStrings(rules.get(generation).code, diagnostics[0].code);
+        try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
     }
 }
