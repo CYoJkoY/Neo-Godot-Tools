@@ -1634,8 +1634,15 @@ scanner excludes hidden directories and `node_modules` from semantic indexing;
 directories that contain a `.gdignore` file are skipped too, matching the official servers' project scan;
 resource links may still target existing files there. Signature help falls back from script bindings to
 the embedded engine catalog. `nativeSymbol` returns catalog metadata for a native class or one of its
-members, including inherited members. Its source ranges are zero because native source files are not
-indexed; it does not send Godot's editor-inspection notification.
+members, including inherited members. Details follow the official `gdscript_workspace.cpp` shape:
+`<Native> class X extends Y` for a class, `const Class.name: Enum` for a constant, `var Class.name:
+Type` for a property, and `func Class.name(name: Type = default, ...) -> ret` for methods, signals and
+constructors. Method-like symbols carry one `Variable` child per parameter (`detail` is the parameter
+type), constructors of the class are appended as `Constructor` children, and the engine data's
+constant values are omitted because the catalog does not record them. Enum children are kept as
+`enum Class.Name` anchors for the documentation panel even though the official server does not emit
+them. Its source ranges are zero because native source files are not indexed; it does not send
+Godot's editor-inspection notification.
 
 Godot 3.6 and 4.x share the JSON-RPC/LSP envelope, UTF-16 positions and open/change/close lifecycle;
 their language/API models differ. The backend selects catalog 3.6.2 or 4.5.1 from
@@ -1685,7 +1692,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 | Completion item resolve | Registered; quoted signal labels on a `(` trigger; no quote-trigger unquoting | Registered; quoted signal labels on a `(` trigger; unquotes a method label when a quote trigger already quoted it | Both resolve revision-checked object origins and Godot's native/script/inner-class string symbol IDs from current indexed content. Client fields are preserved and signal labels are quoted. The editor's smart-resolve suggestion toggle and single-quote preference (always double quotes here) remain unsupported. |
 | Script method results | Godot 3.6 parser validates return coverage; editor completion also uses expression/native metadata | Godot 4.5 analyzer resolves expressions and control flow with a richer semantic model | Explicit annotations take priority; bounded return-flow analysis requires all supported paths to return the same resolved value. Nested-class `self`, implicit native context and receiver inference use the innermost class base in both profiles. Mixed, unresolved, implicit fallthrough and unsupported suites remain unknown; typed missing-return diagnostics follow each generation's message. |
 | Script paths | Resource paths and relative strings | Resource paths, simplified relative strings and `uid://` | Project-contained, literal paths to indexed scripts; Godot 4 resolves registered `uid://` references (scene headers, `ext_resource` UIDs, `.gd.uid` sidecars) with text-path fallback, while Godot 3 ignores UIDs |
-| Native symbols | Custom `textDocument/nativeSymbol` | Same custom method | Catalog metadata; no running editor side effects |
+| Native symbols | Custom `textDocument/nativeSymbol` | Same custom method | Catalog metadata in the official detail/children shape, plus enum anchors; no running editor side effects |
 | Native class capabilities | `initialized` publishes `gdscript/capabilities` | Same notification and `{name, inherits}` schema | Published once from the selected embedded catalog; no runtime ClassDB or editor plugins |
 | Document links | Content range for resolved path | Official parser uses the token range | Content range in the Godot 3 profile and the full string-token range in the Godot 4 profile, matching each official parser; escape, triple-quote, raw-prefix and Godot 4 line-continuation decoding as described above. Godot 3 multi-line ranges are not observable because a real newline cannot form a valid path |
 | Document symbols | Flat `SymbolInformation` with `containerName` | Hierarchical `DocumentSymbol` with `selectionRange` and `children` | Generation-specific LSP shape from the shared outline |

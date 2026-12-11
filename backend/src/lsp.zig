@@ -199,6 +199,101 @@ test "Godot capabilities publish the selected catalog with the official notifica
     }
 }
 
+fn parseNativeSymbol(allocator: Allocator, api: engine_api.Api, owner: []const u8, name: []const u8) Error!std.json.Parsed(std.json.Value) {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output: std.Io.Writer.Allocating = .init(arena);
+    defer output.deinit();
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try nativeSymbol(&json, arena, api, owner, name);
+    return std.json.parseFromSlice(std.json.Value, allocator, output.written(), .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => unreachable,
+    };
+}
+
+test "native symbols follow the official detail and children format" {
+    var session = Session{ .generation = .godot4 };
+    defer session.deinit();
+    const api = try session.engine(std.testing.allocator);
+
+    const class = try parseNativeSymbol(std.testing.allocator, api, "Control", "");
+    defer class.deinit();
+    const class_object = class.value.object;
+    try std.testing.expectEqualStrings("Control", class_object.get("name").?.string);
+    try std.testing.expectEqualStrings("<Native> class Control extends CanvasItem", class_object.get("detail").?.string);
+    try std.testing.expectEqual(@as(i64, 5), class_object.get("kind").?.integer);
+    const children = class_object.get("children").?.array.items;
+    var constants: usize = 0;
+    var properties: usize = 0;
+    var functions: usize = 0;
+    for (children) |child| {
+        const entry = child.object;
+        const detail = entry.get("detail").?.string;
+        try std.testing.expectEqualStrings("Control", entry.get("native_class").?.string);
+        if (entry.get("kind").?.integer == 14) {
+            constants += 1;
+            // const Control.NAME: Type (the engine data carries no values)
+            try std.testing.expect(std.mem.startsWith(u8, detail, "const Control."));
+            try std.testing.expect(std.mem.indexOfScalar(u8, detail, ':') != null);
+        } else if (entry.get("kind").?.integer == 7) {
+            properties += 1;
+            try std.testing.expect(std.mem.startsWith(u8, detail, "var Control."));
+            try std.testing.expect(std.mem.indexOfScalar(u8, detail, ':') != null);
+        } else if (entry.get("kind").?.integer == 6) {
+            functions += 1;
+            try std.testing.expect(std.mem.startsWith(u8, detail, "func Control."));
+            // The return type may be `void`, a class or an array type such as `Node[]`.
+            try std.testing.expect(std.mem.indexOf(u8, detail, ") -> ") != null);
+            const parameters = entry.get("children").?.array.items;
+            const member = engine_api.findMember(api, "Control", entry.get("name").?.string) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(member.parameters.len, parameters.len);
+            for (parameters, member.parameters) |parameter, expected| {
+                try std.testing.expectEqualStrings(expected.name, parameter.object.get("name").?.string);
+                try std.testing.expectEqual(@as(i64, 13), parameter.object.get("kind").?.integer);
+                try std.testing.expectEqualStrings(expected.type, parameter.object.get("detail").?.string);
+            }
+        } else if (entry.get("kind").?.integer == 10) {
+            // enum Control.FocusMode: the TS documentation builder keeps these as
+            // anchors for [enum Name] references, although the official server
+            // does not emit enum children.
+            try std.testing.expect(std.mem.startsWith(u8, detail, "enum Control."));
+        }
+    }
+    try std.testing.expect(constants > 0 and properties > 0 and functions > 0);
+
+    const member = try parseNativeSymbol(std.testing.allocator, api, "Control", "grab_focus");
+    defer member.deinit();
+    try std.testing.expectEqualStrings("grab_focus", member.value.object.get("name").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, member.value.object.get("detail").?.string, "func Control.grab_focus("));
+    try std.testing.expectEqual(@as(i64, 6), member.value.object.get("kind").?.integer);
+    try std.testing.expect(member.value.object.get("children") != null);
+
+    const unknown = try parseNativeSymbol(std.testing.allocator, api, "Control", "not_a_member");
+    defer unknown.deinit();
+    try std.testing.expectEqual(std.json.Value.null, unknown.value);
+}
+
+test "native constructors are Constructor symbols of the class" {
+    var session = Session{ .generation = .godot4 };
+    defer session.deinit();
+    const api = try session.engine(std.testing.allocator);
+    const class = try parseNativeSymbol(std.testing.allocator, api, "Vector2", "");
+    defer class.deinit();
+    var constructors: usize = 0;
+    for (class.value.object.get("children").?.array.items) |child| {
+        const entry = child.object;
+        if (entry.get("kind").?.integer != 9) continue;
+        constructors += 1;
+        try std.testing.expectEqualStrings("Vector2", entry.get("name").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, entry.get("detail").?.string, "func Vector2.Vector2("));
+        try std.testing.expect(entry.get("children") != null);
+    }
+    const expected = engine_api.findClass(api, "Vector2").?.constructors orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(expected.len, constructors);
+}
+
 fn envelope(json: *std.json.Stringify, id: std.json.Value) Error!void {
     try json.beginObject();
     try json.objectField("jsonrpc");
@@ -975,12 +1070,30 @@ fn documentLinks(json: *std.json.Stringify, io: std.Io, arena: Allocator, root: 
 fn parameterLabels(arena: Allocator, member: engine_api.Member) Allocator.Error![]const SignatureParameter {
     const labels = try arena.alloc(SignatureParameter, member.parameters.len);
     for (member.parameters, labels) |parameter, *label| {
-        label.* = .{ .label = if (parameter.defaultValue) |value|
-            try arena.print("{s}: {s} = {s}", .{ parameter.name, parameter.type, value })
-        else
-            try arena.print("{s}: {s}", .{ parameter.name, parameter.type }) };
+        label.* = .{ .label = parameter.name };
     }
     return labels;
+}
+
+/// The full parameter list of a method-like member, with types and the
+/// defaults the engine data records: `name: Type = default`.
+fn writeParameterList(writer: anytype, member: engine_api.Member) Error!void {
+    for (member.parameters, 0..) |parameter, index| {
+        if (index > 0) try writer.writeAll(", ");
+        try writer.print("{s}: {s}", .{ parameter.name, parameter.type });
+        if (parameter.defaultValue) |value| try writer.print(" = {s}", .{value});
+    }
+}
+
+/// Parameters of a method-like member as the official symbol children list
+/// them: one `Variable` symbol per argument, in the engine's signature order.
+fn writeParameterChildren(json: *std.json.Stringify, arena: Allocator, owner: []const u8, member: engine_api.Member) Error!void {
+    try json.beginArray();
+    for (member.parameters) |parameter| {
+        try nativeSymbolFields(json, arena, owner, parameter.name, parameter.type, "", 13);
+        try json.endObject();
+    }
+    try json.endArray();
 }
 
 fn memberLabel(arena: Allocator, member: engine_api.Member) Error![]const u8 {
@@ -988,10 +1101,22 @@ fn memberLabel(arena: Allocator, member: engine_api.Member) Error![]const u8 {
         return arena.print("{s}: {s}", .{ member.name, member.type orelse "Variant" });
     var buffer: std.Io.Writer.Allocating = .init(arena);
     try buffer.writer.print("{s}(", .{member.name});
-    for (try parameterLabels(arena, member), 0..) |parameter, index| {
-        if (index > 0) try buffer.writer.writeAll(", ");
-        try buffer.writer.writeAll(parameter.label);
-    }
+    try writeParameterList(&buffer.writer, member);
+    try buffer.writer.print(") -> {s}", .{member.returnType orelse "void"});
+    return buffer.toOwnedSlice();
+}
+
+/// The official `DocumentSymbol.detail` of a native member (`gdscript_workspace.cpp`):
+/// `const Class.name: Enum = value`, `var Class.name: Type`, or
+/// `func Class.name(params) -> ret`. The engine data carries no constant values,
+/// so the ` = value` tail is omitted for constants.
+fn nativeDetail(arena: Allocator, owner: []const u8, member: engine_api.Member) Error![]const u8 {
+    if (std.mem.eql(u8, member.kind, "constant")) return arena.print("const {s}.{s}: {s}", .{ owner, member.name, member.type orelse "Variant" });
+    if (std.mem.eql(u8, member.kind, "enum")) return arena.print("enum {s}.{s}", .{ owner, member.name });
+    if (std.mem.eql(u8, member.kind, "variable")) return arena.print("var {s}.{s}: {s}", .{ owner, member.name, member.type orelse "Variant" });
+    var buffer: std.Io.Writer.Allocating = .init(arena);
+    try buffer.writer.print("func {s}.{s}(", .{ owner, member.name });
+    try writeParameterList(&buffer.writer, member);
     try buffer.writer.print(") -> {s}", .{member.returnType orelse "void"});
     return buffer.toOwnedSlice();
 }
@@ -1006,23 +1131,38 @@ fn nativeSymbol(json: *std.json.Stringify, arena: Allocator, api: engine_api.Api
             try json.write(null);
             return;
         };
-        try nativeSymbolFields(json, arena, owner, member.name, try memberLabel(arena, member), member.documentation, nativeKind(member.kind));
-        try json.objectField("children");
-        try json.write([_]u8{});
+        try nativeSymbolFields(json, arena, owner, member.name, try nativeDetail(arena, owner, member), member.documentation, nativeKind(member.kind));
+        if (std.mem.eql(u8, member.kind, "function") or std.mem.eql(u8, member.kind, "signal")) {
+            try json.objectField("children");
+            try writeParameterChildren(json, arena, owner, member);
+        }
         try json.endObject();
         return;
     }
-    try nativeSymbolFields(json, arena, owner, owner, class.inherits, class.documentation, 5);
+    try nativeSymbolFields(json, arena, owner, owner, try nativeClassDetail(arena, owner, class.inherits), class.documentation, 5);
     try json.objectField("children");
     try json.beginArray();
     for (class.members) |member| {
-        try nativeSymbolFields(json, arena, owner, member.name, try memberLabel(arena, member), member.documentation, nativeKind(member.kind));
-        try json.objectField("children");
-        try json.write([_]u8{});
+        try nativeSymbolFields(json, arena, owner, member.name, try nativeDetail(arena, owner, member), member.documentation, nativeKind(member.kind));
+        if (std.mem.eql(u8, member.kind, "function") or std.mem.eql(u8, member.kind, "signal")) {
+            try json.objectField("children");
+            try writeParameterChildren(json, arena, owner, member);
+        }
         try json.endObject();
     }
+    if (class.constructors) |constructors| for (constructors) |constructor| {
+        try nativeSymbolFields(json, arena, owner, constructor.name, try nativeDetail(arena, owner, constructor), constructor.documentation, 9);
+        try json.objectField("children");
+        try writeParameterChildren(json, arena, owner, constructor);
+        try json.endObject();
+    };
     try json.endArray();
     try json.endObject();
+}
+
+fn nativeClassDetail(arena: Allocator, owner: []const u8, inherits: []const u8) Error![]const u8 {
+    if (inherits.len == 0) return arena.print("<Native> class {s}", .{owner});
+    return arena.print("<Native> class {s} extends {s}", .{ owner, inherits });
 }
 
 fn nativeKind(kind: []const u8) u8 {

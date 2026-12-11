@@ -170,6 +170,39 @@ describe("documentation anchors", () => {
 		const html = make_html_content(webview, classSymbol([]));
 		assert.ok(!html.includes('ngdtFocus("'));
 	});
+
+	it("renders native function details with the class-qualified signature", () => {
+		const html = make_symbol_document(
+			classSymbol([
+				{
+					name: "grab_focus",
+					kind: SymbolKind.Function,
+					detail: "func Control.grab_focus(by_mouse: bool = false) -> void",
+					documentation: "",
+				},
+			]),
+		);
+		// The signature keeps the return type and strips the recorded default value.
+		assert.ok(html.includes(">grab_focus<"), "the method name is linked");
+		assert.ok(html.includes("by_mouse: <a"), "the argument type is linked");
+		assert.ok(!html.includes("false"), "the default value is not shown in the signature");
+	});
+
+	it("renders constants without a recorded value", () => {
+		const html = make_symbol_document(
+			classSymbol([
+				{
+					name: "FOCUS_ALL",
+					kind: SymbolKind.Constant,
+					detail: "const Control.FOCUS_ALL: FocusMode",
+					documentation: "",
+				},
+			]),
+		);
+		assert.ok(html.includes("FOCUS_ALL"), "the constant is rendered");
+		assert.ok(html.includes("FocusMode"), "its enum type is linked");
+		assert.ok(!html.includes(" = <code>"), "no value is fabricated");
+	});
 });
 
 /** Renders only the documentation paragraph of a single method. */

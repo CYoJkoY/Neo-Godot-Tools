@@ -90,9 +90,10 @@ function page_context(symbol: GodotNativeSymbol): PageContext {
 		.filter((child) => child.kind === SymbolKind.Constant)
 		.map((child) => child.name);
 	// const Control.FOCUS_ALL: FocusMode = 2 -> FocusMode
+	// const Control.FOCUS_ALL: FocusMode   (the engine data has no values)
 	const typed = children
 		.filter((child) => child.kind === SymbolKind.Constant)
-		.map((child) => /:\s*([\w.]+)\s*=/.exec(child.detail ?? "")?.[1])
+		.map((child) => /:\s*([\w.]+)(?:\s*=|$)/.exec(child.detail ?? "")?.[1])
 		.filter((name): name is string => name !== undefined);
 	const enums = children.filter((child) => child.kind === SymbolKind.Enum).map((child) => child.name);
 	return {
@@ -283,15 +284,42 @@ export function make_symbol_document(symbol: GodotNativeSymbol): string {
 
 /** Signature line of a function-like member, linking the return type and name. */
 function make_function_signature(s: GodotNativeSymbol, classlink: string, with_class = false): string {
-	const parts = /\((.*)?\)\s*\-\>\s*(([A-z0-9]+)?)$/.exec(s.detail ?? "");
+	// Native details read `func Class.name(args) -> ret` (or `name(args) -> ret`);
+	// both keep the argument list and the return type at the same places.
+	const parts = /\((.*)?\)\s*\-\>\s*(([A-z0-9_]+)?)$/.exec(s.detail ?? "");
 	if (!parts) return "";
 	const ret_type = make_link(parts[2] || "void", undefined);
-	const args = (parts[1] || "")
-		.replace(/\:\s([A-z0-9_]+)(\,\s*)?/g, ': <a href="" onclick="inspect(\'$1\')">$1</a>$2')
-		.replace(/\s=\s(.*?)[\,\)]/g, "");
+	const args = strip_parameter_defaults(parts[1] || "").replace(
+		/\:\s([A-z0-9_]+)(\,\s*)?/g,
+		': <a href="" onclick="inspect(\'$1\')">$1</a>$2',
+	);
 	return `${ret_type} ${with_class ? `${classlink}.` : ""}${element("a", s.name, {
 		href: `#${symbol_element_id(s)}`,
 	})}( ${args} )`;
+}
+
+/**
+ * Drops the ` = default` tail of each parameter, keeping commas that belong to
+ * a default expression such as `Color(0, 0, 0, 0)`.
+ */
+function strip_parameter_defaults(parameters: string): string {
+	interface Scan {
+		readonly text: string;
+		readonly depth: number;
+		readonly skipping: boolean;
+	}
+	const scan = (current: Scan, character: string): Scan => {
+		const depth =
+			"([{".includes(character) ? current.depth + 1 : ")]}".includes(character) ? current.depth - 1 : current.depth;
+		if (current.skipping)
+			return character === "," && depth === 0
+				? { text: current.text + character, depth, skipping: false }
+				: { ...current, depth };
+		if (character === "=" && current.text.endsWith(" "))
+			return { text: current.text.slice(0, -1), depth, skipping: true };
+		return { text: current.text + character, depth, skipping: false };
+	};
+	return Array.from(parameters).reduce(scan, { text: "", depth: 0, skipping: false }).text;
 }
 
 /** Index entry and body of one native member, by kind. */
@@ -320,11 +348,13 @@ function make_symbol_elements(
 		case SymbolKind.Constant: {
 			// const Control.FOCUS_ALL: FocusMode = 2
 			// const Control.NOTIFICATION_RESIZED = 40
+			// const Control.FOCUS_ALL: FocusMode   (the engine data has no values)
 			const parts = /\.([A-Za-z_0-9]+)(\:\s*)?([A-z0-9_\.]+)?\s*=\s*(.*)$/.exec(s.detail ?? "");
-			if (!parts) return { body: "" };
-			const type = make_link(parts[3] || "int", undefined);
-			const value = element("code", parts[4]);
-			const title = element("p", `${type} ${with_class ? `${classlink}.` : ""}${parts[1]} = ${value}`);
+			const unvalued = parts ? undefined : /^const\s+[\w.]+\:?\s*([A-z0-9_\.]*)$/.exec(s.detail ?? "");
+			if (!parts && !unvalued) return { body: "" };
+			const type = make_link(parts?.[3] || unvalued?.[1] || "int", undefined);
+			const value = parts ? ` = ${element("code", parts[4])}` : "";
+			const title = element("p", `${type} ${with_class ? `${classlink}.` : ""}${s.name}${value}`);
 			return {
 				body: element("div", title + element("p", format_documentation(s.documentation, context))),
 			};
