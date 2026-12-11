@@ -650,10 +650,21 @@ const Walk = struct {
         // A literal parent expression such as `$Panel.add_child(child)`,
         // `get_node("Panel").add_child(child)` or Godot 4's
         // `%Unique.add_child(child)` supplies the parent path directly.
+        if (input.is(call, "add_child") and input.is(call + 1, ".") and input.is(call + 2, "call_deferred")) {
+            return self.methodDeferredAttach(call + 2, end, parent, first, depth);
+        }
         if (!input.is(call, "add_child")) {
             var dot = call;
             while (dot + 2 < end) : (dot += 1) {
                 if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred")) or !input.is(dot + 2, "(")) continue;
+                // Godot 4 also writes the deferred attachment as a method call:
+                // `add_child.call_deferred(child)` or
+                // `$Panel.add_child.call_deferred(child)`. The receiver before
+                // `add_child` is the parent path, never the child.
+                if (input.is(dot + 1, "call_deferred") and dot != call and input.is(dot - 1, "add_child")) {
+                    const deferred_parent = if (dot == call + 1) parent else (try self.nodePath(call, dot - 2)) orelse return false;
+                    return self.methodDeferredAttach(dot + 1, end, deferred_parent, first, depth);
+                }
                 const close = self.matching(dot + 2, end) orelse return false;
                 if (close != end - 1) return false;
                 parent = (try self.nodePath(begin, dot)) orelse return false;
@@ -729,7 +740,22 @@ const Walk = struct {
         if (close != end - 1) return false;
         const method = quotedPath(input.text(call + 2)) orelse return false;
         if (!std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("add_child"))) return false;
-        const args = Segments{ .input = input, .begin = call + 4, .end = close };
+        return self.deferredArguments(call, close, call + 4, parent, first, depth);
+    }
+
+    /// `add_child.call_deferred(child)` and its literal readable-name flag
+    /// share the argument rules of `call_deferred("add_child", ...)`.
+    fn methodDeferredAttach(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (!input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        return self.deferredArguments(call, close, call + 2, parent, first, depth);
+    }
+
+    fn deferredArguments(self: *Walk, call: usize, close: usize, args_start: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const args = Segments{ .input = input, .begin = args_start, .end = close };
         const total = args.count() orelse return false;
         if (total != 1 and total != 2) return false;
         if (total == 2) {

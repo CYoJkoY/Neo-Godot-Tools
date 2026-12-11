@@ -1357,6 +1357,9 @@ child is hidden from path lookup.
 the same way, including through a literal parent such as `$Panel.call_deferred(...)`. The method name
 must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
 computed argument or any other deferred method stays unproven.
+Godot 4's `add_child.call_deferred(child)` and
+`$Panel.add_child.call_deferred(child, <literal bool>)` method forms are equivalent and follow the
+same conservative argument rules; computed flags and non-`add_child` methods remain unproven.
 Top-level attachment helpers and factories with a single return can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
 the same project tree, and factories are followed across inherited scripts the same way: the factory
