@@ -315,10 +315,19 @@ const Walk = struct {
         return cursor;
     }
 
-    /// A parameter segment ends in `= null`. Only that default is provable
-    /// statically: any other default value would need to be evaluated.
-    fn nullDefault(input: Input, bounds: receiver.Bounds) bool {
-        return bounds.end >= bounds.start + 3 and input.is(bounds.end - 2, "=") and input.is(bounds.end - 1, "null");
+    /// Bounds of a parameter's `= value` default, after an optional
+    /// single-name `: Type` annotation. A malformed annotation or a missing
+    /// value returns null.
+    fn defaultExpression(input: Input, bounds: receiver.Bounds) ?receiver.Bounds {
+        if (bounds.start >= bounds.end or input.tokens[bounds.start].kind != .identifier) return null;
+        var after = bounds.start + 1;
+        if (after < bounds.end and input.is(after, ":")) {
+            after += 1;
+            if (after >= bounds.end or input.tokens[after].kind != .identifier) return null;
+            after += 1;
+        }
+        if (after >= bounds.end or !input.is(after, "=") or after + 1 >= bounds.end) return null;
+        return .{ .start = after + 1, .end = bounds.end };
     }
 
     fn localCondition(self: *const Walk, function: usize, begin: usize, end: usize) bool {
@@ -392,14 +401,33 @@ const Walk = struct {
                 if (after >= bounds.end or input.tokens[after].kind != .identifier) return null;
                 after += 1;
             }
-            const has_default = after + 2 == bounds.end and nullDefault(input, bounds);
-            if (after != bounds.end and !has_default) return null;
+            const has_default = after < bounds.end;
+            if (has_default and (!input.is(after, "=") or after + 1 >= bounds.end)) return null;
             if (optional and !has_default) return null;
             optional = optional or has_default;
             cursor = bounds.end;
             if (cursor < close) cursor += 1;
         }
         return .{ .start = open + 1, .end = close };
+    }
+
+    /// Evaluates an omitted parameter's default in the declaring file. A
+    /// literal `null` or any default that is not a provable construction binds
+    /// no constructor, which keeps the result conservative.
+    fn defaultValue(self: *Walk, input: Input, bounds: receiver.Bounds, depth: usize) std.mem.Allocator.Error!?Expression {
+        const default = defaultExpression(input, bounds) orelse return null;
+        if (default.end == default.start + 1 and input.is(default.start, "null")) return null;
+        const saved = self.input;
+        const saved_parameters = self.parameters.items.len;
+        self.input = input;
+        defer {
+            self.parameters.shrinkRetainingCapacity(saved_parameters);
+            self.input = saved;
+        }
+        // GDScript requires default values to be constant expressions, so they
+        // must not see the caller's parameter bindings.
+        self.parameters.clearRetainingCapacity();
+        return self.construction(default.start, default.end, depth + 1);
     }
 
     /// Returns a provable constructor expression together with the file that
@@ -482,8 +510,7 @@ const Walk = struct {
         for (0..parameter_total) |index| {
             const declaration = expected.get(index) orelse return null;
             if (index >= argument_total) {
-                if (!nullDefault(target_input, declaration)) return null;
-                values[index] = null;
+                values[index] = try self.defaultValue(target_input, declaration, depth);
                 continue;
             }
             const argument = arguments.get(index) orelse return null;
