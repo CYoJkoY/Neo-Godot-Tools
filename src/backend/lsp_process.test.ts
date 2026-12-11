@@ -61,6 +61,7 @@ interface NativeSymbolResult {
 	readonly name: string;
 	readonly native_class: string;
 	readonly detail: string;
+	readonly children?: readonly NativeSymbolResult[];
 }
 interface RenameResult {
 	readonly changes: Readonly<Record<string, readonly { readonly newText: string }[]>>;
@@ -980,7 +981,8 @@ for (const version of ["3.6.2", "4.5.1"]) {
 				});
 				assert.equal(native.result.name, "queue_free");
 				assert.equal(native.result.native_class, nativeClass);
-				assert.match(native.result.detail, /^queue_free\(/);
+				assert.match(native.result.detail, new RegExp(`^func ${nativeClass}\\.queue_free\\(`));
+				assert.ok(Array.isArray(native.result.children), "method parameters are symbol children");
 				assert.equal(
 					(
 						await client.request("textDocument/nativeSymbol", {
