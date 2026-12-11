@@ -173,7 +173,7 @@ const Walk = struct {
 
     const Parameter = struct {
         name: []const u16,
-        value: Expression,
+        value: ?Expression,
     };
 
     const Segments = struct {
@@ -315,6 +315,12 @@ const Walk = struct {
         return cursor;
     }
 
+    /// A parameter segment ends in `= null`. Only that default is provable
+    /// statically: any other default value would need to be evaluated.
+    fn nullDefault(input: Input, bounds: receiver.Bounds) bool {
+        return bounds.end >= bounds.start + 3 and input.is(bounds.end - 2, "=") and input.is(bounds.end - 1, "null");
+    }
+
     fn localCondition(self: *const Walk, function: usize, begin: usize, end: usize) bool {
         const input = self.input;
         if (end != begin + 3 or !input.is(begin, "if") or !input.is(begin + 2, ":")) return false;
@@ -361,8 +367,8 @@ const Walk = struct {
     }
 
     /// A factory header is `func name(<params>)` with an optional return
-    /// annotation. Parameters must be plain names with an optional single
-    /// `: Type` annotation; defaults and variadics stay unproven.
+    /// annotation. Parameters accept a single type name and trailing null
+    /// defaults. Other defaults and variadics stay unproven.
     fn factoryParameters(self: *const Walk, start: usize) ?receiver.Bounds {
         const input = self.input;
         const header_end = self.lineEnd(start);
@@ -376,14 +382,20 @@ const Walk = struct {
         }
         const params = Segments{ .input = input, .begin = open + 1, .end = close };
         var cursor = open + 1;
-        var index: usize = 0;
-        while (cursor < close) : (index += 1) {
+        var optional = false;
+        while (cursor < close) {
             const bounds = params.next(cursor) orelse return null;
             if (input.tokens[bounds.start].kind != .identifier) return null;
-            if (bounds.end > bounds.start + 1 and !input.is(bounds.start + 1, ":")) return null;
-            for (bounds.start + 1..bounds.end) |token| {
-                if (input.is(token, "=")) return null;
+            var after = bounds.start + 1;
+            if (after < bounds.end and input.is(after, ":")) {
+                after += 1;
+                if (after >= bounds.end or input.tokens[after].kind != .identifier) return null;
+                after += 1;
             }
+            const has_default = after + 2 == bounds.end and nullDefault(input, bounds);
+            if (after != bounds.end and !has_default) return null;
+            if (optional and !has_default) return null;
+            optional = optional or has_default;
             cursor = bounds.end;
             if (cursor < close) cursor += 1;
         }
@@ -460,16 +472,25 @@ const Walk = struct {
         const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
         const expected = Segments{ .input = target_input, .begin = params.start, .end = params.end };
         const parameter_total = expected.count() orelse return null;
-        // Extra arguments stay unproven: a default value or a variadic tail
-        // could bind them, and the factory body only sees the named parameters.
-        if ((arguments.count() orelse return null) != parameter_total) return null;
+        const argument_total = arguments.count() orelse return null;
+        if (argument_total > parameter_total) return null;
         const saved = self.parameters.items.len;
         defer self.parameters.shrinkRetainingCapacity(saved);
         try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total);
+        const values = try self.allocator.alloc(?Expression, parameter_total);
+        defer self.allocator.free(values);
         for (0..parameter_total) |index| {
             const declaration = expected.get(index) orelse return null;
+            if (index >= argument_total) {
+                if (!nullDefault(target_input, declaration)) return null;
+                values[index] = null;
+                continue;
+            }
             const argument = arguments.get(index) orelse return null;
-            const value = (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
+            values[index] = if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) null else (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
+        }
+        for (values, 0..) |value, index| {
+            const declaration = expected.get(index) orelse return null;
             self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value });
         }
         self.input = target_input;
