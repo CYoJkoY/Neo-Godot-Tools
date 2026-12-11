@@ -4,6 +4,13 @@ const parser = @import("parser.zig");
 
 pub const Generation = enum { godot3, godot4 };
 
+/// Budgets for one function-body walk. Suite nesting is the only recursion
+/// here, so both values bound work rather than storage: return positions and
+/// delimiter stacks grow with the allocator. Expression inference keeps its
+/// own separate budget in `receiver_expression.zig`.
+pub const max_suite_depth = 64;
+pub const max_statements = 65_536;
+
 pub const Input = struct {
     source: []const u16,
     tokens: []const lexer.Token,
@@ -70,7 +77,7 @@ const Walker = struct {
     }
 
     fn statement(self: *Walker) std.mem.Allocator.Error!?Statement {
-        if (self.statements >= 4096) return null;
+        if (self.statements >= max_statements) return null;
         self.statements += 1;
         const start = self.index;
         var expected: std.ArrayList(u8) = .empty;
@@ -205,7 +212,7 @@ const Walker = struct {
     const Context = struct { indent: usize, depth: usize = 0, loop_depth: usize = 0, in_match: bool = false };
 
     fn suite(self: *Walker, context: Context) std.mem.Allocator.Error!Flow {
-        if (context.depth >= 32) {
+        if (context.depth >= max_suite_depth) {
             self.analysis.complete = false;
             return .{};
         }
@@ -246,6 +253,7 @@ pub fn analyze(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Err
 }
 
 fn check(comptime source: []const u8, expected: struct { count: usize, always_returns: bool, complete: bool = true, generation: Generation = .godot4 }) !void {
+    @setEvalBranchQuota(2_000_000);
     const units = std.unicode.utf8ToUtf16LeStringLiteral(source);
     const tokens = try lexer.lex(std.testing.allocator, units);
     defer std.testing.allocator.free(tokens);
@@ -315,10 +323,20 @@ test "match flow rejects malformed branches and keeps loop continue distinct" {
 
 test "return flow bounds deeply nested suites and grows return accumulation" {
     @setEvalBranchQuota(100000);
+    const accepted = comptime block: {
+        var value: []const u8 = "";
+        var indentation: []const u8 = "";
+        for (0..max_suite_depth - 1) |_| {
+            value = value ++ indentation ++ "if flag:\n";
+            indentation = indentation ++ " ";
+        }
+        break :block value ++ indentation ++ "return Node.new()\n";
+    };
+    try check(accepted, .{ .count = 1, .always_returns = false });
     const deep = comptime block: {
         var value: []const u8 = "";
         var indentation: []const u8 = "";
-        for (0..34) |_| {
+        for (0..max_suite_depth) |_| {
             value = value ++ indentation ++ "if flag:\n";
             indentation = indentation ++ " ";
         }
@@ -327,10 +345,10 @@ test "return flow bounds deeply nested suites and grows return accumulation" {
     try check(deep, .{ .count = 0, .always_returns = false, .complete = false });
     const many = comptime block: {
         var value: []const u8 = "";
-        for (0..129) |_| value = value ++ "if flag:\n    return Node.new()\n";
+        for (0..5000) |_| value = value ++ "if flag:\n    return Node.new()\n";
         break :block value ++ "return Node.new()\n";
     };
-    try check(many, .{ .count = 130, .always_returns = true });
+    try check(many, .{ .count = 5001, .always_returns = true });
 }
 
 test "return flow grows delimiter stacks and rejects deep mismatches" {
