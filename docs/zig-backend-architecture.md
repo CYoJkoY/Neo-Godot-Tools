@@ -1359,12 +1359,13 @@ must be a quoted `add_child` literal and the child a plain local node; a compute
 computed argument or any other deferred method stays unproven.
 Top-level attachment helpers and factories with a single return can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
-the same project tree, while factories are followed only within the file being walked. A factory may take plain parameters (an optional
+the same project tree, and factories are followed across inherited scripts the same way: the factory
+body is read in its owning file while its arguments are evaluated in the caller. A factory may take plain parameters (an optional
 single `: Type` annotation, no defaults or variadics) and must be called with exactly one argument per
 parameter: each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type, while
 literals, side effects, extra arguments and default values stay unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
-owner-relative or cross-file graph changes do not produce concrete dynamic nodes. A lookup affected by
+owner-relative or otherwise unprovable graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
 An attachment helper such as `func attach(child): add_child(child)` follows the same parameter rules:
