@@ -15,6 +15,10 @@ const engine_api = @import("engine_api.zig");
 const Allocator = std.mem.Allocator;
 
 pub const IndexError = documents.StoreError || error{RevisionMismatch};
+/// Shared recursion budget for cross-file value resolution. Each nested
+/// lookup consumes one step so cyclic inheritance, scene instances and
+/// initializers terminate instead of exhausting the stack.
+const max_resolution_depth = receiver_expression.max_nesting_depth;
 const Key = struct { file: u32, offset: usize };
 pub const Location = struct { uri: []const u8, range: parser.Range };
 pub const Query = struct { resolved: bool, locations: []const Location, autoload: ?project_config.Autoload = null };
@@ -699,7 +703,7 @@ pub const Store = struct {
     }
 
     fn member(self: *Store, owner: Key, name: []const u16, depth: usize) ?Key {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const file = self.fileFor(owner.file) orelse return null;
         const scope = classScope(file, owner) orelse return null;
         switch (directMember(file, scope, name)) {
@@ -744,7 +748,7 @@ pub const Store = struct {
     }
 
     fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const body = declaration.body_range orelse return null;
         var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
         defer flow.deinit(self.allocator);
@@ -764,7 +768,7 @@ pub const Store = struct {
     }
 
     fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const file = self.fileFor(target.file) orelse return null;
         const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
         if (called) {
@@ -821,7 +825,7 @@ pub const Store = struct {
         }
         var depth: usize = 0;
         while (owner) |key| : (depth += 1) {
-            if (depth >= 32) break;
+            if (depth >= max_resolution_depth) break;
             const declaring = self.fileFor(key.file) orelse break;
             const scope = classScope(declaring, key) orelse break;
             for (declaring.document.symbols) |symbol| {
@@ -970,7 +974,7 @@ pub const Store = struct {
 
     fn sceneGraph(self: *Store, uri: []const u8, depth: usize) Allocator.Error!?SceneNodes {
         if (self.scene_graphs.get(uri)) |graph| return graph;
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const scene = self.scenes.getPtr(uri) orelse return null;
         try self.scene_graphs.put(uri, null);
         var graph: SceneNodes = .empty;
@@ -1260,12 +1264,12 @@ pub const Store = struct {
             while (!std.mem.eql(u8, class.name, "Node")) {
                 matches_annotation = matches_annotation or std.mem.eql(u8, class.name, expected_native);
                 depth += 1;
-                if (depth >= 32) return null;
+                if (depth >= max_resolution_depth) return null;
                 class = engine_api.findClass(catalog, class.inherits) orelse return null;
             }
             while (!matches_annotation and class.inherits.len != 0) {
                 depth += 1;
-                if (depth >= 32) return null;
+                if (depth >= max_resolution_depth) return null;
                 class = engine_api.findClass(catalog, class.inherits) orelse return null;
                 matches_annotation = std.mem.eql(u8, class.name, expected_native);
             }
@@ -1497,7 +1501,7 @@ pub const Store = struct {
     }
 
     fn nativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) ?[]const u8 {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const file = self.fileFor(owner.file) orelse return null;
         const scope = classScope(file, owner) orelse return null;
         const spec = baseSpec(file, scope) orelse return if (std.mem.startsWith(u8, api.version, "3.")) "Reference" else "RefCounted";
@@ -1553,7 +1557,7 @@ pub const Store = struct {
     }
 
     fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32 or index >= file.snapshot.tokens.len) return null;
+        if (depth >= max_resolution_depth or index >= file.snapshot.tokens.len) return null;
         if (file.snapshot.declarations[index]) |offset| {
             const target: Key = .{ .file = file.id, .offset = offset };
             if (classScope(file, target) != null) return self.valueForScript(target, api, depth + 1);
@@ -1598,7 +1602,7 @@ pub const Store = struct {
     }
 
     fn simpleTypeValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32 or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
+        if (depth >= max_resolution_depth or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
         const name = text(file, index);
         const binding: ?Key = if (file.snapshot.declarations[index]) |offset|
             .{ .file = file.id, .offset = offset }
@@ -1688,7 +1692,7 @@ pub const Store = struct {
     }
 
     fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         const annotation = typeAnnotation(file, index) orelse return null;
         if (annotation.element) |element| {
             const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
@@ -1819,7 +1823,7 @@ pub const Store = struct {
     const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
 
     fn literalMember(self: *Store, base: Value, access: LiteralAccess) Allocator.Error!?Value {
-        if (access.depth >= 32) return null;
+        if (access.depth >= max_resolution_depth) return null;
         const literal = base.literal orelse return null;
         const file = self.fileFor(literal.file) orelse return null;
         var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
@@ -1830,7 +1834,7 @@ pub const Store = struct {
     }
 
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= 32) return null;
+        if (depth >= max_resolution_depth) return null;
         switch (tree.nodes.items[node_index].value) {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
@@ -1982,7 +1986,7 @@ pub const Store = struct {
     /// when every argument has a known type and no official constructor overload
     /// accepts it, mirroring the GDScript parser's own overload matching.
     fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) Allocator.Error!bool {
-        if (depth >= 32) return true;
+        if (depth >= max_resolution_depth) return true;
         const call = tree.nodes.items[node_index];
         const callee = call.value.call;
         const open = tree.nodes.items[callee].end;
@@ -2072,7 +2076,7 @@ pub const Store = struct {
     }
 
     fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) !?[]const u8 {
-        if (depth >= 32 or start >= end) return null;
+        if (depth >= max_resolution_depth or start >= end) return null;
         var expression = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
         defer expression.deinit();
         const value = (try self.expressionValue(file, &expression, expression.root, api, depth + 1)) orelse return null;

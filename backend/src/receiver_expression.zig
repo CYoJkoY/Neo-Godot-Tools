@@ -1,6 +1,11 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 
+/// Nesting budget shared by the initializer, operator and container parsers.
+/// One recursive step consumes one unit, so a single expression can nest at
+/// most this many levels before it is left unresolved.
+pub const max_nesting_depth = 64;
+
 pub const Container = struct { kind: enum { array, dictionary }, first: ?usize = null };
 pub const Entry = struct { key: ?usize = null, value: usize, next: ?usize = null, named_key: bool = false };
 pub const Bounds = struct { start: usize, end: usize };
@@ -149,7 +154,7 @@ const Parser = struct {
     }
 
     fn parse(self: *Parser, lower: usize, end: usize, depth: usize) !?usize {
-        if (depth >= 32 or end <= lower or end > self.tokens.len) return null;
+        if (depth >= max_nesting_depth or end <= lower or end > self.tokens.len) return null;
         const last = end - 1;
         if (self.tokens[last].kind == .newline) return self.parse(lower, last, depth + 1);
         if (self.trailingPath(lower, end)) |start| {
@@ -260,7 +265,7 @@ const Parser = struct {
     }
 
     fn container(self: *Parser, context: Context) !?usize {
-        if (context.depth >= 32) return null;
+        if (context.depth >= max_nesting_depth) return null;
         const dictionary = self.is(context.start, "{");
         var value = Container{ .kind = if (dictionary) .dictionary else .array };
         var previous: ?usize = null;
@@ -334,7 +339,7 @@ const Parser = struct {
     fn operation(self: *Parser, original: Context) std.mem.Allocator.Error!?Expression {
         var context = original;
         context.start = self.skip(context.start, context.end);
-        if (context.depth >= 32 or context.start >= context.end) return null;
+        if (context.depth >= max_nesting_depth or context.start >= context.end) return null;
         var left = try self.prefix(context) orelse return null;
         while (true) {
             const index = self.skip(left.next, context.end);
@@ -462,15 +467,25 @@ test "receiver trees bound recursion and accept multiline grouped initializers" 
     var tree = try initializer(allocator, source, tokens, 0) orelse return error.TestUnexpectedResult;
     defer tree.deinit();
     try std.testing.expect(tree.nodes.items.len > 0);
-    const deep_text = comptime blk: {
+    const accepted_text = comptime blk: {
         var value: []const u8 = "Node";
-        for (0..40) |_| value = value ++ ".get_parent()";
+        for (0..16) |_| value = value ++ ".get_parent()";
         break :blk value;
     };
-    const deep = std.unicode.utf8ToUtf16LeStringLiteral(deep_text);
-    const deep_tokens = try lexer.lex(allocator, deep);
-    defer allocator.free(deep_tokens);
-    try std.testing.expect(try endingAt(allocator, deep, deep_tokens, deep_tokens.len - 1) == null);
+    const accepted = std.unicode.utf8ToUtf16LeStringLiteral(accepted_text);
+    const accepted_tokens = try lexer.lex(allocator, accepted);
+    defer allocator.free(accepted_tokens);
+    var accepted_tree = try endingAt(allocator, accepted, accepted_tokens, accepted_tokens.len - 1) orelse return error.TestUnexpectedResult;
+    accepted_tree.deinit();
+    const rejected_text = comptime blk: {
+        var value: []const u8 = "Node";
+        for (0..max_nesting_depth) |_| value = value ++ ".get_parent()";
+        break :blk value;
+    };
+    const rejected = std.unicode.utf8ToUtf16LeStringLiteral(rejected_text);
+    const rejected_tokens = try lexer.lex(allocator, rejected);
+    defer allocator.free(rejected_tokens);
+    try std.testing.expect(try endingAt(allocator, rejected, rejected_tokens, rejected_tokens.len - 1) == null);
 }
 
 test "receiver casts preserve their operand target and postfix grouping" {
