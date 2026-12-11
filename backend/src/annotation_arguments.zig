@@ -105,27 +105,30 @@ fn annotationContext(allocator: Allocator, input: struct { query: language.Query
 }
 
 const Scan = struct {
-    closers: [128]u16 = undefined,
-    depth: usize = 0,
+    /// Expected closing delimiters, innermost last. It grows with the source
+    /// so nesting is bounded by available memory rather than a fixed depth.
+    closers: std.ArrayList(u16) = .empty,
     argument: usize = 0,
     start: ?usize = null,
     const Step = enum { next, opener, invalid };
 
-    fn consume(self: *Scan, unit: u16, end: usize) Step {
+    fn deinit(self: *Scan, allocator: Allocator) void {
+        self.closers.deinit(allocator);
+    }
+
+    fn consume(self: *Scan, allocator: Allocator, unit: u16, end: usize) Allocator.Error!Step {
         if (unit == ')' or unit == ']' or unit == '}') {
-            if (self.depth == self.closers.len) return .invalid;
-            self.closers[self.depth] = unit;
-            self.depth += 1;
+            try self.closers.append(allocator, unit);
         } else if (unit == '(' or unit == '[' or unit == '{') {
-            if (self.depth == 0) return if (unit == '(') .opener else .invalid;
-            self.depth -= 1;
+            if (self.closers.items.len == 0) return if (unit == '(') .opener else .invalid;
+            const close = self.closers.pop().?;
             const expected: u16 = switch (unit) {
                 '(' => ')',
                 '[' => ']',
                 else => '}',
             };
-            if (self.closers[self.depth] != expected) return .invalid;
-        } else if (unit == ',' and self.depth == 0) {
+            if (close != expected) return .invalid;
+        } else if (unit == ',' and self.closers.items.len == 0) {
             if (self.start == null) self.start = end;
             self.argument += 1;
         }
@@ -138,12 +141,13 @@ pub fn context(allocator: Allocator, query: language.Query) Allocator.Error!?Con
     const tokens = try lexer.lex(allocator, query.source);
     defer allocator.free(tokens);
     var scan: Scan = .{};
+    defer scan.deinit(allocator);
     var index = tokens.len;
     while (index > 0) {
         index -= 1;
         const token = tokens[index];
         if (token.start >= query.offset) continue;
-        switch (scan.consume(punctuation(query.source, token), token.end)) {
+        switch (try scan.consume(allocator, punctuation(query.source, token), token.end)) {
             .invalid => return null,
             .opener => return try annotationContext(allocator, .{ .query = query, .tokens = tokens, .opener = index, .argument = scan.argument, .start = scan.start }),
             .next => {},
@@ -276,6 +280,21 @@ test "annotation argument context respects nested syntax strings comments and cu
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for (cases) |case| try expectContext(arena.allocator(), .{ .query = try markedQuery(arena.allocator(), case.source), .annotation = case.annotation, .argument = case.argument, .prefix = case.prefix, .eligible = case.eligible });
+}
+
+test "annotation argument context grows past the former 128-level delimiter stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(allocator, "@rpc(");
+    for (0..300) |_| try source.append(allocator, '[');
+    for (0..300) |_| try source.append(allocator, ']');
+    try source.appendSlice(allocator, ", |)");
+    try expectContext(allocator, .{ .query = try markedQuery(allocator, source.items), .annotation = "rpc", .argument = 1, .prefix = "", .eligible = true });
+    // A mismatch at the same depth is still rejected rather than accepted.
+    source.items[source.items.len - 5] = '}';
+    try expectContext(allocator, .{ .query = try markedQuery(allocator, source.items), .annotation = null, .argument = 0, .prefix = "", .eligible = false });
 }
 
 fn expectContext(allocator: Allocator, input: struct { query: language.Query, annotation: ?[]const u8, argument: usize, prefix: []const u8, eligible: bool }) !void {
