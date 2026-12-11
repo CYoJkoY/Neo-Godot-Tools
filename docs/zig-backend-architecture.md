@@ -1063,9 +1063,9 @@ unchanged.
 
 ### Limits and sparse responses
 
-`max_documents` is 128 resident URIs and `max_source_units` is 32 Mi UTF-16 code units (64 MiB) of
-source across them. Both are enforced before a replacement is built and are reclaimed by
-`documents/close`. The first request for a URI sends the whole source; later requests send a
+The document count grows with allocator capacity; the only hard limit is `max_source_units`, 32 Mi
+UTF-16 code units (64 MiB) of source across all resident URIs. It is enforced before a replacement
+is built and is reclaimed by `documents/close`. The first request for a URI sends the whole source; later requests send a
 prefix/suffix edit (`start`, `end`, `textBase64`) against `baseVersion`. A repeated version with
 identical text is served from the cache without parsing.
 
