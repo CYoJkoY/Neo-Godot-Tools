@@ -1353,6 +1353,10 @@ and Godot 4's `%Unique.add_child(child)` attach to that path when the whole stat
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
 flag; a dynamic boolean, a third argument or the `internal` flag is not modeled, since an internal
 child is hidden from path lookup.
+`call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>)` attach
+the same way, including through a literal parent such as `$Panel.call_deferred(...)`. The method name
+must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
+computed argument or any other deferred method stays unproven.
 Same-file top-level attachment helpers and factories with a single return can contribute
 recursively when every traversed step stays explicit. A factory may take plain parameters (an optional
 single `: Type` annotation, no defaults or variadics) and must be called with exactly one argument per
