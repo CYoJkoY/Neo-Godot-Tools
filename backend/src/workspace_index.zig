@@ -1840,8 +1840,8 @@ pub const Store = struct {
         const file = self.fileFor(literal.file) orelse return null;
         var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
         defer tree.deinit();
-        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (access.api) |api| std.mem.startsWith(u8, api.version, "3.") else false };
-        const index = contents.select(tree.root, access.key) orelse return null;
+        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (access.api) |api| std.mem.startsWith(u8, api.version, "3.") else false, .allocator = self.allocator };
+        const index = try contents.select(tree.root, access.key) orelse return null;
         return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
     }
 
@@ -1888,7 +1888,7 @@ pub const Store = struct {
 
     fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (value.literal != null) {
-            const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false };
+            const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false, .allocator = self.allocator };
             return self.literalMember(value, .{ .key = contents.key(index) orelse return null, .api = api, .depth = depth + 1 });
         }
         if (value.element) |element| {

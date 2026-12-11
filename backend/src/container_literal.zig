@@ -3,13 +3,17 @@ const lexer = @import("lexer.zig");
 const receiver = @import("receiver_expression.zig");
 const language = @import("language_completions.zig");
 
-pub const Key = union(enum) { integer: i64, string: []const u16, boolean: bool };
+/// A container key. `string` is already-decoded text (an identifier used as a
+/// dictionary key); `string_token` names a string-literal token that `select`
+/// decodes on demand, so escape handling never leaks allocations into a `Key`.
+pub const Key = union(enum) { integer: i64, string: []const u16, boolean: bool, string_token: usize };
 
 pub const Query = struct {
     source: []const u16,
     tokens: []const lexer.Token,
     tree: *const receiver.Tree,
     godot3: bool = false,
+    allocator: std.mem.Allocator = std.heap.page_allocator,
 
     fn text(self: Query, index: usize) []const u16 {
         const token = self.tokens[index];
@@ -61,22 +65,34 @@ pub const Query = struct {
         if (token.kind == .number) return .{ .integer = integer(value, self.godot3) orelse return null };
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("true"))) return .{ .boolean = true };
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("false"))) return .{ .boolean = false };
-        if (token.kind != .string or !language.closedString(self.source, token)) return null;
-        if (value.len < 2 or std.mem.indexOfAny(u16, value[1 .. value.len - 1], &.{ '\\', '\r', '\n', value[0] }) != null) return null;
-        return .{ .string = value[1 .. value.len - 1] };
+        if (token.kind != .string) return null;
+        return .{ .string_token = index };
     }
 
-    pub fn select(self: Query, index: usize, target: Key) ?usize {
+    /// Decodes a string-literal key into `scratch`; the caller frees it.
+    fn plainKey(self: Query, literal_key: Key, scratch: *?Decoded) std.mem.Allocator.Error!?Key {
+        const token = switch (literal_key) {
+            .string_token => |index| index,
+            else => return literal_key,
+        };
+        const decoded = try decodeString(self.allocator, self.source, self.tokens[token], self.godot3) orelse return null;
+        scratch.* = decoded;
+        return .{ .string = decoded.slice() };
+    }
+
+    pub fn select(self: Query, index: usize, target: Key) std.mem.Allocator.Error!?usize {
         const container = switch (self.tree.nodes.items[index].value) {
             .container => |value| value,
             else => return null,
         };
-        var wanted = target;
-        if (container.kind == .array and target == .integer and target.integer < 0) {
+        var target_scratch: ?Decoded = null;
+        defer if (target_scratch) |decoded| self.allocator.free(decoded.text);
+        var wanted = try self.plainKey(target, &target_scratch) orelse return null;
+        if (container.kind == .array and wanted == .integer and wanted.integer < 0) {
             var length: i64 = 0;
             var entry = container.first;
             while (entry) |entry_index| : (length += 1) entry = self.tree.entries.items[entry_index].next;
-            const normalized = length + target.integer;
+            const normalized = length + wanted.integer;
             if (normalized < 0) return null;
             wanted = .{ .integer = normalized };
         }
@@ -86,7 +102,9 @@ pub const Query = struct {
         while (cursor) |entry_index| : (position += 1) {
             const entry = self.tree.entries.items[entry_index];
             cursor = entry.next;
-            const entry_key = if (container.kind == .array) Key{ .integer = position } else self.entryKey(entry) orelse return null;
+            var entry_scratch: ?Decoded = null;
+            defer if (entry_scratch) |decoded| self.allocator.free(decoded.text);
+            const entry_key = if (container.kind == .array) Key{ .integer = position } else try self.plainKey(self.entryKey(entry) orelse return null, &entry_scratch) orelse return null;
             if (!equal(entry_key, wanted)) continue;
             if (selected != null) return null;
             selected = entry.value;
@@ -102,6 +120,134 @@ pub const Query = struct {
 };
 
 pub const NumberKind = enum { integer, float };
+
+/// A decoded string literal: `text` is the full allocation (its capacity is
+/// the literal's content length) and `length` is how many UTF-16 units it uses.
+pub const Decoded = struct {
+    text: []u16,
+    length: usize,
+
+    pub fn slice(self: Decoded) []const u16 {
+        return self.text[0..self.length];
+    }
+};
+
+/// Decodes the contents of one closed GDScript string token into UTF-16 units.
+///
+/// A literal dictionary key is the decoded string value, so `{"a\nb": 1}` and
+/// `{'a\u000ab': 1}` name the same entry. Escape handling mirrors the engine
+/// tokenizer: the common single-character escapes, `\u`/`\U` scalars (4.x only
+/// for `\U`), a Godot 4 escaped line break (which contributes no character) and
+/// Godot 3's `\/`. A raw `r"..."` prefix keeps backslashes literal, except that a
+/// backslash still escapes the quote and itself, as in the engine. Triple-quoted
+/// strings use their own delimiter and keep real line breaks. In Godot 4 a
+/// surrogate pair may be written as two escapes (`\ud83d\ude00`); a lone
+/// surrogate (or any surrogate in Godot 3's UTF-32 strings), `StringName`,
+/// `NodePath` and unknown escapes are rejected instead of being guessed.
+pub fn decodeString(allocator: std.mem.Allocator, source: []const u16, token: lexer.Token, godot3: bool) std.mem.Allocator.Error!?Decoded {
+    if (token.kind != .string or token.end > source.len or token.end < token.start + 2) return null;
+    if (!language.closedString(source, token)) return null;
+    const literal = source[token.start..token.end];
+    const quote = literal[0];
+    const delimiter: usize = if (literal.len >= 3 and literal[1] == quote and literal[2] == quote) 3 else 1;
+    if (literal.len < delimiter * 2) return null;
+    const raw = token.start > 0 and source[token.start - 1] == 'r';
+    // `&"..."` (StringName), `^"..."` (NodePath) and `@"..."` are not plain String keys.
+    const prefix = if (raw) token.start - 2 else token.start - 1;
+    if (token.start > 0 and prefix < source.len and (source[prefix] == '&' or source[prefix] == '^' or source[prefix] == '@')) return null;
+    const decoded = try allocator.alloc(u16, literal.len - delimiter * 2);
+    var keep = false;
+    defer if (!keep) allocator.free(decoded);
+    var cursor = delimiter;
+    var length: usize = 0;
+    // Godot 3 tokenizes triple-quoted strings with a real line break inside
+    // them; Godot 4 keeps every line break of a multiline literal.
+    const multiline = delimiter == 3;
+    while (cursor < literal.len - delimiter) {
+        const unit = literal[cursor];
+        if (unit == 0) return null;
+        if ((unit == '\r' or unit == '\n') and !multiline) return null;
+        cursor += 1;
+        if (unit != '\\' or raw) {
+            decoded[length] = unit;
+            length += 1;
+            if (unit == '\\' and cursor < literal.len - delimiter and (literal[cursor] == quote or literal[cursor] == '\\')) {
+                decoded[length] = literal[cursor];
+                length += 1;
+                cursor += 1;
+            }
+            continue;
+        }
+        if (cursor >= literal.len - delimiter) return null;
+        const escape = literal[cursor];
+        cursor += 1;
+        if (!godot3 and (escape == '\n' or escape == '\r')) {
+            if (escape == '\r') {
+                // A lone escaped carriage return is a degenerate engine case;
+                // only a CR LF pair is a well-defined line continuation.
+                if (cursor >= literal.len - delimiter or literal[cursor] != '\n') return null;
+                cursor += 1;
+            }
+            continue;
+        }
+        switch (escape) {
+            'a' => decoded[length] = 7,
+            'b' => decoded[length] = 8,
+            't' => decoded[length] = 9,
+            'n' => decoded[length] = 10,
+            'v' => decoded[length] = 11,
+            'f' => decoded[length] = 12,
+            'r' => decoded[length] = 13,
+            '\'', '"', '\\' => decoded[length] = escape,
+            '/' => decoded[length] = if (godot3) '/' else return null,
+            'u', 'U' => {
+                if (escape == 'U' and godot3) return null;
+                const width: usize = if (escape == 'U') 6 else 4;
+                if (width > literal.len - delimiter - cursor) return null;
+                var scalar: u32 = 0;
+                for (literal[cursor..][0..width]) |digit| {
+                    if (digit > 127) return null;
+                    scalar = scalar * 16 + (std.fmt.charToDigit(@intCast(digit), 16) catch return null);
+                }
+                cursor += width;
+                if (scalar > 0x10ffff) return null;
+                if (scalar >= 0xd800 and scalar <= 0xdfff) {
+                    // Godot 3 strings are UTF-32, so a surrogate escape stays a
+                    // lone code point that UTF-16 cannot represent faithfully.
+                    // Godot 4 only keeps a surrogate pair written as two escapes.
+                    if (godot3 or scalar > 0xdbff) return null;
+                    const pair = literal[cursor..];
+                    if (pair.len < 6 or pair[0] != '\\' or (pair[1] != 'u' and pair[1] != 'U')) return null;
+                    var trail: u32 = 0;
+                    for (pair[2..6]) |digit| {
+                        if (digit > 127) return null;
+                        trail = trail * 16 + (std.fmt.charToDigit(@intCast(digit), 16) catch return null);
+                    }
+                    if (trail < 0xdc00 or trail > 0xdfff) return null;
+                    cursor += 6;
+                    decoded[length] = @intCast(scalar);
+                    decoded[length + 1] = @intCast(trail);
+                    length += 2;
+                    continue;
+                }
+                if (scalar > 0xffff) {
+                    const supplementary = scalar - 0x10000;
+                    decoded[length] = @intCast(0xd800 + (supplementary >> 10));
+                    decoded[length + 1] = @intCast(0xdc00 + (supplementary & 0x3ff));
+                    length += 2;
+                } else {
+                    decoded[length] = @intCast(scalar);
+                    length += 1;
+                }
+                continue;
+            },
+            else => return null,
+        }
+        length += 1;
+    }
+    keep = true;
+    return .{ .text = decoded, .length = length };
+}
 
 /// Mirrors the numeric literal rules of the Godot 3.x and 4.x tokenizers.
 ///
@@ -255,6 +401,7 @@ fn equal(left: Key, right: Key) bool {
         .integer => |value| value == right.integer,
         .boolean => |value| value == right.boolean,
         .string => |value| std.mem.eql(u16, value, right.string),
+        .string_token => unreachable,
     };
 }
 
@@ -329,8 +476,8 @@ fn expectSelectionFor(comptime input: []const u8, comptime expected: ?[]const u8
     var tree = try receiver.initializer(allocator, source, tokens, 0) orelse return error.TestUnexpectedResult;
     defer tree.deinit();
     const access = tree.nodes.items[tree.root].value.subscript;
-    const contents = Query{ .source = source, .tokens = tokens, .tree = &tree, .godot3 = godot3 };
-    const selected = if (contents.key(access.index)) |target| contents.select(access.base, target) else null;
+    const contents = Query{ .source = source, .tokens = tokens, .tree = &tree, .godot3 = godot3, .allocator = allocator };
+    const selected = if (contents.key(access.index)) |target| try contents.select(access.base, target) else null;
     if (expected == null) return std.testing.expect(selected == null);
     const node = tree.nodes.items[selected orelse return error.TestUnexpectedResult];
     try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral(expected.?), source[tokens[node.start].start..tokens[node.end - 1].end]);
@@ -355,16 +502,33 @@ test "literal selection preserves heterogeneous array positions and bounded cons
         .{ "{-2: 10, true: 20, false: 30}[-2]", "10" },
         .{ "{1: 10, true: 20}[true]", "20" },
         .{ "{false: 30}[false]", "30" },
+        .{ "{'na\\nme': 10}['na\\nme']", "10" },
+        .{ "{'na\\nme': 10}['na\\u000ame']", "10" },
+        .{ "{'''na\nme''': 10}['na\\nme']", "10" },
+        .{ "{'\\u0001': 10}['\\u0001']", "10" },
+        .{ "{'\\ud83d\\ude00': 10}['😀']", "10" },
+        .{ "{r'na\\nme': 10}[r'na\\nme']", "10" },
     }) |case| try expectSelection(case[0], case[1]);
 }
 
 test "literal selection leaves missing dynamic ambiguous and unsupported keys unresolved" {
     inline for (.{
-        "[][0]",           "{}['missing']",                 "[10][-2]",                       "[10][1]",                   "[10][true]",
-        "[10][index]",     "[10][1.0]",                     "[10][0 + 1]",                    "[10][9223372036854775808]", "{'name': 1, key: 2}['name']",
-        "[10][1 / 0]",     "[10][9223372036854775807 + 1]", "{'name': 1, 'name': 2}['name']", "{'na\\nme': 1}['na\\nme']", "{'''name''': 1}['name']",
-        "{null: 1}[null]",
+        "[][0]",                 "{}['missing']",                 "[10][-2]",                       "[10][1]",                                 "[10][true]",
+        "[10][index]",           "[10][1.0]",                     "[10][0 + 1]",                    "[10][9223372036854775808]",               "{'name': 1, key: 2}['name']",
+        "[10][1 / 0]",           "[10][9223372036854775807 + 1]", "{'name': 1, 'name': 2}['name']", "{null: 1}[null]",                         "{r'na\\nme': 1}['na\\nme']",
+        "{'a\\qb': 1}['a\\qb']", "{'a\\u00': 1}['a\\u00']",       "{'\\ud83d': 1}['\\ud83d']",      "{'\\ud83d\\ud83d': 1}['\\ud83d\\ud83d']",
     }) |input| try expectSelection(input, null);
+}
+
+test "string keys follow each Godot generation's escape rules" {
+    try expectSelectionFor("{'a\\/b': 1}['a/b']", "1", true);
+    try expectSelectionFor("{'a\\/b': 1}['a/b']", null, false);
+    try expectSelectionFor("{'a\\U0001F600': 1}['a\\U0001F600']", null, true);
+    try expectSelectionFor("{'a\\U0001F600': 1}['a\\U0001F600']", "1", false);
+    try expectSelectionFor("{'\\ud83d\\ude00': 1}['😀']", null, true);
+    try expectSelectionFor("{'line\\\ncontinued': 1}['linecontinued']", "1", false);
+    try expectSelectionFor("{'line\\\ncontinued': 1}['linecontinued']", null, true);
+    try expectSelectionFor("{'''line\ncontinued''': 1}['line\\ncontinued']", "1", true);
 }
 
 test "container keys follow each Godot generation's integer prefix casing" {
