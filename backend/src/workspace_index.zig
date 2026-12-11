@@ -2629,7 +2629,7 @@ test "casts constructors utility returns and literal types share the selected ge
                 "\tPoolVector2Array().size()\n\tPackedVector2Array().size()\n" ++
                 "\tstr(value).length()\n\tvar converted := str(value)\n\tconverted.length()\n\tprint(value).show()\n" ++
                 "\t\"text\".length()\n\tvar literal := \"emoji 😀\"\n\tliteral.length()\n" ++
-                "\t(42).probe\n\t(0xFF_FF).probe\n\t(0b10_10).probe\n\t(1.25e2).probe\n\t(true).probe\n" ++
+                "\t(42).probe\n\t(0xFF_FF).probe\n\t(0b10_10).probe\n\t(1.25e2).probe\n\t(1E+3).probe\n\t(true).probe\n" ++
                 "\t(1invalid).probe\n\t(1__2).probe\n\t(1.2.3).probe\n\t(null).probe\n\t(0b12).probe\n" ++
                 "\tvar unfinished := \"missing\n\tunfinished.length()\n\t(^\"Node\").length()\n" ++
                 "\t(^\"Node\").get_name_count()\n\tvar prefixed := &\"name\"\n\tprefixed.length()\n" ++
@@ -2646,7 +2646,7 @@ test "casts constructors utility returns and literal types share the selected ge
             .{ "literal.length", "String" },           .{ "Dictionary().size", "Dictionary" },
             .{ "(42).probe", "int" },                  .{ "(0xFF_FF).probe", "int" },
             .{ "(0b10_10).probe", "int" },             .{ "(1.25e2).probe", "float" },
-            .{ "(true).probe", "bool" },
+            .{ "(1E+3).probe", "float" },              .{ "(true).probe", "bool" },
         }) |case| {
             errdefer std.debug.print("cast case: {s}, godot3={}\n", .{ case[0], godot3 });
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, case[1], true);
