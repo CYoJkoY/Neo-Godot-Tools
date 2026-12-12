@@ -4668,6 +4668,10 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "func attach(child):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
             .{ "\tattach(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "func attach(child):\n\tadd_child(child)\n", false },
             .{ "\tattach(compute())\n\t$Helper.marker\n", "func attach(child):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", false },
+            // An inline construction is also accepted directly by `add_child`
+            // but it has no name of its own, so the attachment stays unproven.
+            .{ "\tadd_child(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "", false },
+            .{ "\tadd_child.call_deferred(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "", false },
         }) |case| {
             const expected = case[2];
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++

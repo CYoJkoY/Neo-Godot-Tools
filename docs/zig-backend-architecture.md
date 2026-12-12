@@ -1397,8 +1397,11 @@ function-local constant declared at the function body indent before the use, is 
 in the same file and is never reassigned. A constant from another function, one declared inside a
 branch or loop body (whose suite may not run), a constant declared later and any reassigned name stay
 unproven, as do variable values, escaped strings and other runtime-computed paths. The method name
-must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
-computed argument or any other deferred method stays unproven.
+must be a quoted `add_child` literal and the child a plain local node or a provable inline
+construction; a computed method name, a computed argument or any other deferred method stays
+unproven. An inline construction (`add_child(preload("res://widget.gd").new())`) is proven like a
+`var` initializer, but it has no name of its own: unless the script named it first, the attachment
+does not produce a path and the call stays unproven.
 Godot 4's `add_child.call_deferred(child)` and
 `$Panel.add_child.call_deferred(child, <literal bool>)` method forms are equivalent and follow the
 same conservative argument rules; computed flags and non-`add_child` methods remain unproven.
