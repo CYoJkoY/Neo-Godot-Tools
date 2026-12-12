@@ -573,6 +573,14 @@ const Walk = struct {
     fn defaultValue(self: *Walk, input: Input, bounds: receiver.Bounds, depth: usize) std.mem.Allocator.Error!?Expression {
         const default = defaultExpression(input, bounds) orelse return null;
         if (default.end == default.start + 1 and input.is(default.start, "null")) return null;
+        // A class constant default such as `const WIDGET = preload(...).new()`
+        // is a constant expression too: evaluate the construction at its
+        // declaration instead of the bare name.
+        if (default.end == default.start + 1 and input.tokens[default.start].kind == .identifier) {
+            if (try self.constantConstruction(input, default.start, depth)) |constant| {
+                return self.construction(constant.start, constant.end, depth + 1);
+            }
+        }
         const saved = self.input;
         // A default may itself call a factory, which appends its own
         // bindings. Keep a copy of the live bindings and restore them
@@ -589,6 +597,42 @@ const Walk = struct {
         // must not see the caller's parameter bindings.
         self.parameters.clearRetainingCapacity();
         return self.construction(default.start, default.end, depth + 1);
+    }
+
+    /// Bounds of a class-level `const NAME = <value>` declared before `index`
+    /// in the same file and never reassigned. Function-local constants and
+    /// constants declared later do not carry across scopes.
+    fn constantConstruction(self: *Walk, input: Input, index: usize, depth: usize) std.mem.Allocator.Error!?receiver.Bounds {
+        const tokens = input.tokens;
+        if (depth >= self.token_budget) return null;
+        if (tokens[index].kind != .identifier) return null;
+        const name = input.text(index);
+        const saved = self.input;
+        self.input = input;
+        defer self.input = saved;
+        for (tokens, 0..) |_, declaration| {
+            if (declaration >= index) break;
+            if (!input.is(declaration, "const")) continue;
+            if (declaration + 1 >= tokens.len or !std.mem.eql(u16, input.text(declaration + 1), name)) continue;
+            if (!self.classLevel(declaration)) return null;
+            const end = self.lineEnd(declaration);
+            var value_start = declaration + 2;
+            if (value_start < end and input.is(value_start, ":")) {
+                value_start += 1;
+                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+                value_start += 1;
+            }
+            if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
+            // Any later assignment to the name would make the value dynamic.
+            for (tokens[value_start + 1 ..], value_start + 1..) |_, assignment| {
+                if (!std.mem.eql(u16, input.text(assignment), name)) continue;
+                if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
+                if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
+                    input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return null;
+            }
+            return .{ .start = value_start + 1, .end = end };
+        }
+        return null;
     }
 
     /// One argument collected by a rest parameter. The rest value is an array,
