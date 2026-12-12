@@ -4158,6 +4158,58 @@ test "Godot 3 dynamic parents accept unique segments only inside path strings" {
     }
 }
 
+test "match suites follow only provable branches" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            // The wildcard is the only pattern, so it always matches.
+            .{ "match value:\n\t\t_:\n\t\t\tadd_child(child)\n", "Label" },
+            // Both Godot 3 and 4 bind `var name` like `_`.
+            .{ "match value:\n\t\tvar other:\n\t\t\tadd_child(child)\n", "Label" },
+            // A guarded wildcard is decided only when the guard is literal.
+            .{ "match value:\n\t\t_ when false:\n\t\t\tadd_child(child)\n", "Node" },
+            .{ "match value:\n\t\t_ when true:\n\t\t\tadd_child(child)\n", "Label" },
+            // An undecidable guard may not run, even on a wildcard.
+            .{ "match value:\n\t\t_ when flag:\n\t\t\tadd_child(child)\n", "Node" },
+            // A non-wildcard pattern may not match.
+            .{ "match value:\n\t\t1:\n\t\t\tadd_child(child)\n", "Node" },
+            // A wildcard inside a compound pattern is not a catch-all.
+            .{ "match value:\n\t\t[_, other]:\n\t\t\tadd_child(child)\n", "Node" },
+            // A later wildcard is not trusted while an earlier pattern may match.
+            .{ "match value:\n\t\t1:\n\t\t\tpass\n\t\t_:\n\t\t\tadd_child(child)\n", "Node" },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(value, flag):\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
+                "\tget_node(\"Maybe\").");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const context = try store.nativeContext(root ++ "/caller.gd", source.len, catalog.value);
+            try std.testing.expect(context.member);
+            try std.testing.expectEqualStrings(case[1], context.owner orelse return error.TestUnexpectedResult);
+        }
+        // A query inside an undecidable pattern keeps the baseline behavior:
+        // the attachment made inside that pattern is followed.
+        const inside = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(value, flag):\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n" ++
+            "\tmatch value:\n\t\t_: when flag:\n\t\t\tadd_child(child)\n\t\t\t$Maybe.");
+        try store.put(store.revision + 1, root ++ "/caller.gd", inside);
+        const context = try store.nativeContext(root ++ "/caller.gd", inside.len, catalog.value);
+        try std.testing.expect(context.member);
+        try std.testing.expectEqualStrings("Label", context.owner orelse return error.TestUnexpectedResult);
+    }
+}
+
 test "dynamic scene constructors accept arguments without evaluating them" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;

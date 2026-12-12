@@ -1344,6 +1344,11 @@ attachment exists whenever the query line is reached. Dot segments in a dynamic 
 (`panel.add_child(child)` under `get_node("./Panel")` or `Panel/../Panel`) are normalized against the
 querying script's origin before the attached node is joined, so they resolve even when the named
 parent is a dynamically attached node rather than a static one.
+Indented `match` suites share the same chain state: each pattern header is a branch, `_` and `var name`
+are catch-alls, and a `when` guard is decided only when it is a literal (`_ when true` is exhaustive,
+`_ when flag` is not). A wildcard inside a compound pattern such as `[_, name]` is not a catch-all, and
+a later wildcard is not trusted while an earlier pattern may still match. Godot 4's inline match
+suites (`match x: 1: ...`) and Godot 3 match-level `continue` remain unsupported.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
 Godot 4 and `.instance()` in Godot 3 resolve the preloaded scene's root node, so its native type and
 attached script become the dynamic node's type. A static literal
