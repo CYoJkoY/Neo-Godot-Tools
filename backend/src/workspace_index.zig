@@ -3535,6 +3535,10 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tif result:\n\t\treturn result\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tresult.queue_free()\n\treturn result\n", .expected = false },
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = marker):\n\treturn node\n", .expected = false },
+            // A default that calls another factory must not discard the
+            // enclosing factory's parameter bindings.
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc wrapper(node: Node = inner()) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc helper(child: Node = inner()) -> Node:\n\treturn child\nfunc wrapper(node) -> Node:\n\tvar made = helper()\n\treturn node\n", .expected = true },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++
                 "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++ case.helper);
@@ -3949,6 +3953,14 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n\tparent.add_child(child)\n", false },
             .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tvar parent = $Missing\n\tadd_child(child)\n", false },
             .{ "\tvar local_parent = $Panel\n\tattach_to(local_parent, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
+            // Omitted trailing parameters follow the factory rules: a
+            // provable default is bound, a null or unprovable default binds
+            // nothing, and a parameter without a default stays unproven.
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, parent: Node = null):\n\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, parent: Node = missing):\n\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, parent):\n\tadd_child(child)\n", false },
+            .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = preload(\"res://widget.gd\").new()):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
+            .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = null):\n\tadd_child(child)\n", false },
         }) |case| {
             const expected = case[2];
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++

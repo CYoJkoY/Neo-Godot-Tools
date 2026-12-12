@@ -1382,8 +1382,13 @@ owner-relative or otherwise unprovable graph changes do not produce concrete dyn
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
 An attachment helper such as `func attach(child): add_child(child)` follows the same parameter rules:
-each argument must be a plain local node in the caller, it is bound to the parameter as a local of the
-helper body, and the helper's `add_child` then attaches it. A helper declared in an inherited script is
+each supplied argument must be a plain local node, a literal `null` or a literal node path in the
+caller, it is bound to the parameter as a local of the helper body, and the helper's `add_child` then
+attaches it. Omitted trailing parameters use their declared defaults exactly like factories: a
+provable construction default is bound as a new local, a literal `null` or an unprovable default
+binds nothing, and a parameter without a default leaves the helper unproven. A default evaluated
+while an enclosing factory is active restores that factory's parameter bindings afterwards. A helper
+declared in an inherited script is
 followed across files; method lookup returns the most derived declaration, so a subclass override is
 what gets walked, and a helper outside the queried file's project tree is ignored. Recursive helpers
 stop at the ancestor cycle check, which is keyed by `(file, function)` across scripts, and leave the
