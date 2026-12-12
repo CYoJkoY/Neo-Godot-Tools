@@ -1350,13 +1350,16 @@ Member initializers are walked as if they ran before every method, so a member i
 `preload(...).new()` or `.instantiate()` can be renamed and attached in any method; a member
 initializer that cannot be modeled is rolled back without leaving calls or attachments behind.
 The parent of `add_child` may also be a literal expression written directly in the statement:
-`$Panel.add_child(child)`, `get_node("Panel").add_child(child)`, `self.get_node("Panel").add_child(child)`
+`$Panel.add_child(child)`, `get_node("Panel").add_child(child)`,
+`get_node("Panel/" + "Nested").add_child(child)`, `self.get_node("Panel").add_child(child)`
 and Godot 4's `%Unique.add_child(child)` attach to that path when the whole statement is the call.
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
 flag; a dynamic boolean, a third argument or the `internal` flag is not modeled, since an internal
 child is hidden from path lookup.
 `call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>)` attach
-the same way, including through a literal parent such as `$Panel.call_deferred(...)`. The method name
+the same way, including through a literal parent such as `$Panel.call_deferred(...)`. A `get_node` or
+`get_node_or_null` argument formed by adding plain, unescaped string literals is folded to its static
+path; variable values, escaped strings and other runtime-computed paths remain unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
 computed argument or any other deferred method stays unproven.
 Godot 4's `add_child.call_deferred(child)` and

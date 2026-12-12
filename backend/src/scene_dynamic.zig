@@ -293,10 +293,25 @@ const Walk = struct {
         const input = self.input;
         const tokens = input.tokens;
         if (begin >= end) return null;
-        if ((input.is(begin, "get_node") or input.is(begin, "get_node_or_null")) and end == begin + 4 and
-            input.is(begin + 1, "(") and tokens[begin + 2].kind == .string and input.is(begin + 3, ")"))
+        if ((input.is(begin, "get_node") or input.is(begin, "get_node_or_null")) and end >= begin + 4 and
+            input.is(begin + 1, "(") and input.is(end - 1, ")"))
         {
-            return quotedPath(input.text(begin + 2));
+            const first = begin + 2;
+            const limit = end - 1;
+            if (first >= limit or tokens[first].kind != .string) return null;
+            var path: std.ArrayList(u16) = .empty;
+            defer path.deinit(self.allocator);
+            var cursor = first;
+            while (cursor < limit) {
+                if (tokens[cursor].kind != .string) return null;
+                const segment = quotedPath(input.text(cursor)) orelse return null;
+                try path.appendSlice(self.allocator, segment);
+                cursor += 1;
+                if (cursor == limit) break;
+                if (!input.is(cursor, "+") or cursor + 1 >= limit) return null;
+                cursor += 1;
+            }
+            return try self.allocator.dupe(u16, path.items);
         }
         if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
         var tree = try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
