@@ -1540,9 +1540,12 @@ also fold `+`, `-`, `*`, `/`, `%`, `&`, `|` and `^`, and unary `~`, over those l
 operands, so `[10, 20][0 + 1]`, `[10, 20][~(-2)]` and `{3 & 1: value}[0 | 1]` select their entries.
 Overflow, division by zero and the minimum signed integer divided or reduced modulo `-1` stay
 unresolved instead of crashing the sidecar. These keys preserve cross-file definitions and completion
-ownership, with links invalidated on edits or removal. Simple quoted
-strings preserve UTF-16, but escaped, prefixed and multiline
-keys and dynamic indices remain unresolved. A dictionary with an unknown key or
+ownership, with links invalidated on edits or removal. Quoted string keys are
+decoded with the engine tokenizer's escape rules (`\n`, `\t`, `\u`/`\U`
+scalars, Godot 3's `\/`, Godot 4 raw `r"..."` strings, line continuations and
+triple-quoted multiline literals) and preserve UTF-16, so `{'na\nme': 1}['na\u000ame']`
+selects its entry. `StringName`, `NodePath`, unknown escapes, lone surrogates and
+dynamic indices remain unresolved. A dictionary with an unknown key or
 duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
 expression, while recursion is bounded to 64 steps. Selection follows initializers without tracking later
 container mutation or arbitrary assignments. Distinct literal origins in return branches do not
