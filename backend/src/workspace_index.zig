@@ -1180,7 +1180,12 @@ pub const Store = struct {
 
     fn analyzeDynamicScene(self: *Store, allocator: Allocator, file: *const File, offset: usize) Allocator.Error!scene_dynamic.Analysis {
         const scope = DynamicSceneScope{ .store = self, .root = self.root_uri orelse "", .allocator = allocator };
-        const files = scene_dynamic.FileSet{ .context = &scope, .get = DynamicSceneScope.files, .budget = @max(self.source_units, 1) };
+        const files = scene_dynamic.FileSet{
+            .context = &scope,
+            .get = DynamicSceneScope.files,
+            .budget = @max(self.source_units, 1),
+            .godot3 = self.godot3,
+        };
         return scene_dynamic.analyze(allocator, file.id, file.document.source, file.snapshot.tokens, offset, .{ .context = &scope, .files = files, .find = DynamicSceneScope.helper });
     }
 
@@ -1267,7 +1272,7 @@ pub const Store = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            const absolute = (try dynamicScenePath(allocator, graph, origin, path, self.godot3)) orelse return null;
+            const absolute = (try dynamicScenePath(allocator, graph, origin, path)) orelse return null;
             if (graph.contains(absolute)) return null;
             const initializer = node.initializer orelse return null;
             const value = (try self.dynamicSceneConstructor(self.fileFor(initializer.file) orelse return null, initializer.bounds, catalog)) orelse return null;
@@ -1313,8 +1318,7 @@ pub const Store = struct {
     /// Resolves the parent part of a dynamically added node path so that
     /// aliases such as `$Child`, `%Unique` or `$"../Inherited"` are expanded
     /// against the scene before the new node name is appended.
-    fn dynamicScenePath(allocator: Allocator, graph: SceneNodes, origin: SceneOrigin, path: []const u8, godot3: bool) Allocator.Error!?[]const u8 {
-        if (godot3 and std.mem.indexOfScalar(u8, path, '%') != null) return null;
+    fn dynamicScenePath(allocator: Allocator, graph: SceneNodes, origin: SceneOrigin, path: []const u8) Allocator.Error!?[]const u8 {
         if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| {
             // A path such as `$Child/NewNode` expands its parent against the
             // scene. When the parent cannot be followed statically, the path is
@@ -3704,6 +3708,37 @@ test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
             const context = try store.nativeContext(root ++ "/caller.gd", source.len, catalog.value);
             try std.testing.expect(context.member);
             try std.testing.expectEqualStrings("Node", context.owner orelse return error.TestUnexpectedResult);
+        }
+    }
+}
+
+test "Godot 3 dynamic parents accept unique segments only inside path strings" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Unique\" type=\"Control\" parent=\".\"]\nunique_name_in_owner = true\n");
+        inline for (.{
+            .{ "\tget_node(\"%Unique\").add_child(child)\n\t$Unique/Made.marker\n", true },
+            .{ "\t$\"%Unique\".add_child(child)\n\t$Unique/Made.marker\n", true },
+            .{ "\t%Unique.add_child(child)\n\t$Unique/Made.marker\n", !godot3 },
+        }) |case| {
+            const expected = case[1];
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[0]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(expected, result.resolved);
         }
     }
 }
