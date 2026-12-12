@@ -74,7 +74,7 @@ fn sceneFileUri(allocator: Allocator, root: []const u8, scene_uri: []const u8, r
 }
 
 fn makeSceneNode(allocator: Allocator, root: []const u8, scene_uri: []const u8, node: scene_metadata.Node) Allocator.Error!SceneNode {
-    return .{
+    var result: SceneNode = .{
         .script_uri = if (node.embedded_id) |id| try embeddedUri(allocator, scene_uri, id) else try sceneFileUri(allocator, root, scene_uri, node.script),
         .script_uid = if (node.script_uid orelse node.script) |path| resource_uid.parse(path) else null,
         .native_type = if (node.native_type) |name| try allocator.dupe(u8, name) else null,
@@ -82,9 +82,17 @@ fn makeSceneNode(allocator: Allocator, root: []const u8, scene_uri: []const u8, 
         .base_uri = try sceneFileUri(allocator, root, scene_uri, node.base),
         .base_uid = if (node.base_uid orelse node.base) |path| resource_uid.parse(path) else null,
         .overrides_script = node.overrides_script,
-        .owner = if (node.parent == null) null else if (node.owner) |owner| try allocator.dupe(u8, if (std.mem.eql(u8, owner, ".")) "" else owner) else null,
+        .owner = null,
         .unique_in_owner = node.unique_in_owner,
     };
+    if (node.parent != null) if (node.owner) |owner| {
+        if (try normalizeScenePath(allocator, owner)) |normalized| {
+            result.owner = normalized;
+        } else {
+            result.unique_in_owner = false;
+        }
+    };
+    return result;
 }
 
 fn embeddedUri(allocator: Allocator, scene_uri: []const u8, id: []const u8) Allocator.Error![]const u8 {
@@ -106,6 +114,25 @@ fn simpleScenePath(path: []const u8) bool {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
     }
     return true;
+}
+
+fn normalizeScenePath(allocator: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    if (path.len == 0 or std.mem.indexOfAny(u8, path, ":%\\\x00\r\n") != null) return null;
+    var segments: std.ArrayList([]const u8) = .empty;
+    defer segments.deinit(allocator);
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0) return null;
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (segments.items.len == 0) return null;
+            _ = segments.pop();
+            continue;
+        }
+        try segments.append(allocator, part);
+    }
+    if (segments.items.len == 0) return "";
+    return try std.mem.join(allocator, "/", segments.items);
 }
 
 const ResourceLiteral = struct { type_name: []const u8, script: ?Key = null };
@@ -259,11 +286,9 @@ pub const Store = struct {
         }
         for (metadata.nodes) |node| {
             const name = node.name.?;
-            const parent = node.parent.?;
             if (!simpleScenePath(name) or std.mem.indexOfScalar(u8, name, '/') != null) continue;
-            const root_child = std.mem.eql(u8, parent, ".");
-            if (!root_child and !simpleScenePath(parent)) continue;
-            const path = if (root_child) try retained.dupe(u8, name) else try retained.print("{s}/{s}", .{ parent, name });
+            const parent = (try normalizeScenePath(retained, node.parent.?)) orelse continue;
+            const path = if (parent.len == 0) try retained.dupe(u8, name) else try retained.print("{s}/{s}", .{ parent, name });
             const slot = try target.nodes.getOrPut(retained, path);
             slot.value_ptr.* = if (slot.found_existing) null else try makeSceneNode(retained, root, uri, node);
         }
@@ -3299,6 +3324,47 @@ test "internal scene replacement retains shared scripts and removes stale subtre
         store.removeScene(scene_uri);
         try std.testing.expect(!store.files.contains(script_uri));
         try std.testing.expectEqual(@as(u32, 0), store.scenes.count());
+    }
+}
+
+test "static scene parent paths accept dot segments and reject root escapes" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const widget_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/main.tscn";
+    const source = try std.unicode.utf8ToUtf16LeAlloc(
+        allocator,
+        "extends Control\nvar Widget: int\nfunc inspect():\n\t$Sibling.marker\n\t$Sub/Nested.marker\n\t$Escaped.marker\n",
+    );
+    defer allocator.free(source);
+    inline for (.{ true, false }) |godot3| {
+        const id = if (godot3) "1" else "\"1_caller\"";
+        const widget_id = if (godot3) "2" else "\"2_widget\"";
+        const format = if (godot3) "2" else "3";
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, source);
+        try store.put(2, widget_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(scene_uri, "[gd_scene format=" ++ format ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=" ++ id ++ "]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=" ++ widget_id ++ "]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(" ++ id ++ ")\n" ++
+            "[node name=\"Sub\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Sibling\" type=\"Label\" parent=\"Sub/..\"]\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Nested\" type=\"Label\" parent=\"./Sub\"]\nscript = ExtResource(" ++ widget_id ++ ")\n" ++
+            "[node name=\"Escaped\" type=\"Label\" parent=\"../\"]\nscript = ExtResource(" ++ widget_id ++ ")\n");
+        const member = std.unicode.utf8ToUtf16LeStringLiteral(".marker");
+        const expected = [_]bool{ true, true, false };
+        var cursor: usize = 0;
+        for (expected) |resolves| {
+            const offset = std.mem.indexOfPos(u16, source, cursor, member) orelse return error.TestUnexpectedResult;
+            cursor = offset + member.len;
+            const result = try store.query(2, caller_uri, offset + 1, true, true);
+            try std.testing.expectEqual(resolves, result.resolved);
+        }
     }
 }
 
