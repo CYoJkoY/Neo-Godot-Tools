@@ -1566,10 +1566,12 @@ pub const Store = struct {
         return try path.toOwnedSlice(self.allocator);
     }
 
-    /// Resolves an identifier used as a path segment to a class-level
-    /// `const NAME = <string expression>` declared before the use in the same
-    /// file. A constant declared in a function scope, declared later, or
-    /// reassigned anywhere in the file stays unproven.
+    /// Resolves an identifier used as a path segment to a same-file
+    /// `const NAME = <string expression>` declared before the use. A class
+    /// constant or a function-local constant at the function body indent is
+    /// followed; a constant from another function or suite does not carry
+    /// across scopes. A declaration after the use or a reassigned name stays
+    /// unproven.
     fn constantStringPath(self: *Store, file: *const File, index: usize, depth: usize) Allocator.Error!?[]const u16 {
         if (depth >= self.resolutionDepth()) return null;
         const tokens = file.snapshot.tokens;
@@ -1579,9 +1581,8 @@ pub const Store = struct {
             if (declaration >= index) break;
             if (!is(file, declaration, "const") or declaration + 1 >= tokens.len) continue;
             if (!std.mem.eql(u16, text(file, declaration + 1), name)) continue;
-            if (!classLevel(file, declaration)) return null;
-            var end = declaration + 2;
-            while (end < tokens.len and tokens[end].kind != .newline and tokens[end].kind != .eof) : (end += 1) {}
+            if (!visibleConstant(file, declaration, index)) return null;
+            const end = lineEnd(file, declaration);
             var value_start = declaration + 2;
             if (value_start < end and is(file, value_start, ":")) {
                 value_start += 1;
@@ -1589,15 +1590,62 @@ pub const Store = struct {
                 value_start += 1;
             }
             if (value_start + 1 >= end or !is(file, value_start, "=")) return null;
-            for (value_start + 1..tokens.len) |assignment| {
-                if (!std.mem.eql(u16, text(file, assignment), name)) continue;
-                if (assignment + 1 < tokens.len and is(file, assignment + 1, ".")) continue;
-                if (assignment + 1 < tokens.len and (is(file, assignment + 1, "=") or is(file, assignment + 1, "+=") or
-                    is(file, assignment + 1, "-=") or is(file, assignment + 1, "*=") or is(file, assignment + 1, "/="))) return null;
-            }
+            if (reassigned(file, name, value_start + 1)) return null;
             return self.staticPathExpression(file, value_start + 1, end, depth);
         }
         return null;
+    }
+
+    fn lineEnd(file: *const File, index: usize) usize {
+        const tokens = file.snapshot.tokens;
+        var end = index;
+        while (end < tokens.len and tokens[end].kind != .newline and tokens[end].kind != .eof) : (end += 1) {}
+        return end;
+    }
+
+    /// True when a `const` declaration is visible at `index`: either a class
+    /// constant, or a local constant declared at the function body indent
+    /// before the use. A constant declared inside a branch or loop body stays
+    /// out of scope because its suite may not run; locals of another function
+    /// do not carry across either.
+    fn visibleConstant(file: *const File, declaration: usize, index: usize) bool {
+        if (classLevel(file, declaration)) return true;
+        const tokens = file.snapshot.tokens;
+        var function: ?usize = null;
+        for (tokens, 0..) |_, cursor| {
+            if (cursor >= index) break;
+            if (!is(file, cursor, "func")) continue;
+            if (tokens[cursor].indent < tokens[index].indent) function = cursor;
+        }
+        const header = function orelse return false;
+        if (declaration <= header) return false;
+        // The function body indent is the first line deeper than the header,
+        // which may be the declaration itself when it opens the body.
+        var body_indent: ?usize = null;
+        for (tokens[header + 1 .. declaration + 1]) |token| {
+            if (token.kind == .newline or token.kind == .eof) continue;
+            if (token.indent <= tokens[header].indent) continue;
+            body_indent = token.indent;
+            break;
+        }
+        const indent = body_indent orelse return false;
+        return tokens[declaration].indent == indent and tokens[index].indent >= indent;
+    }
+
+    /// True when `name` is assigned again after `from`, which makes a folded
+    /// constant value dynamic. A read is not a reassignment: only an operator
+    /// directly after the name changes it, and a dot after it is a member
+    /// access.
+    fn reassigned(file: *const File, name: []const u16, from: usize) bool {
+        const tokens = file.snapshot.tokens;
+        for (tokens[from..], from..) |_, assignment| {
+            if (!std.mem.eql(u16, text(file, assignment), name)) continue;
+            if (assignment + 1 < tokens.len and is(file, assignment + 1, ".")) continue;
+            if (assignment + 1 >= tokens.len) continue;
+            if (is(file, assignment + 1, "=") or is(file, assignment + 1, "+=") or is(file, assignment + 1, "-=") or
+                is(file, assignment + 1, "*=") or is(file, assignment + 1, "/=")) return true;
+        }
+        return false;
     }
 
     /// True when the token sits at the class body rather than inside a
@@ -3993,6 +4041,50 @@ test "class-level constants fold into static scene paths" {
             try store.put(store.revision + 1, root ++ "/caller.gd", source);
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "direct get_node queries fold constants with the same scope rules" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(2)\n");
+        inline for (.{
+            // A literal path resolves in both generations.
+            .{ "", "\tget_node(\"Panel/Marker\").marker\n", true },
+            // A class-level constant folds into a direct `get_node` argument.
+            .{ "const BASE = \"Panel/Marker\"\n", "\tget_node(BASE).marker\n", true },
+            // A function-local constant declared before the use folds too.
+            .{ "", "\tconst LOCAL = \"Panel/Marker\"\n\tget_node(LOCAL).marker\n", true },
+            // It does not leak into another function.
+            .{ "func other():\n\tconst OUTER = \"Panel/Marker\"\n", "\tget_node(OUTER).marker\n", false },
+            // A constant declared inside a branch may not run.
+            .{ "", "\tif flag:\n\t\tconst LOCAL = \"Panel/Marker\"\n\tget_node(LOCAL).marker\n", false },
+            // A reassigned constant is dynamic.
+            .{ "", "\tconst LOCAL = \"Panel/Marker\"\n\tLOCAL = other\n\tget_node(LOCAL).marker\n", false },
+            // A constant declared after the use is not visible.
+            .{ "", "\tget_node(AFTER).marker\n\tconst AFTER = \"Panel/Marker\"\n", false },
+            // A non-constant value stays unproven.
+            .{ "var BASE = \"Panel/Marker\"\n", "\tget_node(BASE).marker\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++ case[1]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            if (case[2] != result.resolved) std.debug.print("direct godot3={} expected={} got={} case={s}\n", .{ godot3, case[2], result.resolved, case[1] });
             try std.testing.expectEqual(case[2], result.resolved);
         }
     }

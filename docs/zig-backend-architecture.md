@@ -1300,7 +1300,13 @@ Scene inheritance follows a resolution budget that grows with the indexed source
 
 For scripts attached at one or more indexed scene locations, a node-path query must resolve consistently at every attachment before the workspace returns a semantic owner. The workspace resolves relative descendants in
 `$Panel/Label`, `$"Named Node"`, `get_node("Panel/Label")` and `self.get_node_or_null("Panel/Label")`.
-Literal `get_node` arguments also accept `.`, `..` parent traversal and the selected profile's `NodePath` prefix.
+`get_node` and `get_node_or_null` arguments also accept `.`, `..` parent traversal and the selected
+profile's `NodePath` prefix. An argument formed by adding plain, unescaped string literals and
+`const NAME = <string expression>` constants is folded to its static path: a class constant, or a
+function-local constant declared at the function body indent before the use, is followed when it is in
+the same file and is never reassigned. A constant from another function, one declared inside a branch
+or loop body (whose suite may not run), a constant declared later and any reassigned name stay
+unproven, as do variable values, escaped strings and other runtime-computed paths.
 Godot 4 resolves the bare `%UniqueName` shorthand against unique nodes in the current owner scope.
 Both profiles resolve a `%UniqueName` segment inside a NodePath string (`get_node("%Unique")`, `$"%Unique"`),
 matching Godot 3.6's unique-name lookup in `Node.get_node_or_null` as well as Godot 4's.
