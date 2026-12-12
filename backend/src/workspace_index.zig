@@ -1531,22 +1531,40 @@ pub const Store = struct {
         return path;
     }
 
+    fn staticScenePath(self: *Store, file: *const File, start: usize, end: usize) Allocator.Error!?[]const u16 {
+        const tokens = file.snapshot.tokens;
+        if (start >= end) return null;
+        var path: std.ArrayList(u16) = .empty;
+        defer path.deinit(self.allocator);
+        var cursor = start;
+        while (cursor < end) {
+            if (tokens[cursor].kind != .string) return null;
+            const segment = quotedScenePath(text(file, cursor)) orelse return null;
+            try path.appendSlice(self.allocator, segment);
+            cursor += 1;
+            if (cursor == end) break;
+            if (!is(file, cursor, "+") or cursor + 1 >= end) return null;
+            cursor += 1;
+        }
+        return try self.allocator.dupe(u16, path.items);
+    }
+
     fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) !?Value {
         if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
         var argument = name + 2;
         const tokens = file.snapshot.tokens;
         const argument_start = argument;
-        if (end == argument + 3) {
+        if (argument < end and is(file, argument, if (self.godot3) "@" else "^") and argument + 1 < end) {
             if (!is(file, argument, if (self.godot3) "@" else "^") or tokens[argument].end != tokens[argument + 1].start) return null;
             argument += 1;
         }
-        if (end != argument + 2 or tokens[argument].kind != .string) return null;
+        if (end < argument + 2 or !is(file, name + 1, "(") or !is(file, end - 1, ")")) return null;
         const source = file.document.source;
-        if (!is(file, name + 1, "(") or !is(file, end - 1, ")")) return null;
         for (source[tokens[name + 1].end..tokens[argument_start].start]) |unit| if (unit != ' ' and unit != '\t') return null;
-        for (source[tokens[argument].end..tokens[end - 1].start]) |unit| if (unit != ' ' and unit != '\t') return null;
-        const literal = text(file, argument);
-        const value = (try self.scenePathValue(file, tokens[name].start, quotedScenePath(literal) orelse return null, api)) orelse return null;
+        for (source[tokens[end - 2].end..tokens[end - 1].start]) |unit| if (unit != ' ' and unit != '\t') return null;
+        const path = (try self.staticScenePath(file, argument, end - 1)) orelse return null;
+        defer self.allocator.free(path);
+        const value = (try self.scenePathValue(file, tokens[name].start, path, api)) orelse return null;
         return if (value.script != null or value.native != null) value else null;
     }
 
@@ -3145,6 +3163,7 @@ test "native scene receiver inference survives script overrides and refreshes wi
 }
 
 test "scene paths use unique direct script attachments and track overlays in both generations" {
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     const caller_uri = root ++ "/caller.gd";
@@ -3156,6 +3175,7 @@ test "scene paths use unique direct script attachments and track overlays in bot
         "extends Control\nvar Panel: int\nvar Widget: int\nfunc inspect():\n" ++
             "\t$Panel/Widget.marker\n\t$\"带空格 🐱\".marker\n" ++
             "\tget_node(\"Panel/Widget\").marker\n\tself.get_node_or_null(\"Panel/Widget\").marker\n" ++
+            "\tget_node(\"Panel/\" + \"Widget\").marker\n" ++
             "\tget_node(@\"Panel/Widget\").marker\n\tget_node(^\"Panel/Widget\").marker\n" ++
             "\tget_node($\"Panel/Widget\").marker\n\t$Missing.marker\n\t$Branch/Widget.marker\n" ++
             "\tget_node(\"../Widget\").marker\n\t$Panel/Widget.show()\n" ++
@@ -3184,7 +3204,7 @@ test "scene paths use unique direct script attachments and track overlays in bot
             "[node name=\"Branch\" parent=\".\" instance_placeholder=\"res://external.tscn\"]\n" ++
             "[node name=\"Widget\" type=\"Label\" parent=\"Branch\"]\nscript = ExtResource(" ++ member_id ++ ")\n");
         const member_name = std.unicode.utf8ToUtf16LeStringLiteral(".marker");
-        const expected = [_]bool{ true, true, true, true, godot3, !godot3, false, false, false, false };
+        const expected = [_]bool{ true, true, true, true, true, godot3, !godot3, false, false, false, false };
         var cursor: usize = 0;
         for (expected) |resolves| {
             const offset = std.mem.indexOfPos(u16, source, cursor, member_name) orelse return error.TestUnexpectedResult;
@@ -3199,7 +3219,7 @@ test "scene paths use unique direct script attachments and track overlays in bot
             try std.testing.expect(!(try store.query(2, caller_uri, offset, true, true)).resolved);
         }
         const first_query = try store.query(2, caller_uri, first_member, false, true);
-        try std.testing.expectEqual(@as(usize, 6), first_query.locations.len);
+        try std.testing.expectEqual(@as(usize, 7), first_query.locations.len);
         const shadowed = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral(".absent")).? + 1;
         try std.testing.expect(!(try store.query(2, caller_uri, shadowed, true, true)).resolved);
         try expectNativeContext(&store, caller_uri, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel/Widget.show"), catalog.value, "Label", true);
@@ -3787,7 +3807,7 @@ test "member initializers attach dynamic nodes from other methods" {
 }
 
 test "literal parent expressions resolve dynamic scene attachment paths" {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(20000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -3804,6 +3824,7 @@ test "literal parent expressions resolve dynamic scene attachment paths" {
         inline for (.{
             .{ "\t$Panel.add_child(child)\n\t$Panel/Made.marker\n", true },
             .{ "\tget_node(\"Panel\").add_child(child)\n\t$Panel/Made.marker\n", true },
+            .{ "\tget_node(\"Panel/\" + \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "\tself.get_node(\"Panel\").add_child(child)\n\t$Panel/Made.marker\n", true },
             .{ "\t$Panel.add_child(child, true)\n\t$Panel/Made.marker\n", true },
             .{ "\t$Panel/Marker.add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
