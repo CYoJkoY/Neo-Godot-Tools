@@ -1493,8 +1493,10 @@ cross-file script method chain under both engine profiles. Unknown bases and sha
 their conservative behavior. Groups, operators, containers and postfix chains are parsed by an
 allocator-backed frame machine, so expression nesting is bounded by memory rather than the native
 call stack; tests exercise 1000 nested groups, 600 unary operators, nested containers and await
-chains. Recursive cross-file lookups still share a 64-step safety budget
-(`receiver_expression.max_nesting_depth`) because they recurse through workspace resolution.
+chains. Recursive cross-file lookups still share a safety budget because they recurse through
+workspace resolution: one step per indexed source unit, with the historical 64-step floor
+(`receiver_expression.max_nesting_depth`) for small workspaces, so long inheritance or
+initializer chains in large projects are not truncated.
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
@@ -1554,7 +1556,7 @@ triple-quoted multiline literals) and preserve UTF-16, so `{'na\nme': 1}['na\u00
 selects its entry. `StringName`, `NodePath`, unknown escapes, lone surrogates and
 dynamic indices remain unresolved. A dictionary with an unknown key or
 duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
-expression, while recursion is bounded to 64 steps. Selection follows initializers without tracking later
+expression, while recursion is bounded by the workspace resolution budget. Selection follows initializers without tracking later
 container mutation or arbitrary assignments. Distinct literal origins in return branches do not
 merge into a generic element type. Typed-container annotations continue to use their declared element
 type independently of the index or literal contents.
@@ -1655,7 +1657,8 @@ declared range contains the token, so sibling or outer classes with identical sp
 An `extends` name is first matched against class members visible from the current class scope
 outward, then against global `class_name` registrations and autoloads. `class A extends B` therefore
 follows the nearest `B`, including an inner class of the same name as an outer one, and chain
-resolution is bounded to 64 steps. Ambiguous duplicate declarations and inheritance cycles stay
+resolution is bounded by the workspace resolution budget (one step per source unit with a 64-step
+floor). Ambiguous duplicate declarations and inheritance cycles stay
 unresolved instead of picking an arbitrary candidate.
 
 For branchless code with several returns, the bounded walk stops after the first reachable return;
