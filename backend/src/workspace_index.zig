@@ -3766,6 +3766,14 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             // A default that calls another factory must not discard the
             // enclosing factory's parameter bindings.
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc wrapper(node: Node = inner()) -> Node:\n\treturn node\n", .expected = true },
+            // A class constant default is a constant expression: it is
+            // evaluated at its declaration, like an inline construction.
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "const WIDGET = preload(\"res://widget.gd\").new()\nfunc wrapper(node: Node = WIDGET) -> Node:\n\treturn node\n", .expected = true },
+            // A constant declared after the use, reassigned later, or declared
+            // inside a function body does not carry across scopes.
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = WIDGET) -> Node:\n\treturn node\nconst WIDGET = preload(\"res://widget.gd\").new()\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "const WIDGET = preload(\"res://widget.gd\").new()\nfunc wrapper(node: Node = WIDGET) -> Node:\n\treturn node\nfunc reset():\n\tWIDGET = null\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = WIDGET) -> Node:\n\tconst WIDGET = preload(\"res://widget.gd\").new()\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc helper(child: Node = inner()) -> Node:\n\treturn child\nfunc wrapper(node) -> Node:\n\tvar made = helper()\n\treturn node\n", .expected = true },
             // A trailing rest parameter collects the remaining arguments; it
             // stays provable only when each of them is a provable construction.

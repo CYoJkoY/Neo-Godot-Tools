@@ -1382,7 +1382,10 @@ Without a rest parameter it is called with at most one argument per parameter:
 each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type. A
 parameter may have a default; when the argument is omitted, the default is evaluated in the
-declaring file as a constant and bound like an argument. A literal `null` default, or any default
+declaring file as a constant and bound like an argument. A default that is a class-level `const`
+name declared earlier in the same file and never reassigned is evaluated at its declaration, so
+`const WIDGET = preload("res://widget.gd").new()` works as a default; a constant declared later, a
+function-local constant or a reassigned name binds nothing. A literal `null` default, or any default
 that is not a provable construction, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
 defaults never see the caller's parameter bindings. An argument after an omitted parameter,
