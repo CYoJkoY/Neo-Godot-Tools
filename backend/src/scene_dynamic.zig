@@ -1349,11 +1349,11 @@ const Walk = struct {
 
     /// Follows an attachment helper such as
     /// `func build(child): add_child(child)`, including one inherited from a
-    /// base script. Every argument must be either a plain local node or a
-    /// literal node path in the caller; it is bound to the helper parameter so
-    /// the helper body sees it as its own local. A path argument can only
-    /// serve as an attachment parent. Other argument expressions stay
-    /// unproven.
+    /// base script. Every argument must be a plain local node, a provable
+    /// construction or a literal node path in the caller; it is bound to the
+    /// helper parameter so the helper body sees it as its own local. A path
+    /// argument can only serve as an attachment parent. Other argument
+    /// expressions stay unproven.
     fn helperCall(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const caller = self.input;
         const result = self.result;
@@ -1407,6 +1407,19 @@ const Walk = struct {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
                     continue;
                 }
+            }
+            // An inline constructor such as
+            // `attach(preload("res://widget.gd").new())` binds a fresh node
+            // instead of a named local. The argument tokens belong to the
+            // caller, so the construction is evaluated there.
+            if (try self.construction(argument.start, argument.end, depth + 1)) |initializer| {
+                try result.nodes.append(self.allocator, .{
+                    .variable = .{ .file = caller.file, .index = argument.start },
+                    .initializer = initializer,
+                    .depth = depth + 1,
+                });
+                bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items.len - 1 };
+                continue;
             }
             // `attach_to($Panel, child)` binds `parent` to the existing scene
             // node at that path. It is not a new node, so it never enters the

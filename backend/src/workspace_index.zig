@@ -4633,7 +4633,7 @@ test "inherited factories ignore unreachable statements without accepting reacha
 }
 
 test "helper parameters accept literal parent paths while runtime parents stay unproven" {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -4663,6 +4663,11 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, parent):\n\tadd_child(child)\n", false },
             .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = preload(\"res://widget.gd\").new()):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
             .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = null):\n\tadd_child(child)\n", false },
+            // An inline constructor argument binds a fresh node, so the helper
+            // still attaches it; an unprovable expression stays unproven.
+            .{ "\tattach(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "func attach(child):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
+            .{ "\tattach(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "func attach(child):\n\tadd_child(child)\n", false },
+            .{ "\tattach(compute())\n\t$Helper.marker\n", "func attach(child):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", false },
         }) |case| {
             const expected = case[2];
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
