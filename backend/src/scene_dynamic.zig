@@ -349,9 +349,10 @@ const Walk = struct {
         }
         const header = function orelse return false;
         if (declaration <= header) return false;
-        // The function body indent is the first line deeper than the header.
+        // The function body indent is the first line deeper than the header,
+        // which may be the declaration itself when it opens the body.
         var body_indent: ?usize = null;
-        for (tokens[header + 1 .. declaration]) |token| {
+        for (tokens[header + 1 .. declaration + 1]) |token| {
             if (token.kind == .newline or token.kind == .eof) continue;
             if (token.indent <= tokens[header].indent) continue;
             body_indent = token.indent;
