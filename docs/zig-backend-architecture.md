@@ -1328,12 +1328,19 @@ parent and only the final path segment changes, unless the binding is a path ali
 already owned by another node, or a node still lives under the old path; those cases stay
 conservative instead of producing a stale path. An explicit local type must match the constructed
 script type or an indexed native ancestor. Within a directly enclosing `if` suite, the walk can follow
-earlier statements when each condition is `true` or reads the function's sole untyped or `bool` parameter.
+earlier statements when each condition is `true`.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. Number literals are only decided when their text matches, since different spellings can
-compare equal at runtime. An `else` or `elif` suite is not followed: the walk stops there
-conservatively, so nodes attached in it stay unproven. Dot segments in a dynamic attachment path
+compare equal at runtime. An `elif` is evaluated only when every earlier branch is provably false, and
+an `else` is followed only in that case too; when an earlier branch is provably taken, later `elif`
+and `else` suites are dead and their attachments are discarded. Nested suites are tracked with one
+indent-managed frame per open `if`/`elif`/`else` chain, so a provably true branch can contain further
+branches. A condition that cannot be decided is walked so that statements inside it are still
+analyzed, but a later statement after the chain is no longer trusted and the receiver falls back to
+`Node`; an unresolved condition never proves that a branch ran. A query inside the undecided branch
+itself keeps the baseline behavior and can still resolve the attachment made there, because that
+attachment exists whenever the query line is reached. Dot segments in a dynamic attachment path
 (`panel.add_child(child)` under `get_node("./Panel")` or `Panel/../Panel`) are normalized against the
 querying script's origin before the attached node is joined, so they resolve even when the named
 parent is a dynamically attached node rather than a static one.
