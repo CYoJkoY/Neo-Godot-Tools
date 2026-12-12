@@ -418,10 +418,15 @@ const Walk = struct {
         const default = defaultExpression(input, bounds) orelse return null;
         if (default.end == default.start + 1 and input.is(default.start, "null")) return null;
         const saved = self.input;
-        const saved_parameters = self.parameters.items.len;
+        // A default may itself call a factory, which appends its own
+        // bindings. Keep a copy of the live bindings and restore them
+        // afterwards so the enclosing factory still sees its parameters.
+        const saved_parameters = try self.allocator.dupe(Parameter, self.parameters.items);
         self.input = input;
         defer {
-            self.parameters.shrinkRetainingCapacity(saved_parameters);
+            self.parameters.clearRetainingCapacity();
+            self.parameters.appendSliceAssumeCapacity(saved_parameters);
+            self.allocator.free(saved_parameters);
             self.input = saved;
         }
         // GDScript requires default values to be constant expressions, so they
@@ -769,15 +774,41 @@ const Walk = struct {
         const expected = Segments{ .input = self.input, .begin = parameters.start, .end = parameters.end };
         const total = expected.count() orelse return false;
         const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
-        if ((arguments.count() orelse return false) != total) return false;
+        const supplied = arguments.count() orelse return false;
+        if (supplied > total) return false;
         const bindings = try self.allocator.alloc(Binding, total);
         defer self.allocator.free(bindings);
         for (0..total) |index| {
             const declaration = expected.get(index) orelse return false;
+            // Omitted trailing parameters follow the factory rules: a
+            // provable default is bound like an argument, a literal null or
+            // an unprovable default binds nothing, and a parameter without a
+            // default leaves the helper unproven.
+            if (index >= supplied) {
+                const default = defaultExpression(self.input, declaration) orelse return false;
+                bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
+                if (try self.nodePath(default.start, default.end)) |path| {
+                    bindings[index].path = path;
+                    continue;
+                }
+                if (try self.defaultValue(self.input, declaration, depth)) |initializer| {
+                    try result.nodes.append(self.allocator, .{
+                        .variable = .{ .file = target.file, .index = default.start },
+                        .initializer = initializer,
+                        .depth = depth + 1,
+                    });
+                    bindings[index].node = result.nodes.items.len - 1;
+                }
+                continue;
+            }
             const argument = arguments.get(index) orelse return false;
             if (argument.end == argument.start + 1 and caller.tokens[argument.start].kind == .identifier) {
                 if (caller.local(result, first, depth, argument.start)) |binding| {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
+                    continue;
+                }
+                if (caller.is(argument.start, "null")) {
+                    bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
                     continue;
                 }
             }
