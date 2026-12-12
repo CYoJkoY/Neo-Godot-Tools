@@ -4,11 +4,10 @@ const parser = @import("parser.zig");
 
 pub const Generation = enum { godot3, godot4 };
 
-/// Budgets for one function-body walk. Suite nesting is the only recursion
-/// here, so both values bound work rather than storage: return positions and
-/// delimiter stacks grow with the allocator. Expression inference keeps its
-/// own separate budget in `receiver_expression.zig`.
-pub const max_suite_depth = 64;
+/// Budget for one function-body walk. Return positions, delimiter stacks and
+/// suite frames grow with the allocator; this only bounds the number of
+/// statements visited. Expression inference keeps its own separate budget in
+/// `receiver_expression.zig`.
 pub const max_statements = 65_536;
 
 pub const Input = struct {
@@ -103,41 +102,6 @@ const Walker = struct {
         return .{ .start = start, .end = end, .colon = self.is(end - 1, ":"), .nested_function = nested_function };
     }
 
-    fn childSuite(self: *Walker, parent: Context) std.mem.Allocator.Error!Flow {
-        if (!self.available() or self.input.tokens[self.index].indent <= parent.indent) {
-            self.analysis.complete = false;
-            return .{};
-        }
-        var context = parent;
-        context.indent = self.input.tokens[self.index].indent;
-        context.depth += 1;
-        return self.suite(context);
-    }
-
-    fn conditional(self: *Walker, first: Statement, context: Context) std.mem.Allocator.Error!Flow {
-        var header = first;
-        var all_return = true;
-        var any_fallthrough = false;
-        var has_else = false;
-        while (true) {
-            if (!header.colon) {
-                self.analysis.complete = false;
-                return .{};
-            }
-            const branch = try self.childSuite(context);
-            all_return = all_return and branch.always_returns;
-            any_fallthrough = any_fallthrough or branch.falls_through;
-            if (has_else or !self.available() or self.input.tokens[self.index].indent != context.indent) break;
-            if (!self.is(self.index, "elif") and !self.is(self.index, "else")) break;
-            has_else = self.is(self.index, "else");
-            header = try self.statement() orelse {
-                self.analysis.complete = false;
-                return .{};
-            };
-        }
-        return .{ .falls_through = !has_else or any_fallthrough, .always_returns = has_else and all_return };
-    }
-
     fn recordReturn(self: *Walker, header: Statement) std.mem.Allocator.Error!Flow {
         try self.analysis.returns.append(self.allocator, header.start);
         return .{ .falls_through = false, .always_returns = true };
@@ -161,83 +125,191 @@ const Walker = struct {
         return wildcard or (header.end == start + 2 and self.is(start, "_"));
     }
 
-    fn matching(self: *Walker, header: Statement, context: Context) std.mem.Allocator.Error!Flow {
-        if (!header.colon or !self.available() or self.input.tokens[self.index].indent <= context.indent) {
-            self.analysis.complete = false;
+    const Context = struct { indent: usize, loop_depth: usize = 0, in_match: bool = false };
+
+    const Chain = enum { none, conditional, matching };
+
+    /// One suite suspended while one of its statements is analyzed. Frames
+    /// live on an allocator-backed stack, so nesting is bounded by the source
+    /// and available memory instead of the native call stack.
+    const Frame = struct {
+        context: Context,
+        /// Indent the first statement of a freshly opened suite must exceed;
+        /// cleared once that statement fixes the suite's own indent.
+        awaiting: ?usize = null,
+        flow: Flow = .{},
+        exits: bool = false,
+        /// Branch chain currently suspended under this frame.
+        chain: Chain = .none,
+        all_return: bool = true,
+        any_fallthrough: bool = false,
+        has_else: bool = false,
+        exhaustive: bool = false,
+        branch_indent: usize = 0,
+    };
+
+    /// Completes the top frame and folds its flow into the suspended parent,
+    /// resuming an `elif`/`else` or match chain when one is still open.
+    /// Returns the root flow once the outermost suite finishes.
+    fn pop(self: *Walker, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?Flow {
+        const done = frames.pop().?;
+        var flow = done.flow;
+        flow.exits = done.exits;
+        if (frames.items.len == 0) return flow;
+        const parent = &frames.items[frames.items.len - 1];
+        if (!self.analysis.complete) {
+            parent.flow = .{};
+            parent.chain = .none;
+            return null;
+        }
+        switch (parent.chain) {
+            .none => {},
+            .conditional => {
+                parent.all_return = parent.all_return and flow.always_returns;
+                parent.any_fallthrough = parent.any_fallthrough or flow.falls_through;
+                if (!parent.has_else and self.available() and self.input.tokens[self.index].indent == parent.context.indent and (self.is(self.index, "elif") or self.is(self.index, "else"))) {
+                    parent.has_else = self.is(self.index, "else");
+                    const header = try self.statement() orelse {
+                        self.analysis.complete = false;
+                        parent.flow = .{};
+                        parent.chain = .none;
+                        return null;
+                    };
+                    if (!header.colon) {
+                        self.analysis.complete = false;
+                        parent.flow = .{};
+                        parent.chain = .none;
+                        return null;
+                    }
+                    try frames.append(self.allocator, .{ .context = parent.context, .awaiting = parent.context.indent });
+                    return null;
+                }
+                parent.flow = .{ .falls_through = !parent.has_else or parent.any_fallthrough, .always_returns = parent.has_else and parent.all_return };
+                parent.chain = .none;
+            },
+            .matching => {
+                parent.all_return = parent.all_return and flow.always_returns;
+                parent.any_fallthrough = parent.any_fallthrough or flow.falls_through;
+                while (self.available() and self.input.tokens[self.index].indent == parent.branch_indent) {
+                    const pattern = try self.statement() orelse {
+                        self.analysis.complete = false;
+                        break;
+                    };
+                    const wildcard = self.patternWildcard(pattern) orelse {
+                        self.analysis.complete = false;
+                        break;
+                    };
+                    parent.exhaustive = parent.exhaustive or wildcard;
+                    try frames.append(self.allocator, .{ .context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth, .in_match = true }, .awaiting = parent.branch_indent });
+                    return null;
+                }
+                parent.flow = if (self.analysis.complete)
+                    .{ .falls_through = !parent.exhaustive or parent.any_fallthrough, .always_returns = parent.exhaustive and parent.all_return }
+                else
+                    .{};
+                parent.chain = .none;
+            },
+        }
+        return null;
+    }
+
+    fn visit(self: *Walker, header: Statement, frame: *Frame, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!Flow {
+        if (self.is(header.start, "return")) return self.recordReturn(header);
+        if (self.is(header.start, "if")) {
+            if (!header.colon) {
+                self.analysis.complete = false;
+                return .{};
+            }
+            frame.chain = .conditional;
+            frame.all_return = true;
+            frame.any_fallthrough = false;
+            frame.has_else = false;
+            try frames.append(self.allocator, .{ .context = frame.context, .awaiting = frame.context.indent });
             return .{};
         }
-        const branch_indent = self.input.tokens[self.index].indent;
-        var exhaustive = false;
-        var all_return = true;
-        var any_fallthrough = false;
-        while (self.available() and self.analysis.complete and self.input.tokens[self.index].indent == branch_indent) {
+        if (self.is(header.start, "match")) {
+            if (!header.colon or !self.available() or self.input.tokens[self.index].indent <= frame.context.indent) {
+                self.analysis.complete = false;
+                return .{};
+            }
+            frame.chain = .matching;
+            frame.branch_indent = self.input.tokens[self.index].indent;
+            frame.all_return = true;
+            frame.any_fallthrough = false;
+            frame.exhaustive = false;
             const pattern = try self.statement() orelse {
                 self.analysis.complete = false;
-                break;
+                return .{};
             };
             const wildcard = self.patternWildcard(pattern) orelse {
                 self.analysis.complete = false;
-                break;
+                return .{};
             };
-            const branch_context: Context = .{ .indent = branch_indent, .depth = context.depth + 1, .loop_depth = context.loop_depth, .in_match = true };
-            const branch = try self.childSuite(branch_context);
-            all_return = all_return and branch.always_returns;
-            any_fallthrough = any_fallthrough or branch.falls_through;
-            exhaustive = exhaustive or wildcard;
+            frame.exhaustive = wildcard;
+            try frames.append(self.allocator, .{ .context = .{ .indent = frame.branch_indent, .loop_depth = frame.context.loop_depth, .in_match = true }, .awaiting = frame.branch_indent });
+            return .{};
         }
-        return .{ .falls_through = !exhaustive or any_fallthrough, .always_returns = exhaustive and all_return };
-    }
-
-    fn visit(self: *Walker, header: Statement, context: Context) std.mem.Allocator.Error!Flow {
-        if (self.is(header.start, "return")) return self.recordReturn(header);
-        if (self.is(header.start, "if")) return self.conditional(header, context);
-        if (self.is(header.start, "match")) return self.matching(header, context);
         if (self.is(header.start, "break") or self.is(header.start, "continue")) {
-            if (context.in_match and self.input.generation == .godot3 and self.is(header.start, "continue")) self.analysis.complete = false;
-            if (context.loop_depth == 0) self.analysis.complete = false;
+            if (frame.context.in_match and self.input.generation == .godot3 and self.is(header.start, "continue")) self.analysis.complete = false;
+            if (frame.context.loop_depth == 0) self.analysis.complete = false;
             return .{ .falls_through = false, .exits = true };
         }
         if ((self.is(header.start, "for") or self.is(header.start, "while")) and header.colon) {
-            _ = try self.childSuite(.{ .indent = context.indent, .depth = context.depth, .loop_depth = context.loop_depth + 1 });
+            try frames.append(self.allocator, .{ .context = .{ .indent = frame.context.indent, .loop_depth = frame.context.loop_depth + 1 }, .awaiting = frame.context.indent });
             return .{};
         }
         if (header.nested_function) {
-            self.skipChildren(context.indent);
+            self.skipChildren(frame.context.indent);
             return .{};
         }
         if (header.colon or self.is(header.start, "elif") or self.is(header.start, "else")) self.analysis.complete = false;
         return .{};
     }
 
-    const Context = struct { indent: usize, depth: usize = 0, loop_depth: usize = 0, in_match: bool = false };
-
     fn suite(self: *Walker, context: Context) std.mem.Allocator.Error!Flow {
-        if (context.depth >= max_suite_depth) {
-            self.analysis.complete = false;
-            return .{};
-        }
-        var flow: Flow = .{};
-        var exits = false;
-        while (self.available() and self.analysis.complete) {
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        try frames.append(self.allocator, .{ .context = context });
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            const frame = &frames.items[top];
+            if (!self.available() or !self.analysis.complete) {
+                if (!self.available() and frame.awaiting != null) self.analysis.complete = false;
+                if (try self.pop(&frames)) |flow| return flow;
+                continue;
+            }
             const indent = self.input.tokens[self.index].indent;
-            if (indent < context.indent) break;
-            if (indent != context.indent) {
+            if (frame.awaiting) |minimum| {
+                if (indent <= minimum) {
+                    self.analysis.complete = false;
+                    _ = try self.pop(&frames);
+                    continue;
+                }
+                frame.context.indent = indent;
+                frame.awaiting = null;
+            }
+            if (indent < frame.context.indent) {
+                if (try self.pop(&frames)) |flow| return flow;
+                continue;
+            }
+            if (indent != frame.context.indent) {
                 self.analysis.complete = false;
-                break;
+                continue;
             }
             const header = try self.statement() orelse {
                 self.analysis.complete = false;
-                break;
+                continue;
             };
-            if (!flow.falls_through) {
-                self.skipChildren(context.indent);
+            if (!frame.flow.falls_through) {
+                self.skipChildren(frame.context.indent);
                 continue;
             }
-            flow = try self.visit(header, context);
-            exits = exits or flow.exits;
+            const index = top;
+            const flow = try self.visit(header, &frames.items[index], &frames);
+            frames.items[index].flow = flow;
+            frames.items[index].exits = frames.items[index].exits or flow.exits;
         }
-        flow.exits = exits;
-        return flow;
+        return .{};
     }
 };
 
@@ -321,28 +393,30 @@ test "match flow rejects malformed branches and keeps loop continue distinct" {
     try check("match value:\n    _:\n        for item in items:\n            continue\n        return Node.new()\n", .{ .count = 1, .always_returns = true, .generation = .godot3 });
 }
 
-test "return flow bounds deeply nested suites and grows return accumulation" {
+test "return flow analyzes deeply nested suites and grows return accumulation" {
     @setEvalBranchQuota(100000);
-    const accepted = comptime block: {
+    const nested = comptime block: {
         var value: []const u8 = "";
         var indentation: []const u8 = "";
-        for (0..max_suite_depth - 1) |_| {
+        for (0..128) |_| {
             value = value ++ indentation ++ "if flag:\n";
             indentation = indentation ++ " ";
         }
         break :block value ++ indentation ++ "return Node.new()\n";
     };
-    try check(accepted, .{ .count = 1, .always_returns = false });
-    const deep = comptime block: {
+    try check(nested, .{ .count = 1, .always_returns = false });
+    const matched = comptime block: {
         var value: []const u8 = "";
         var indentation: []const u8 = "";
-        for (0..max_suite_depth) |_| {
-            value = value ++ indentation ++ "if flag:\n";
-            indentation = indentation ++ " ";
+        for (0..128) |_| {
+            value = value ++ indentation ++ "match value:\n";
+            indentation = indentation ++ "    ";
+            value = value ++ indentation ++ "_:\n";
+            indentation = indentation ++ "    ";
         }
         break :block value ++ indentation ++ "return Node.new()\n";
     };
-    try check(deep, .{ .count = 0, .always_returns = false, .complete = false });
+    try check(matched, .{ .count = 1, .always_returns = true });
     const many = comptime block: {
         var value: []const u8 = "";
         for (0..5000) |_| value = value ++ "if flag:\n    return Node.new()\n";
