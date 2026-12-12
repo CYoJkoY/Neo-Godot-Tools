@@ -1382,10 +1382,12 @@ construction. Godot 3 has no rest parameter in user functions, so `...` there le
 unproven. A factory body may bind locals from
 provable constructions before its return: `var result = node`, an annotated
 `var result: Node = node`, `var alias := result` and reassigning a known local all extend the
-parameter bindings, and a single trailing `return <local or construction>` ends it. A reassigned
+parameter bindings, and the first unconditional `return <local or construction>` ends it. Statements
+after that return are unreachable and do not invalidate the inferred construction, including in
+factories declared in inherited scripts. A reassigned
 local keeps its latest provable value, while a reassignment that is not itself a provable
 construction invalidates the factory. Any other
-statement in the factory body, including a conditional, a method call or an assignment to an
+reachable statement in the factory body, including a conditional, a method call or an assignment to an
 unknown name, keeps the factory unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
 owner-relative or otherwise unprovable graph changes do not produce concrete dynamic nodes. A lookup affected by
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
