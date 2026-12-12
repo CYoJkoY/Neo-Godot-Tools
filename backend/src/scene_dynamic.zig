@@ -456,6 +456,9 @@ const Walk = struct {
         suite_indent: usize = 0,
         /// Whether this frame belongs to an if/elif/else chain.
         conditional: bool = false,
+        /// Whether this frame is a `match` header. Its patterns are branch
+        /// headers of the same chain, and the frame keeps the chain state.
+        matching: bool = false,
         /// The current branch cannot run: an earlier branch is provably taken
         /// or this condition is provably false. Its lines are walked for
         /// structure only.
@@ -836,7 +839,7 @@ const Walk = struct {
             var sibling = false;
             if (input.is(begin, "elif") or input.is(begin, "else")) {
                 while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = popFrame(&frames) or unsettled;
-                sibling = frames.items[frames.items.len - 1].conditional and frames.items[frames.items.len - 1].header_indent == indent;
+                sibling = frames.items[frames.items.len - 1].conditional and !frames.items[frames.items.len - 1].matching and frames.items[frames.items.len - 1].header_indent == indent;
             }
             if (!sibling) {
                 while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = popFrame(&frames) or unsettled;
@@ -856,6 +859,11 @@ const Walk = struct {
             }
             while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
             if (limit) |offset| if (tokens[cursor - 1].end >= offset) return stopped(frames, unsettled, indent);
+            if (input.is(begin, "match") and input.is(cursor - 1, ":")) {
+                try frames.append(self.allocator, .{ .header_indent = indent, .conditional = true, .matching = true });
+                continue;
+            }
+            if (try self.pattern(begin, cursor, &frames)) continue;
             if (limit != null and try self.branch(begin, cursor, &frames)) continue;
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {
@@ -866,6 +874,92 @@ const Walk = struct {
         const top = frames.items[frames.items.len - 1];
         const awaiting_suite = top.suite_indent == 0 and top.conditional and !top.dead;
         return !awaiting_suite and !unsettled and complete(frames) and (limit != null or frames.items[0].suite_indent != 0);
+    }
+
+    /// Classifies a line of a `match` suite. Every line at the pattern indent
+    /// is a pattern header; the suite below it is walked like an `if` branch.
+    /// A wildcard pattern (`_`, or Godot 4's `var name`) is the only provable
+    /// catch-all, and a guard is decided when it is a literal condition.
+    fn pattern(self: *Walk, begin: usize, end: usize, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!bool {
+        if (frames.items.len == 0) return false;
+        const chain = &frames.items[frames.items.len - 1];
+        if (!chain.matching or chain.header_indent >= self.input.tokens[begin].indent) return false;
+        if (self.input.tokens[begin].indent != chain.suite_indent) return false;
+        if (!self.input.is(end - 1, ":")) return false;
+        // A `when` guard is evaluated only after its pattern matched, so its
+        // bounds start after the pattern at the top level of the header.
+        var guard: ?receiver.Bounds = null;
+        var pattern_end = end - 1;
+        var depth: usize = 0;
+        for (begin..end - 1) |index| {
+            if (self.input.is(index, "(") or self.input.is(index, "[") or self.input.is(index, "{")) {
+                depth += 1;
+                continue;
+            }
+            if (self.input.is(index, ")") or self.input.is(index, "]") or self.input.is(index, "}")) {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
+            if (depth == 0 and self.input.is(index, "when")) {
+                guard = .{ .start = index + 1, .end = end - 1 };
+                pattern_end = index;
+                break;
+            }
+        }
+        const guard_truth = if (guard) |bounds| self.conditionTruth(bounds.start, bounds.end) else null;
+        // An earlier pattern may have matched unless every one is provably
+        // false, so only a first wildcard branch is trusted.
+        const trusted = chain.exhausted or chain.taken;
+        const dead = chain.taken or guard_truth == false;
+        const catch_all = self.catchAll(begin, pattern_end);
+        // A wildcard without a guard always matches; a guarded one only when
+        // the guard is provably true. An undecidable guard leaves the match
+        // able to select an earlier pattern instead.
+        const always = catch_all and guard_truth != false and (guard == null or guard_truth == true);
+        if (!dead) {
+            if (always and chain.exhausted) {
+                chain.taken = true;
+                chain.settled = true;
+            }
+            chain.exhausted = false;
+        }
+        // Read the chain state before appending: the append may move the
+        // backing storage and invalidate `chain`.
+        const settled = chain.settled;
+        try frames.append(self.allocator, .{ .header_indent = self.input.tokens[begin].indent, .conditional = true, .dead = dead, .trusted = trusted, .settled = dead or (always and settled), .exhausted = dead });
+        return true;
+    }
+
+    /// Whether a pattern (already stripped of its guard) matches anything.
+    /// Each top-level comma-separated alternative is checked alone: a wildcard
+    /// inside a compound pattern such as `[_, name]` is not a catch-all.
+    fn catchAll(self: *const Walk, begin: usize, end: usize) bool {
+        if (begin >= end) return false;
+        var segment = begin;
+        var depth: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (self.input.is(index, "(") or self.input.is(index, "[") or self.input.is(index, "{")) {
+                depth += 1;
+                continue;
+            }
+            if (self.input.is(index, ")") or self.input.is(index, "]") or self.input.is(index, "}")) {
+                if (depth > 0) depth -= 1;
+                continue;
+            }
+            if (depth == 0 and self.input.is(index, ",")) {
+                if (self.catchAllSegment(segment, index)) return true;
+                segment = index + 1;
+            }
+        }
+        return self.catchAllSegment(segment, end);
+    }
+
+    fn catchAllSegment(self: *const Walk, begin: usize, end: usize) bool {
+        if (begin >= end) return false;
+        // Godot 4 binds `var name` to anything, like `_`.
+        if (self.input.is(begin, "var")) return end == begin + 2 and self.input.tokens[begin + 1].kind == .identifier;
+        return end == begin + 1 and self.input.is(begin, "_");
     }
 
     /// Pops the innermost frame and reports whether it leaves the graph
