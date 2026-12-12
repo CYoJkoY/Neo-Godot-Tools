@@ -17,8 +17,10 @@ const Allocator = std.mem.Allocator;
 pub const IndexError = documents.StoreError || error{RevisionMismatch};
 /// Shared recursion budget for cross-file value resolution. Each nested
 /// lookup consumes one step so cyclic inheritance, scene instances and
-/// initializers terminate instead of exhausting the stack.
-const max_resolution_depth = receiver_expression.max_nesting_depth;
+/// initializers terminate instead of exhausting the stack. The budget grows
+/// with the indexed source, keeping the historical 64-step floor for small
+/// workspaces.
+const min_resolution_depth = receiver_expression.max_nesting_depth;
 const Key = struct { file: u32, offset: usize };
 pub const Location = struct { uri: []const u8, range: parser.Range };
 pub const Query = struct { resolved: bool, locations: []const Location, autoload: ?project_config.Autoload = null };
@@ -141,6 +143,13 @@ pub const Store = struct {
     source_units: usize = 0,
     godot3: bool = false,
     catalog_cache: ?std.json.Parsed(engine_api.Api) = null,
+
+    /// One resolution step per source unit with the historical 64-step
+    /// floor. Fixed budgets truncated legitimate long chains (deep
+    /// inheritance, nested initializers) in large workspaces.
+    fn resolutionDepth(self: *const Store) usize {
+        return @max(self.source_units, min_resolution_depth);
+    }
 
     pub fn init(allocator: Allocator) Store {
         return .{
@@ -703,7 +712,7 @@ pub const Store = struct {
     }
 
     fn member(self: *Store, owner: Key, name: []const u16, depth: usize) ?Key {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const file = self.fileFor(owner.file) orelse return null;
         const scope = classScope(file, owner) orelse return null;
         switch (directMember(file, scope, name)) {
@@ -748,7 +757,7 @@ pub const Store = struct {
     }
 
     fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const body = declaration.body_range orelse return null;
         var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
         defer flow.deinit(self.allocator);
@@ -768,7 +777,7 @@ pub const Store = struct {
     }
 
     fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const file = self.fileFor(target.file) orelse return null;
         const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
         if (called) {
@@ -825,7 +834,7 @@ pub const Store = struct {
         }
         var depth: usize = 0;
         while (owner) |key| : (depth += 1) {
-            if (depth >= max_resolution_depth) break;
+            if (depth >= self.resolutionDepth()) break;
             const declaring = self.fileFor(key.file) orelse break;
             const scope = classScope(declaring, key) orelse break;
             for (declaring.document.symbols) |symbol| {
@@ -974,7 +983,7 @@ pub const Store = struct {
 
     fn sceneGraph(self: *Store, uri: []const u8, depth: usize) Allocator.Error!?SceneNodes {
         if (self.scene_graphs.get(uri)) |graph| return graph;
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const scene = self.scenes.getPtr(uri) orelse return null;
         try self.scene_graphs.put(uri, null);
         var graph: SceneNodes = .empty;
@@ -1276,12 +1285,12 @@ pub const Store = struct {
             while (!std.mem.eql(u8, class.name, "Node")) {
                 matches_annotation = matches_annotation or std.mem.eql(u8, class.name, expected_native);
                 depth += 1;
-                if (depth >= max_resolution_depth) return null;
+                if (depth >= self.resolutionDepth()) return null;
                 class = engine_api.findClass(catalog, class.inherits) orelse return null;
             }
             while (!matches_annotation and class.inherits.len != 0) {
                 depth += 1;
-                if (depth >= max_resolution_depth) return null;
+                if (depth >= self.resolutionDepth()) return null;
                 class = engine_api.findClass(catalog, class.inherits) orelse return null;
                 matches_annotation = std.mem.eql(u8, class.name, expected_native);
             }
@@ -1513,7 +1522,7 @@ pub const Store = struct {
     }
 
     fn nativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) ?[]const u8 {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const file = self.fileFor(owner.file) orelse return null;
         const scope = classScope(file, owner) orelse return null;
         const spec = baseSpec(file, scope) orelse return if (std.mem.startsWith(u8, api.version, "3.")) "Reference" else "RefCounted";
@@ -1569,7 +1578,7 @@ pub const Store = struct {
     }
 
     fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth or index >= file.snapshot.tokens.len) return null;
+        if (depth >= self.resolutionDepth() or index >= file.snapshot.tokens.len) return null;
         if (file.snapshot.declarations[index]) |offset| {
             const target: Key = .{ .file = file.id, .offset = offset };
             if (classScope(file, target) != null) return self.valueForScript(target, api, depth + 1);
@@ -1614,7 +1623,7 @@ pub const Store = struct {
     }
 
     fn simpleTypeValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
+        if (depth >= self.resolutionDepth() or index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
         const name = text(file, index);
         const binding: ?Key = if (file.snapshot.declarations[index]) |offset|
             .{ .file = file.id, .offset = offset }
@@ -1704,7 +1713,7 @@ pub const Store = struct {
     }
 
     fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         const annotation = typeAnnotation(file, index) orelse return null;
         if (annotation.element) |element| {
             const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
@@ -1835,7 +1844,7 @@ pub const Store = struct {
     const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
 
     fn literalMember(self: *Store, base: Value, access: LiteralAccess) Allocator.Error!?Value {
-        if (access.depth >= max_resolution_depth) return null;
+        if (access.depth >= self.resolutionDepth()) return null;
         const literal = base.literal orelse return null;
         const file = self.fileFor(literal.file) orelse return null;
         var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
@@ -1846,7 +1855,7 @@ pub const Store = struct {
     }
 
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= max_resolution_depth) return null;
+        if (depth >= self.resolutionDepth()) return null;
         var suffixes: std.ArrayList(usize) = .empty;
         defer suffixes.deinit(self.allocator);
         var index = node_index;
@@ -2031,7 +2040,7 @@ pub const Store = struct {
     /// when every argument has a known type and no official constructor overload
     /// accepts it, mirroring the GDScript parser's own overload matching.
     fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) Allocator.Error!bool {
-        if (depth >= max_resolution_depth) return true;
+        if (depth >= self.resolutionDepth()) return true;
         const call = tree.nodes.items[node_index];
         const callee = call.value.call;
         const open = tree.nodes.items[callee].end;
@@ -2121,7 +2130,7 @@ pub const Store = struct {
     }
 
     fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) !?[]const u8 {
-        if (depth >= max_resolution_depth or start >= end) return null;
+        if (depth >= self.resolutionDepth() or start >= end) return null;
         var expression = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
         defer expression.deinit();
         const value = (try self.expressionValue(file, &expression, expression.root, api, depth + 1)) orelse return null;
@@ -4193,6 +4202,51 @@ test "workspace bounds cyclic inheritance and rejects ambiguous global classes" 
     try std.testing.expect(!(try store.query(2, "first", offset, true, true)).resolved);
     try store.put(3, "duplicate", std.unicode.utf8ToUtf16LeStringLiteral("class_name Second\nvar unknown: int\n"));
     try std.testing.expect(!(try store.query(3, "first", offset, true, true)).resolved);
+}
+
+test "workspace resolution budget grows with indexed source beyond the former 64 steps" {
+    const allocator = std.testing.allocator;
+    const appendUtf16 = struct {
+        fn call(list_allocator: std.mem.Allocator, list: *std.ArrayList(u16), utf8: []const u8) !void {
+            const units = try std.unicode.utf8ToUtf16LeAlloc(list_allocator, utf8);
+            defer list_allocator.free(units);
+            try list.appendSlice(list_allocator, units);
+        }
+    }.call;
+    var store = Store.init(allocator);
+    defer store.deinit();
+    var revision: u64 = 0;
+    // A 100-class inheritance chain: every link is a cross-file script lookup,
+    // so resolving `marker` from the last class needs more than 64 steps.
+    const links = 100;
+    for (0..links) |index| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        const header = try std.fmt.allocPrint(allocator, "class_name Link{d}\n", .{index});
+        defer allocator.free(header);
+        try appendUtf16(allocator, &source, header);
+        if (index > 0) {
+            const base = try std.fmt.allocPrint(allocator, "extends Link{d}\n", .{index - 1});
+            defer allocator.free(base);
+            try appendUtf16(allocator, &source, base);
+        }
+        if (index == 0) try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("var marker: int\n"));
+        revision += 1;
+        var uri: [16]u8 = undefined;
+        try store.put(revision, try std.fmt.bufPrint(&uri, "link{d}", .{index}), source.items);
+    }
+    var caller: std.ArrayList(u16) = .empty;
+    defer caller.deinit(allocator);
+    const caller_source = try std.fmt.allocPrint(allocator, "func run(node: Link{d}):\n\tnode.marker\n", .{links - 1});
+    defer allocator.free(caller_source);
+    try appendUtf16(allocator, &caller, caller_source);
+    revision += 1;
+    try store.put(revision, "caller", caller.items);
+    const offset = std.mem.indexOf(u16, caller.items, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+    const query = try store.query(revision, "caller", offset, true, true);
+    try std.testing.expect(query.resolved);
+    try std.testing.expectEqual(@as(usize, 1), query.locations.len);
+    try std.testing.expectEqualStrings("link0", query.locations[0].uri);
 }
 
 test "workspace autoloads separate config bindings from script classes and local shadows" {
