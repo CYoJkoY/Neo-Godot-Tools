@@ -1532,21 +1532,81 @@ pub const Store = struct {
     }
 
     fn staticScenePath(self: *Store, file: *const File, start: usize, end: usize) Allocator.Error!?[]const u16 {
+        return self.staticPathExpression(file, start, end, 0);
+    }
+
+    /// Folds a path argument made of plain string literals and class-level
+    /// `const` string expressions joined by `+`. Returns an owned string.
+    fn staticPathExpression(self: *Store, file: *const File, start: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
+        if (depth >= self.resolutionDepth()) return null;
         const tokens = file.snapshot.tokens;
         if (start >= end) return null;
         var path: std.ArrayList(u16) = .empty;
-        defer path.deinit(self.allocator);
+        errdefer path.deinit(self.allocator);
         var cursor = start;
         while (cursor < end) {
-            if (tokens[cursor].kind != .string) return null;
-            const segment = quotedScenePath(text(file, cursor)) orelse return null;
-            try path.appendSlice(self.allocator, segment);
+            if (tokens[cursor].kind == .string) {
+                const segment = quotedScenePath(text(file, cursor)) orelse return null;
+                try path.appendSlice(self.allocator, segment);
+            } else {
+                const value = (try self.constantStringPath(file, cursor, depth + 1)) orelse return null;
+                defer self.allocator.free(value);
+                try path.appendSlice(self.allocator, value);
+            }
             cursor += 1;
             if (cursor == end) break;
             if (!is(file, cursor, "+") or cursor + 1 >= end) return null;
             cursor += 1;
         }
-        return try self.allocator.dupe(u16, path.items);
+        return try path.toOwnedSlice(self.allocator);
+    }
+
+    /// Resolves an identifier used as a path segment to a class-level
+    /// `const NAME = <string expression>` declared before the use in the same
+    /// file. A constant declared in a function scope, declared later, or
+    /// reassigned anywhere in the file stays unproven.
+    fn constantStringPath(self: *Store, file: *const File, index: usize, depth: usize) Allocator.Error!?[]const u16 {
+        if (depth >= self.resolutionDepth()) return null;
+        const tokens = file.snapshot.tokens;
+        if (index >= tokens.len or tokens[index].kind != .identifier) return null;
+        const name = text(file, index);
+        for (tokens, 0..) |_, declaration| {
+            if (declaration >= index) break;
+            if (!is(file, declaration, "const") or declaration + 1 >= tokens.len) continue;
+            if (!std.mem.eql(u16, text(file, declaration + 1), name)) continue;
+            if (!classLevel(file, declaration)) return null;
+            var end = declaration + 2;
+            while (end < tokens.len and tokens[end].kind != .newline and tokens[end].kind != .eof) : (end += 1) {}
+            var value_start = declaration + 2;
+            if (value_start < end and is(file, value_start, ":")) {
+                value_start += 1;
+                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+                value_start += 1;
+            }
+            if (value_start + 1 >= end or !is(file, value_start, "=")) return null;
+            for (value_start + 1..tokens.len) |assignment| {
+                if (!std.mem.eql(u16, text(file, assignment), name)) continue;
+                if (assignment + 1 < tokens.len and is(file, assignment + 1, ".")) continue;
+                if (assignment + 1 < tokens.len and (is(file, assignment + 1, "=") or is(file, assignment + 1, "+=") or
+                    is(file, assignment + 1, "-=") or is(file, assignment + 1, "*=") or is(file, assignment + 1, "/="))) return null;
+            }
+            return self.staticPathExpression(file, value_start + 1, end, depth);
+        }
+        return null;
+    }
+
+    /// True when the token sits at the class body rather than inside a
+    /// function, suite or nested class. The outermost `func` has the smallest
+    /// indent, so any token indented at most that far is class level.
+    fn classLevel(file: *const File, index: usize) bool {
+        const tokens = file.snapshot.tokens;
+        var function_indent: ?usize = null;
+        for (tokens, 0..) |token, cursor| {
+            if (cursor >= index) break;
+            if (!is(file, cursor, "func")) continue;
+            if (function_indent == null or token.indent < function_indent.?) function_indent = token.indent;
+        }
+        return if (function_indent) |indent| tokens[index].indent <= indent else true;
     }
 
     fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) !?Value {
@@ -3839,6 +3899,47 @@ test "literal parent expressions resolve dynamic scene attachment paths" {
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(expected, result.resolved);
+        }
+    }
+}
+
+test "class-level constants fold into static scene paths" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n");
+        inline for (.{
+            // A class-level constant folds into the path, alone or joined with
+            // string literals and another constant.
+            .{ "const BASE = \"Panel\"\nconst CHILD = BASE + \"/Marker\"\n", "\tget_node(BASE).add_child(child)\n\t$Panel/Made.marker\n", true },
+            .{ "const BASE = \"Panel\"\nconst CHILD = BASE + \"/Marker\"\n", "\tget_node(CHILD).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "const BASE = \"Panel/\"\n", "\tget_node(BASE + \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // A later reassignment makes the value dynamic.
+            .{ "const BASE = \"Panel\"\n", "\tBASE = other\n\tget_node(BASE).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A function-local constant does not leak into another scope.
+            .{ "", "\tconst LOCAL = \"Panel\"\n\tget_node(LOCAL).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A constant declared after the use is not visible.
+            .{ "const BASE = \"Panel\"\n", "\tget_node(LATER).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A non-constant value stays unproven.
+            .{ "var BASE = \"Panel\"\n", "\tget_node(BASE).add_child(child)\n\t$Panel/Made.marker\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[1] ++
+                "const LATER = \"Panel\"\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
         }
     }
 }
