@@ -1407,7 +1407,9 @@ The local walk grows its node, member, call, factory-parameter and helper-ancest
 available memory. Helper cycles are rejected by tracking the active call chain of `(file, function)`
 origins, and helper depth is bounded by the workspace source size rather than a fixed nesting limit.
 Token origins carry their file, so a node constructed or annotated inside an inherited helper is
-typed against that helper's script. Unknown side effects, duplicate names,
+typed against that helper's script. In Godot 3 a dynamic parent path keeps `%Name` segments only
+inside a path string (`get_node("%Name")`, `$"%Name"`); the bare `%Name` shorthand is Godot 4
+only, matching the engine's grammar. Unknown side effects, duplicate names,
 shadowed attachment methods and non-Node constructors invalidate it. Embedded scripts are indexed under
 `<scene-uri>#<subresource-id>` with ranges relative to the decoded script source.
 Standalone clients can use the experimental `gdscript/embeddedScript` request with

@@ -14,6 +14,9 @@ pub const FileSet = struct {
     /// Upper bound on the tokens reachable from the queried workspace. Helper
     /// recursion is bounded by it instead of by a fixed nesting limit.
     budget: usize = std.math.maxInt(usize),
+    /// Godot 3 has no bare `%Name` shorthand; a percent segment is only
+    /// meaningful inside a path string such as `get_node("%Name")`.
+    godot3: bool = false,
 };
 
 fn tokenText(data: FileData, index: usize) []const u16 {
@@ -59,6 +62,10 @@ const Input = struct {
     /// being walked. They behave like locals of that body and disappear when
     /// the walk returns to the caller.
     bindings: []const Binding = &.{},
+
+    fn bareUniqueAllowed(self: Input) bool {
+        return !self.files.godot3;
+    }
 
     fn text(self: Input, index: usize) []const u16 {
         if (index >= self.tokens.len) return &.{};
@@ -291,6 +298,7 @@ const Walk = struct {
         const raw = input.source[bounds.start..bounds.end];
         if (raw[0] == '%') {
             if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
+            if (!self.input.bareUniqueAllowed()) return null;
             return raw;
         }
         if (raw[0] == '"' or raw[0] == '\'') return quotedPath(raw);
