@@ -17,6 +17,9 @@ pub const FileSet = struct {
     /// Godot 3 has no bare `%Name` shorthand; a percent segment is only
     /// meaningful inside a path string such as `get_node("%Name")`.
     godot3: bool = false,
+    /// Godot 4 spells the rest parameter `...`; Godot 3 has no rest parameter
+    /// in user functions.
+    rest_parameter: bool = true,
 };
 
 fn tokenText(data: FileData, index: usize) []const u16 {
@@ -238,6 +241,13 @@ const Walk = struct {
         }
     };
 
+    /// A parsed factory header parameter list. `rest` is the token index of a
+    /// trailing `...name` rest parameter, if any.
+    const Parameters = struct {
+        bounds: receiver.Bounds,
+        rest: ?usize = null,
+    };
+
     /// Members live outside every function scope; a depth no function body can
     /// reach keeps same-named locals shadowing them.
     const member_depth = std.math.maxInt(usize) - 1;
@@ -377,8 +387,10 @@ const Walk = struct {
 
     /// A factory header is `func name(<params>)` with an optional return
     /// annotation. Parameters accept a single type name and trailing null
-    /// defaults. Other defaults and variadics stay unproven.
-    fn factoryParameters(self: *const Walk, start: usize) ?receiver.Bounds {
+    /// defaults. Other defaults stay unproven. A trailing rest parameter
+    /// (`...name`) is legal when the language supports it; the returned
+    /// bounds mark it so callers can bind the remaining arguments.
+    fn factoryParameters(self: *const Walk, start: usize) ?Parameters {
         const input = self.input;
         const header_end = self.lineEnd(start);
         if (start + 2 >= header_end or input.tokens[start + 1].kind != .identifier) return null;
@@ -392,8 +404,18 @@ const Walk = struct {
         const params = Segments{ .input = input, .begin = open + 1, .end = close };
         var cursor = open + 1;
         var optional = false;
+        var rest: ?usize = null;
         while (cursor < close) {
             const bounds = params.next(cursor) orelse return null;
+            if (input.is(bounds.start, "...")) {
+                if (!input.files.rest_parameter or rest != null or bounds.end != bounds.start + 2) return null;
+                if (input.tokens[bounds.start + 1].kind != .identifier) return null;
+                rest = bounds.start;
+                cursor = bounds.end;
+                if (cursor < close) cursor += 1;
+                continue;
+            }
+            if (rest != null) return null;
             if (input.tokens[bounds.start].kind != .identifier) return null;
             var after = bounds.start + 1;
             if (after < bounds.end and input.is(after, ":")) {
@@ -408,7 +430,7 @@ const Walk = struct {
             cursor = bounds.end;
             if (cursor < close) cursor += 1;
         }
-        return .{ .start = open + 1, .end = close };
+        return .{ .bounds = .{ .start = open + 1, .end = close }, .rest = rest };
     }
 
     /// Evaluates an omitted parameter's default in the declaring file. A
@@ -433,6 +455,15 @@ const Walk = struct {
         // must not see the caller's parameter bindings.
         self.parameters.clearRetainingCapacity();
         return self.construction(default.start, default.end, depth + 1);
+    }
+
+    /// One argument collected by a rest parameter. The rest value is an array,
+    /// so it stays provable only when the argument is a literal `null` or a
+    /// provable construction; anything else leaves the factory unproven.
+    fn restArgument(self: *Walk, caller: Input, arguments: Segments, index: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const argument = arguments.get(index) orelse return false;
+        if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) return true;
+        return (try self.construction(argument.start, argument.end, depth + 1)) != null;
     }
 
     /// Returns a provable constructor expression together with the file that
@@ -499,13 +530,16 @@ const Walk = struct {
         if (tokens[statement_start].indent <= tokens[target.index].indent) return null;
         const body_indent = tokens[statement_start].indent;
         const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
-        const expected = Segments{ .input = target_input, .begin = params.start, .end = params.end };
-        const parameter_total = expected.count() orelse return null;
+        const expected = Segments{ .input = target_input, .begin = params.bounds.start, .end = params.bounds.end };
+        const declared = expected.count() orelse return null;
+        // A rest parameter collects every remaining argument, so it does not
+        // add one fixed slot.
+        const parameter_total = if (params.rest != null) declared - 1 else declared;
         const argument_total = arguments.count() orelse return null;
-        if (argument_total > parameter_total) return null;
+        if (argument_total > parameter_total and params.rest == null) return null;
         const saved = self.parameters.items.len;
         defer self.parameters.shrinkRetainingCapacity(saved);
-        try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total);
+        try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total + 1);
         const values = try self.allocator.alloc(?Expression, parameter_total);
         defer self.allocator.free(values);
         // Argument expressions belong to the caller's file, so they are
@@ -519,6 +553,15 @@ const Walk = struct {
             }
             const argument = arguments.get(index) orelse return null;
             values[index] = if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) null else (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
+        }
+        if (params.rest) |rest| {
+            // The rest parameter is an array of the extra arguments: it only
+            // stays provable when every collected argument is a provable
+            // construction (or a literal null).
+            for (parameter_total..argument_total) |index| {
+                if (!try self.restArgument(caller, arguments, index, depth)) return null;
+            }
+            try self.parameters.append(self.allocator, .{ .name = target_input.text(rest + 1), .value = null });
         }
         for (values, 0..) |value, index| {
             const declaration = expected.get(index) orelse return null;
@@ -793,11 +836,12 @@ const Walk = struct {
         defer self.input = caller;
         if (!self.plainHeader(target.index, self.lineEnd(target.index))) return false;
         const parameters = self.factoryParameters(target.index) orelse return false;
-        const expected = Segments{ .input = self.input, .begin = parameters.start, .end = parameters.end };
-        const total = expected.count() orelse return false;
+        const expected = Segments{ .input = self.input, .begin = parameters.bounds.start, .end = parameters.bounds.end };
+        const declared = expected.count() orelse return false;
+        const total = if (parameters.rest != null) declared - 1 else declared;
         const arguments = Segments{ .input = caller, .begin = call + 2, .end = close };
         const supplied = arguments.count() orelse return false;
-        if (supplied > total) return false;
+        if (supplied > total and parameters.rest == null) return false;
         const bindings = try self.allocator.alloc(Binding, total);
         defer self.allocator.free(bindings);
         for (0..total) |index| {
@@ -839,6 +883,14 @@ const Walk = struct {
             // dynamic graph; only `parent.add_child(...)` can use it.
             const path = (try self.nodePath(argument.start, argument.end)) orelse return false;
             bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
+        }
+        if (parameters.rest != null) {
+            // The rest array never stands for a single attachable node, so the
+            // helper stays provable only when the collected arguments are
+            // themselves provable; the parameter itself binds nothing.
+            for (total..supplied) |index| {
+                if (!try self.restArgument(caller, arguments, index, depth)) return false;
+            }
         }
         self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = bindings };
         try self.helper_stack.append(self.allocator, target);

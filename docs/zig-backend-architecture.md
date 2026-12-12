@@ -1366,7 +1366,8 @@ Top-level attachment helpers and factories can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
 the same project tree, and factories are followed across inherited scripts the same way: the factory
 body is read in its owning file while its arguments are evaluated in the caller. A factory may take plain parameters (an optional
-single `: Type` annotation, no variadics) and is called with at most one argument per parameter:
+single `: Type` annotation) and, in Godot 4, one trailing rest parameter (`...name`).
+Without a rest parameter it is called with at most one argument per parameter:
 each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type. A
 parameter may have a default; when the argument is omitted, the default is evaluated in the
@@ -1374,7 +1375,11 @@ declaring file as a constant and bound like an argument. A literal `null` defaul
 that is not a provable construction, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
 defaults never see the caller's parameter bindings. An argument after an omitted parameter,
-literals, side effects and extra arguments stay unproven. A factory body may bind locals from
+literals and side effects stay unproven, and extra arguments stay unproven without a rest parameter.
+The rest parameter collects the remaining arguments into an array: it binds no constructor, and
+the factory stays provable only when every collected argument is a literal `null` or a provable
+construction. Godot 3 has no rest parameter in user functions, so `...` there leaves the factory
+unproven. A factory body may bind locals from
 provable constructions before its return: `var result = node`, an annotated
 `var result: Node = node`, `var alias := result` and reassigning a known local all extend the
 parameter bindings, and a single trailing `return <local or construction>` ends it. A reassigned

@@ -1185,6 +1185,7 @@ pub const Store = struct {
             .get = DynamicSceneScope.files,
             .budget = @max(self.source_units, 1),
             .godot3 = self.godot3,
+            .rest_parameter = !self.godot3,
         };
         return scene_dynamic.analyze(allocator, file.id, file.document.source, file.snapshot.tokens, offset, .{ .context = &scope, .files = files, .find = DynamicSceneScope.helper });
     }
@@ -3552,7 +3553,15 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             // enclosing factory's parameter bindings.
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc wrapper(node: Node = inner()) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func inner() -> Node:\n\treturn preload(\"res://widget.gd\").new()\nfunc helper(child: Node = inner()) -> Node:\n\treturn child\nfunc wrapper(node) -> Node:\n\tvar made = helper()\n\treturn node\n", .expected = true },
+            // A trailing rest parameter collects the remaining arguments; it
+            // stays provable only when each of them is a provable construction.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), preload(\"res://widget.gd\").new(), null)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), marker)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(...rest, node) -> Node:\n\treturn node\n", .expected = false },
         }) |case| {
+            // Godot 3 has no rest parameter in user functions.
+            if (comptime (godot3 and std.mem.indexOf(u8, case.helper, "...") != null)) continue;
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++
                 "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++ case.helper);
             try store.put(store.revision + 1, root ++ "/caller.gd", source);
