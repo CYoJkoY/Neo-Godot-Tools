@@ -1641,14 +1641,17 @@ operand's type, except that awaiting a `Signal` stays unknown because a signal's
 part of its type. Godot 3 has no `await`; its `yield(...)` expression is parsed for structure but
 stays unknown, matching the 3.x analyzer's "yield can return anything".
 Equality and inequality infer `bool` for registered Variant combinations, including typed objects,
-literal `null`, mixed numbers and matching pool/packed types. Godot 3 allows `String`/`NodePath` and
-Godot 4 allows `String`/`StringName`. Dynamic values and unsupported pairs stay unresolved.
+literal `null`, mixed numbers and matching pool/packed types. Godot 3 registers `DEFAULT_OP_STR_NULL`
+for both `String` and `NodePath`, each accepting either as the right operand, so `String`/`NodePath`
+equality works in both directions (`NodePath` derives from `String`); Godot 4 allows
+`String`/`StringName`. Dynamic values and unsupported pairs stay unresolved.
 Ordering comparisons likewise follow each generation's registered operators rather than a single
 shared table: `bool` supports only `<` and `>`; `String` (and Godot 4 `StringName`) supports all four
 operators; `Array` supports all four in Godot 4 but only `<` and `>` in Godot 3; packed arrays support
 only `<` and `>` in Godot 3; `RID` supports all four in both; and `Object` comparison exists only in
-Godot 3. Godot 3 also registers `String < NodePath` and `String <= NodePath`; the corresponding `>`
-and `>=` crash Godot 3.6.2, so they stay unresolved instead of being marked valid.
+Godot 3. Godot 3 dispatches ordered comparison on the left operand, so only `String < NodePath` and
+`String <= NodePath` are registered; the corresponding `>` and `>=` crash Godot 3.6.2, so they stay
+unresolved instead of being marked valid, and a `NodePath` left operand never orders.
 A conditional resolves only
 when both branches resolve to the same value. Dynamic or `Variant` results, mixed-branch
 conditionals, unresolved operators and malformed groups stay unresolved. This receiver model
