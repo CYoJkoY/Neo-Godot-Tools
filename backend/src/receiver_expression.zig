@@ -454,10 +454,12 @@ const Parser = struct {
             },
             .operand => {
                 const raw = values.pop().?;
-                const operand = if (frame.operand_from_parse)
-                    Expression{ .node = raw.node orelse return .{}, .next = frame.operand_end }
-                else
-                    raw.expression orelse return .{};
+                const operand = if (frame.operand_from_parse) operand: {
+                    const node = raw.node orelse return .{};
+                    // The operand must start at the operand's first token.
+                    if (self.tree.nodes.items[node].start != frame.context.start) return .{};
+                    break :operand Expression{ .node = node, .next = frame.operand_end };
+                } else raw.expression orelse return .{};
                 frame.operand_from_parse = false;
                 if (frame.unary and (self.is(frame.operator, "await") or self.is(frame.operator, "yield"))) {
                     const node = try self.tree.append(self.allocator, .{ .start = frame.operator, .end = operand.next, .value = .{ .await = .{ .keyword = frame.operator, .operand = operand.node } } });
@@ -696,7 +698,7 @@ test "receiver trees accept subscripts and reject unsupported groups malformed c
         defer tree.deinit();
         try std.testing.expect(tree.nodes.items.len > 0);
     }
-    inline for (.{ "nodes[]", "Node.new([)] )", "Node.new() +", "Node.new() if condition else" }) |input| {
+    inline for (.{ "nodes[]", "Node.new([)] )", "Node.new() +", "Node.new() if condition else", "[1 2]", "[-1 2]" }) |input| {
         const source = std.unicode.utf8ToUtf16LeStringLiteral(input);
         const tokens = try lexer.lex(allocator, source);
         defer allocator.free(tokens);
