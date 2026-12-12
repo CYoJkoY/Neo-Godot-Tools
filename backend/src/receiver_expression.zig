@@ -1,14 +1,16 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 
-/// Nesting budget for recursive groups, operators and container contents.
-/// Postfix chains use an allocator-backed stack and do not consume this budget.
-/// Recursive workspace lookups share the same guard.
+/// Nesting budget for recursive workspace lookups.
+/// Postfix chains and expression groups, operators and containers use
+/// allocator-backed stacks and do not consume this budget.
 pub const max_nesting_depth = 64;
 
 pub const Container = struct { kind: enum { array, dictionary }, first: ?usize = null };
 pub const Entry = struct { key: ?usize = null, value: usize, next: ?usize = null, named_key: bool = false };
 pub const Bounds = struct { start: usize, end: usize };
+
+const Suffix = struct { kind: enum { cast, member, call, subscript }, token: usize, end: usize };
 
 pub const Node = struct {
     start: usize,
@@ -61,6 +63,7 @@ const Parser = struct {
     tokens: []const lexer.Token,
     allocator: std.mem.Allocator,
     tree: Tree,
+    suffixes: std.ArrayList(Suffix) = .empty,
 
     fn is(self: *const Parser, index: usize, ascii: []const u8) bool {
         const token = self.tokens[index];
@@ -153,86 +156,151 @@ const Parser = struct {
         return null;
     }
 
-    fn parse(self: *Parser, lower: usize, end: usize, depth: usize) !?usize {
-        if (depth >= max_nesting_depth or end <= lower or end > self.tokens.len) return null;
-        const Suffix = struct { kind: enum { cast, member, call, subscript }, token: usize, end: usize };
-        var suffixes: std.ArrayList(Suffix) = .empty;
-        defer suffixes.deinit(self.allocator);
-        var cursor = end;
-        var node: ?usize = scan: while (cursor > lower) {
-            const last = cursor - 1;
-            if (self.tokens[last].kind == .newline) {
-                cursor = last;
-                continue;
-            }
-            if (self.trailingPath(lower, cursor)) |start| {
-                const bounds: Bounds = .{ .start = self.tokens[start].start, .end = self.tokens[last].end };
-                break :scan try self.tree.append(self.allocator, .{ .start = start, .end = cursor, .value = .{ .node_path = bounds } });
-            }
-            if (last > lower and self.is(last - 1, "%")) break :scan null;
-            if (cursor == lower + 2 and self.prefixedLiteral(lower, cursor)) {
-                break :scan try self.tree.append(self.allocator, .{ .start = lower, .end = cursor, .value = .{ .literal = lower + 1 } });
-            }
-            if (self.tokens[last].kind == .string or self.tokens[last].kind == .number or self.is(last, "true") or self.is(last, "false") or self.is(last, "null")) {
-                break :scan try self.tree.append(self.allocator, .{ .start = last, .end = cursor, .value = .{ .literal = last } });
-            }
-            if (self.name(last)) {
-                if (last > lower and (self.is(last - 1, "as") or self.is(last - 1, "."))) {
-                    try suffixes.append(self.allocator, .{ .kind = if (self.is(last - 1, "as")) .cast else .member, .token = last, .end = cursor });
-                    cursor = last - 1;
-                    continue;
+    fn parse(self: *Parser, lower: usize, end: usize) std.mem.Allocator.Error!?usize {
+        const mark = self.suffixes.items.len;
+        defer self.suffixes.items.len = mark;
+        const value = try self.run(.{ .parse = .{ .lower = lower, .end = end, .mark = self.suffixes.items.len } });
+        return value.node;
+    }
+
+    fn stepParse(self: *Parser, frame: *Parse, frames: *std.ArrayList(Frame), values: *std.ArrayList(Value)) std.mem.Allocator.Error!?Value {
+        switch (frame.stage) {
+            .scan => {
+                if (frame.end <= frame.lower or frame.end > self.tokens.len) {
+                    self.suffixes.items.len = frame.mark;
+                    return .{ .node = null };
                 }
-                break :scan try self.tree.append(self.allocator, .{ .start = last, .end = cursor, .value = .{ .name = last } });
-            }
-            if (self.is(last, "]")) {
-                const open = try self.opening(lower, cursor) orelse break :scan null;
-                if (open == lower or self.tokens[open - 1].kind == .newline) break :scan try self.container(.{ .start = open, .end = cursor, .depth = depth + 1 });
-                if (open >= lower + 2 and self.name(open - 1) and self.is(open - 2, "as")) {
-                    try suffixes.append(self.allocator, .{ .kind = .cast, .token = open - 1, .end = cursor });
-                    cursor = open - 2;
-                    continue;
+                frame.cursor = frame.end;
+                frame.node = scan: {
+                    while (frame.cursor > frame.lower) {
+                        const last = frame.cursor - 1;
+                        if (self.tokens[last].kind == .newline) {
+                            frame.cursor = last;
+                            continue;
+                        }
+                        if (self.trailingPath(frame.lower, frame.cursor)) |start| {
+                            const bounds: Bounds = .{ .start = self.tokens[start].start, .end = self.tokens[last].end };
+                            break :scan try self.tree.append(self.allocator, .{ .start = start, .end = frame.cursor, .value = .{ .node_path = bounds } });
+                        }
+                        if (last > frame.lower and self.is(last - 1, "%")) break :scan null;
+                        if (frame.cursor == frame.lower + 2 and self.prefixedLiteral(frame.lower, frame.cursor)) {
+                            break :scan try self.tree.append(self.allocator, .{ .start = frame.lower, .end = frame.cursor, .value = .{ .literal = frame.lower + 1 } });
+                        }
+                        if (self.tokens[last].kind == .string or self.tokens[last].kind == .number or self.is(last, "true") or self.is(last, "false") or self.is(last, "null")) {
+                            break :scan try self.tree.append(self.allocator, .{ .start = last, .end = frame.cursor, .value = .{ .literal = last } });
+                        }
+                        if (self.name(last)) {
+                            if (last > frame.lower and (self.is(last - 1, "as") or self.is(last - 1, "."))) {
+                                try self.suffixes.append(self.allocator, .{ .kind = if (self.is(last - 1, "as")) .cast else .member, .token = last, .end = frame.cursor });
+                                frame.cursor = last - 1;
+                                continue;
+                            }
+                            break :scan try self.tree.append(self.allocator, .{ .start = last, .end = frame.cursor, .value = .{ .name = last } });
+                        }
+                        if (self.is(last, "]")) {
+                            const open = try self.opening(frame.lower, frame.cursor) orelse break :scan null;
+                            if (open == frame.lower or self.tokens[open - 1].kind == .newline) {
+                                frame.stage = .after_container;
+                                try frames.append(self.allocator, .{ .container = .{ .context = .{ .start = open, .end = frame.cursor } } });
+                                return null;
+                            }
+                            if (open >= frame.lower + 2 and self.name(open - 1) and self.is(open - 2, "as")) {
+                                try self.suffixes.append(self.allocator, .{ .kind = .cast, .token = open - 1, .end = frame.cursor });
+                                frame.cursor = open - 2;
+                                continue;
+                            }
+                            try self.suffixes.append(self.allocator, .{ .kind = .subscript, .token = open, .end = frame.cursor });
+                            frame.cursor = open;
+                            continue;
+                        }
+                        if (self.is(last, "}")) {
+                            const open = try self.opening(frame.lower, frame.cursor) orelse break :scan null;
+                            frame.stage = .after_container;
+                            try frames.append(self.allocator, .{ .container = .{ .context = .{ .start = open, .end = frame.cursor } } });
+                            return null;
+                        }
+                        if (!self.is(last, ")")) break :scan null;
+                        const open = try self.opening(frame.lower, frame.cursor) orelse break :scan null;
+                        if (open > frame.lower and (self.name(open - 1) or self.is(open - 1, ")"))) {
+                            try self.suffixes.append(self.allocator, .{ .kind = .call, .token = open, .end = frame.cursor });
+                            frame.cursor = open;
+                            continue;
+                        }
+                        frame.open = open;
+                        frame.group_end = last;
+                        frame.stage = .after_group;
+                        try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = open + 1, .end = last } } });
+                        return null;
+                    }
+                    break :scan null;
+                };
+                frame.stage = .drain;
+                return self.drainParse(frame, frames);
+            },
+            .after_group => {
+                const value = values.pop().?.expression;
+                const first = self.skip(frame.open + 1, frame.group_end);
+                if (value != null and self.tree.nodes.items[value.?.node].start == first and self.skip(value.?.next, frame.group_end) == frame.group_end) {
+                    frame.node = try self.tree.append(self.allocator, .{ .start = frame.open, .end = frame.cursor, .value = .{ .group = value.?.node } });
+                } else {
+                    frame.node = null;
                 }
-                try suffixes.append(self.allocator, .{ .kind = .subscript, .token = open, .end = cursor });
-                cursor = open;
-                continue;
-            }
-            if (self.is(last, "}")) break :scan try self.container(.{ .start = try self.opening(lower, cursor) orelse break :scan null, .end = cursor, .depth = depth + 1 });
-            if (!self.is(last, ")")) break :scan null;
-            const open = try self.opening(lower, cursor) orelse break :scan null;
-            if (open > lower and (self.name(open - 1) or self.is(open - 1, ")"))) {
-                try suffixes.append(self.allocator, .{ .kind = .call, .token = open, .end = cursor });
-                cursor = open;
-                continue;
-            }
-            const value = try self.expression(open + 1, last, depth + 1) orelse break :scan null;
-            const first = self.skip(open + 1, last);
-            if (self.tree.nodes.items[value].start != first) break :scan null;
-            break :scan try self.tree.append(self.allocator, .{ .start = open, .end = cursor, .value = .{ .group = value } });
-        } else null;
-        while (suffixes.pop()) |suffix| {
-            const base = node orelse {
-                if (suffix.kind == .subscript) node = try self.container(.{ .start = suffix.token, .end = suffix.end, .depth = depth + 1 });
-                continue;
-            };
-            const value: @FieldType(Node, "value") = switch (suffix.kind) {
-                .cast => .{ .cast = .{ .operand = base, .target = suffix.token } },
-                .member => .{ .member = .{ .base = base, .name = suffix.token } },
-                .call => .{ .call = base },
-                .subscript => value: {
-                    const index = try self.expression(suffix.token + 1, suffix.end - 1, depth + 1) orelse {
-                        node = null;
-                        continue;
-                    };
-                    break :value .{ .subscript = .{ .base = base, .index = index } };
-                },
-            };
-            node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = suffix.end, .value = value });
+                frame.stage = .drain;
+                return self.drainParse(frame, frames);
+            },
+            .after_container => {
+                frame.node = values.pop().?.node;
+                frame.stage = .drain;
+                return self.drainParse(frame, frames);
+            },
+            .after_subscript => {
+                const index = values.pop().?.expression;
+                const complete = if (index) |value| self.skip(value.next, frame.suffix.end - 1) == frame.suffix.end - 1 else false;
+                if (complete) {
+                    const value = index.?;
+                    const base = frame.open;
+                    frame.node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = frame.suffix.end, .value = .{ .subscript = .{ .base = base, .index = value.node } } });
+                } else {
+                    frame.node = null;
+                }
+                frame.stage = .drain;
+                return self.drainParse(frame, frames);
+            },
+            .drain => return self.drainParse(frame, frames),
         }
-        return node;
+    }
+
+    fn drainParse(self: *Parser, frame: *Parse, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?Value {
+        while (self.suffixes.items.len > frame.mark) {
+            const suffix = self.suffixes.pop().?;
+            if (frame.node) |base| {
+                switch (suffix.kind) {
+                    .cast => frame.node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = suffix.end, .value = .{ .cast = .{ .operand = base, .target = suffix.token } } }),
+                    .member => frame.node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = suffix.end, .value = .{ .member = .{ .base = base, .name = suffix.token } } }),
+                    .call => frame.node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[base].start, .end = suffix.end, .value = .{ .call = base } }),
+                    .subscript => {
+                        frame.open = base;
+                        frame.suffix = suffix;
+                        frame.stage = .after_subscript;
+                        try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = suffix.token + 1, .end = suffix.end - 1 } } });
+                        return null;
+                    },
+                }
+                continue;
+            }
+            if (suffix.kind == .subscript) {
+                frame.suffix = suffix;
+                frame.stage = .after_container;
+                try frames.append(self.allocator, .{ .container = .{ .context = .{ .start = suffix.token, .end = suffix.end } } });
+                return null;
+            }
+        }
+        self.suffixes.items.len = frame.mark;
+        return .{ .node = frame.node };
     }
 
     const Expression = struct { node: usize, next: usize };
-    const Context = struct { start: usize, end: usize, precedence: u8 = 0, depth: usize = 0 };
+    const Context = struct { start: usize, end: usize, precedence: u8 = 0 };
     const Operator = struct { text: []const u8, precedence: u8 };
     const operators = [_]Operator{
         .{ .text = "or", .precedence = 5 },  .{ .text = "||", .precedence = 5 },
@@ -277,45 +345,173 @@ const Parser = struct {
         return null;
     }
 
-    const ContainerEntry = struct { value: Entry, next: usize };
+    /// Frame of the explicit expression machine. Every recursive call becomes a
+    /// frame on an allocator-backed stack, so nesting is limited by memory rather
+    /// than the native call stack.
+    const Frame = union(enum) {
+        parse: Parse,
+        operation: Operation,
+        container: ContainerState,
+    };
 
-    fn containerEntry(self: *Parser, context: Context, kind: @FieldType(Container, "kind")) !?ContainerEntry {
-        const first = try self.operation(context) orelse return null;
-        const next = self.skip(first.next, context.end);
-        if (kind == .array) return .{ .value = .{ .value = first.node }, .next = next };
-        if (next >= context.end or (!self.is(next, ":") and !self.is(next, "="))) return null;
-        const named = self.is(next, "=");
-        if (named and (self.tree.nodes.items[first.node].value != .name or first.next != context.start + 1)) return null;
-        const value = try self.operation(.{ .start = next + 1, .end = context.end, .depth = context.depth + 1 }) orelse return null;
-        return .{ .value = .{ .key = first.node, .value = value.node, .named_key = named }, .next = self.skip(value.next, context.end) };
-    }
+    const Parse = struct {
+        lower: usize,
+        end: usize,
+        mark: usize,
+        stage: enum { scan, after_group, after_container, after_subscript, drain } = .scan,
+        cursor: usize = 0,
+        node: ?usize = null,
+        open: usize = 0,
+        group_end: usize = 0,
+        suffix: Suffix = .{ .kind = .call, .token = 0, .end = 0 },
+    };
 
-    fn container(self: *Parser, context: Context) !?usize {
-        if (context.depth >= max_nesting_depth) return null;
-        const dictionary = self.is(context.start, "{");
-        var value = Container{ .kind = if (dictionary) .dictionary else .array };
-        var previous: ?usize = null;
-        var style: ?bool = null;
-        var cursor = self.skip(context.start + 1, context.end - 1);
-        while (cursor < context.end - 1) {
-            const entry_value = try self.containerEntry(.{ .start = cursor, .end = context.end - 1, .depth = context.depth + 1 }, value.kind) orelse return null;
-            if (dictionary and style != null and style.? != entry_value.value.named_key) return null;
-            style = entry_value.value.named_key;
-            const index = try self.tree.entry(self.allocator, entry_value.value);
-            if (previous) |prior| self.tree.entries.items[prior].next = index else value.first = index;
-            previous = index;
-            cursor = entry_value.next;
-            if (cursor == context.end - 1) break;
-            if (!self.is(cursor, ",")) return null;
-            cursor = self.skip(cursor + 1, context.end - 1);
+    /// `stage` is the resumable position of the operator loop. `left` is the
+    /// accumulated operand; `pending` remembers the operand an operator belongs
+    /// to while its right side is parsed.
+    const Operation = struct {
+        context: Context,
+        stage: enum { start, operand, after_ternary_condition, after_ternary_right, after_cast } = .start,
+        left: Expression = .{ .node = 0, .next = 0 },
+        operator: usize = 0,
+        unary: bool = false,
+        condition: usize = 0,
+        operand_end: usize = 0,
+        operand_from_parse: bool = false,
+        started: bool = false,
+    };
+
+    const ContainerState = struct {
+        context: Context,
+        value: Container = .{ .kind = .array },
+        previous: ?usize = null,
+        style: ?bool = null,
+        cursor: usize = 0,
+        entry_start: usize = 0,
+        first: ?usize = null,
+        stage: enum { entries, after_entry, after_value, finish } = .entries,
+        initialized: bool = false,
+        key: usize = 0,
+        named: bool = false,
+    };
+
+    const Value = struct { node: ?usize = null, expression: ?Expression = null };
+
+    fn run(self: *Parser, initial: Frame) std.mem.Allocator.Error!Value {
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        var values: std.ArrayList(Value) = .empty;
+        defer values.deinit(self.allocator);
+        try frames.append(self.allocator, initial);
+        while (frames.items.len > 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            const result: ?Value = switch (frame.*) {
+                .parse => |*state| try self.stepParse(state, &frames, &values),
+                .operation => |*state| try self.stepOperation(state, &frames, &values),
+                .container => |*state| try self.stepContainer(state, &frames, &values),
+            };
+            if (result) |value| {
+                _ = frames.pop();
+                try values.append(self.allocator, value);
+            }
         }
-        return try self.tree.append(self.allocator, .{ .start = context.start, .end = context.end, .value = .{ .container = value } });
+        return if (values.items.len == 1) values.pop().? else .{};
     }
 
-    fn atom(self: *Parser, context: Context) !?Expression {
-        var end = @max(context.start + 1, self.pathEnd(context.start, context.end));
-        if (self.prefixedLiteral(context.start, context.end)) end = context.start + 2;
-        if (self.is(context.start, "(") or self.is(context.start, "[") or self.is(context.start, "{")) end = (try self.closing(context.start, context.end) orelse return null) + 1;
+    fn expression(self: *Parser, start: usize, end: usize) std.mem.Allocator.Error!?usize {
+        const mark = self.suffixes.items.len;
+        defer self.suffixes.items.len = mark;
+        const value = try self.run(.{ .operation = .{ .context = .{ .start = start, .end = end } } });
+        const expression_value = value.expression orelse return null;
+        return if (self.skip(expression_value.next, end) == end) expression_value.node else null;
+    }
+
+    fn stepOperation(self: *Parser, frame: *Operation, frames: *std.ArrayList(Frame), values: *std.ArrayList(Value)) std.mem.Allocator.Error!?Value {
+        const context = frame.context;
+        switch (frame.stage) {
+            .start => {
+                const start = self.skip(context.start, context.end);
+                if (start >= context.end) return .{};
+                frame.context.start = start;
+                if (self.is(start, "await") or self.is(start, "yield")) {
+                    frame.operator = start;
+                    frame.unary = true;
+                    frame.stage = .operand;
+                    try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = start + 1, .end = context.end, .precedence = 17 } } });
+                    return null;
+                }
+                const logical = self.is(start, "not") or self.is(start, "!");
+                const sign = self.is(start, "+") or self.is(start, "-") or self.is(start, "~");
+                if (logical or sign) {
+                    frame.operator = start;
+                    frame.unary = true;
+                    frame.stage = .operand;
+                    try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = start + 1, .end = context.end, .precedence = if (logical) 7 else 16 } } });
+                    return null;
+                }
+                frame.stage = .operand;
+                return self.beginOperand(frame, frames);
+            },
+            .operand => {
+                const raw = values.pop().?;
+                const operand = if (frame.operand_from_parse) operand: {
+                    const node = raw.node orelse return .{};
+                    // The operand must start at the operand's first token.
+                    if (self.tree.nodes.items[node].start != frame.context.start) return .{};
+                    break :operand Expression{ .node = node, .next = frame.operand_end };
+                } else raw.expression orelse return .{};
+                frame.operand_from_parse = false;
+                if (frame.unary and (self.is(frame.operator, "await") or self.is(frame.operator, "yield"))) {
+                    const node = try self.tree.append(self.allocator, .{ .start = frame.operator, .end = operand.next, .value = .{ .await = .{ .keyword = frame.operator, .operand = operand.node } } });
+                    frame.left = .{ .node = node, .next = operand.next };
+                    frame.started = true;
+                } else if (frame.unary) {
+                    const node = try self.tree.append(self.allocator, .{ .start = frame.operator, .end = operand.next, .value = .{ .unary = .{ .operator = frame.operator, .operand = operand.node } } });
+                    frame.left = .{ .node = node, .next = operand.next };
+                    frame.started = true;
+                } else if (frame.started) {
+                    const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = operand.next, .value = .{ .binary = .{ .operator = frame.operator, .left = frame.left.node, .right = operand.node } } });
+                    frame.left = .{ .node = node, .next = operand.next };
+                } else {
+                    frame.left = operand;
+                    frame.started = true;
+                }
+                return self.advance(frame, frames);
+            },
+            .after_ternary_condition => {
+                const condition = values.pop().?.expression orelse return .{};
+                const separator = self.skip(condition.next, context.end);
+                if (separator >= context.end or !self.is(separator, "else")) return .{};
+                frame.operator = separator;
+                frame.condition = condition.node;
+                frame.stage = .after_ternary_right;
+                try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = separator + 1, .end = context.end, .precedence = 4 } } });
+                return null;
+            },
+            .after_ternary_right => {
+                const right = values.pop().?.expression orelse return .{};
+                const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = right.next, .value = .{ .conditional = .{ .condition = frame.condition, .when_true = frame.left.node, .when_false = right.node } } });
+                frame.left = .{ .node = node, .next = right.next };
+                return self.advance(frame, frames);
+            },
+            .after_cast => {
+                const target = self.skip(frame.left.next + 1, context.end);
+                if (target >= context.end or !self.name(target)) return .{};
+                var end = target + 1;
+                if (end < context.end and self.is(end, "[")) end = (try self.closing(end, context.end) orelse return .{}) + 1;
+                const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = end, .value = .{ .cast = .{ .operand = frame.left.node, .target = target } } });
+                frame.left = .{ .node = node, .next = end };
+                return self.advance(frame, frames);
+            },
+        }
+    }
+
+    fn beginOperand(self: *Parser, frame: *Operation, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?Value {
+        const context = frame.context;
+        const start = context.start;
+        var end = @max(start + 1, self.pathEnd(start, context.end));
+        if (self.prefixedLiteral(start, context.end)) end = start + 2;
+        if (self.is(start, "(") or self.is(start, "[") or self.is(start, "{")) end = (try self.closing(start, context.end) orelse return .{}) + 1;
         while (end < context.end) {
             const next = self.skip(end, context.end);
             if (next + 1 < context.end and self.is(next, ".") and self.name(next + 1)) {
@@ -323,80 +519,112 @@ const Parser = struct {
                 continue;
             }
             if (next >= context.end or (!self.is(next, "(") and !self.is(next, "["))) break;
-            end = (try self.closing(next, context.end) orelse return null) + 1;
+            end = (try self.closing(next, context.end) orelse return .{}) + 1;
         }
-        const node = try self.parse(context.start, end, context.depth + 1) orelse return null;
-        if (self.tree.nodes.items[node].start != context.start) return null;
-        return .{ .node = node, .next = end };
+        frame.operand_end = end;
+        frame.operand_from_parse = true;
+        try frames.append(self.allocator, .{ .parse = .{ .lower = start, .end = end, .mark = self.suffixes.items.len } });
+        return null;
     }
 
-    fn prefix(self: *Parser, context: Context) std.mem.Allocator.Error!?Expression {
-        if (self.is(context.start, "await") or self.is(context.start, "yield")) {
-            const operand = try self.operation(.{ .start = context.start + 1, .end = context.end, .precedence = 17, .depth = context.depth + 1 }) orelse return null;
-            const node = try self.tree.append(self.allocator, .{ .start = context.start, .end = operand.next, .value = .{ .await = .{ .keyword = context.start, .operand = operand.node } } });
-            return .{ .node = node, .next = operand.next };
+    fn advance(self: *Parser, frame: *Operation, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?Value {
+        const context = frame.context;
+        const index = self.skip(frame.left.next, context.end);
+        if (index >= context.end) return .{ .expression = frame.left };
+        frame.left.next = index;
+        if (self.is(index, "if") and context.precedence <= 4) {
+            frame.stage = .after_ternary_condition;
+            try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = index + 1, .end = context.end, .precedence = 4 } } });
+            return null;
         }
-        const logical = self.is(context.start, "not") or self.is(context.start, "!");
-        const sign = self.is(context.start, "+") or self.is(context.start, "-") or self.is(context.start, "~");
-        if (!logical and !sign) return self.atom(context);
-        const operand = try self.operation(.{ .start = context.start + 1, .end = context.end, .precedence = if (logical) 7 else 16, .depth = context.depth + 1 }) orelse return null;
-        const node = try self.tree.append(self.allocator, .{ .start = context.start, .end = operand.next, .value = .{ .unary = .{ .operator = context.start, .operand = operand.node } } });
-        return .{ .node = node, .next = operand.next };
+        if (self.is(index, "as") and context.precedence <= 3) {
+            frame.stage = .after_cast;
+            return null;
+        }
+        const priority = self.precedence(index) orelse return .{ .expression = frame.left };
+        if (priority < context.precedence) return .{ .expression = frame.left };
+        frame.operator = index;
+        frame.unary = false;
+        frame.stage = .operand;
+        try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = index + 1, .end = context.end, .precedence = priority + 1 } } });
+        return null;
     }
 
-    fn ternary(self: *Parser, context: Context, left: Expression) !?Expression {
-        const condition = try self.operation(.{ .start = left.next + 1, .end = context.end, .precedence = 4, .depth = context.depth + 1 }) orelse return null;
-        const separator = self.skip(condition.next, context.end);
-        if (separator >= context.end or !self.is(separator, "else")) return null;
-        const right = try self.operation(.{ .start = separator + 1, .end = context.end, .precedence = 4, .depth = context.depth + 1 }) orelse return null;
-        const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[left.node].start, .end = right.next, .value = .{ .conditional = .{ .condition = condition.node, .when_true = left.node, .when_false = right.node } } });
-        return .{ .node = node, .next = right.next };
-    }
-
-    fn cast(self: *Parser, context: Context, left: Expression) !?Expression {
-        const target = self.skip(left.next + 1, context.end);
-        if (target >= context.end or !self.name(target)) return null;
-        var end = target + 1;
-        if (end < context.end and self.is(end, "[")) end = (try self.closing(end, context.end) orelse return null) + 1;
-        const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[left.node].start, .end = end, .value = .{ .cast = .{ .operand = left.node, .target = target } } });
-        return .{ .node = node, .next = end };
-    }
-
-    fn operation(self: *Parser, original: Context) std.mem.Allocator.Error!?Expression {
-        var context = original;
-        context.start = self.skip(context.start, context.end);
-        if (context.depth >= max_nesting_depth or context.start >= context.end) return null;
-        var left = try self.prefix(context) orelse return null;
-        while (true) {
-            const index = self.skip(left.next, context.end);
-            if (index >= context.end) return left;
-            left.next = index;
-            if (self.is(index, "if") and context.precedence <= 4) {
-                left = try self.ternary(context, left) orelse return null;
-                continue;
-            }
-            if (self.is(index, "as") and context.precedence <= 3) {
-                left = try self.cast(context, left) orelse return null;
-                continue;
-            }
-            const priority = self.precedence(index) orelse return left;
-            if (priority < context.precedence) return left;
-            const right = try self.operation(.{ .start = index + 1, .end = context.end, .precedence = priority + 1, .depth = context.depth + 1 }) orelse return null;
-            const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[left.node].start, .end = right.next, .value = .{ .binary = .{ .operator = index, .left = left.node, .right = right.node } } });
-            left = .{ .node = node, .next = right.next };
+    fn stepContainer(self: *Parser, frame: *ContainerState, frames: *std.ArrayList(Frame), values: *std.ArrayList(Value)) std.mem.Allocator.Error!?Value {
+        const context = frame.context;
+        switch (frame.stage) {
+            .entries => {
+                if (!frame.initialized) {
+                    frame.initialized = true;
+                    if (self.is(context.start, "{")) frame.value = .{ .kind = .dictionary };
+                    frame.cursor = self.skip(context.start + 1, context.end - 1);
+                }
+                if (frame.cursor >= context.end - 1) {
+                    const node = try self.tree.append(self.allocator, .{ .start = context.start, .end = context.end, .value = .{ .container = frame.value } });
+                    return .{ .node = node };
+                }
+                frame.entry_start = frame.cursor;
+                frame.stage = .after_entry;
+                try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = frame.cursor, .end = context.end - 1 } } });
+                return null;
+            },
+            .after_entry => {
+                const first = values.pop().?.expression orelse return .{};
+                const next = self.skip(first.next, context.end - 1);
+                var entry: Entry = undefined;
+                if (frame.value.kind == .array) {
+                    entry = .{ .value = first.node };
+                    frame.cursor = next;
+                } else {
+                    if (next >= context.end - 1 or (!self.is(next, ":") and !self.is(next, "="))) return .{};
+                    frame.named = self.is(next, "=");
+                    if (frame.named and (self.tree.nodes.items[first.node].value != .name or first.next != frame.entry_start + 1)) return .{};
+                    frame.key = first.node;
+                    frame.stage = .after_value;
+                    try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = next + 1, .end = context.end - 1 } } });
+                    return null;
+                }
+                return self.storeEntry(frame, entry);
+            },
+            .after_value => {
+                const value = values.pop().?.expression orelse return .{};
+                frame.cursor = self.skip(value.next, context.end - 1);
+                return self.storeEntry(frame, .{ .key = frame.key, .value = value.node, .named_key = frame.named });
+            },
+            .finish => {
+                const node = try self.tree.append(self.allocator, .{ .start = context.start, .end = context.end, .value = .{ .container = frame.value } });
+                return .{ .node = node };
+            },
         }
     }
 
-    fn expression(self: *Parser, start: usize, end: usize, depth: usize) std.mem.Allocator.Error!?usize {
-        const value = try self.operation(.{ .start = start, .end = end, .depth = depth }) orelse return null;
-        return if (self.skip(value.next, end) == end) value.node else null;
+    fn storeEntry(self: *Parser, frame: *ContainerState, entry: Entry) std.mem.Allocator.Error!?Value {
+        const context = frame.context;
+        if (frame.value.kind == .dictionary and frame.style != null and frame.style.? != entry.named_key) return .{};
+        frame.style = entry.named_key;
+        const index = try self.tree.entry(self.allocator, entry);
+        if (frame.previous) |previous| self.tree.entries.items[previous].next = index else frame.value.first = index;
+        frame.previous = index;
+        if (frame.cursor == context.end - 1) {
+            frame.stage = .finish;
+            return null;
+        }
+        if (!self.is(frame.cursor, ",")) return .{};
+        frame.cursor = self.skip(frame.cursor + 1, context.end - 1);
+        if (frame.cursor == context.end - 1) {
+            frame.stage = .finish;
+            return null;
+        }
+        frame.stage = .entries;
+        return null;
     }
 };
 
 pub fn endingAt(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, end: usize) std.mem.Allocator.Error!?Tree {
     var parser = Parser{ .source = source, .tokens = tokens, .allocator = allocator, .tree = .{ .allocator = allocator } };
+    defer parser.suffixes.deinit(allocator);
     errdefer parser.tree.deinit();
-    parser.tree.root = try parser.parse(0, end, 0) orelse {
+    parser.tree.root = try parser.parse(0, end) orelse {
         parser.tree.deinit();
         return null;
     };
@@ -414,8 +642,9 @@ pub fn isNodePathSegment(source: []const u16, tokens: []const lexer.Token, index
 pub fn between(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, bounds: Bounds) std.mem.Allocator.Error!?Tree {
     if (bounds.start >= bounds.end or bounds.end > tokens.len) return null;
     var parser = Parser{ .source = source, .tokens = tokens, .allocator = allocator, .tree = .{ .allocator = allocator } };
+    defer parser.suffixes.deinit(allocator);
     errdefer parser.tree.deinit();
-    parser.tree.root = try parser.expression(bounds.start, bounds.end, 0) orelse {
+    parser.tree.root = try parser.expression(bounds.start, bounds.end) orelse {
         parser.tree.deinit();
         return null;
     };
@@ -426,6 +655,7 @@ pub fn initializer(allocator: std.mem.Allocator, source: []const u16, tokens: []
     var end = start;
     var nesting: usize = 0;
     var parser = Parser{ .source = source, .tokens = tokens, .allocator = allocator, .tree = .{ .allocator = allocator } };
+    defer parser.suffixes.deinit(allocator);
     errdefer parser.tree.deinit();
     while (end < tokens.len) : (end += 1) {
         if (nesting == 0 and (tokens[end].kind == .newline or tokens[end].kind == .eof or parser.is(end, ";"))) break;
@@ -436,7 +666,7 @@ pub fn initializer(allocator: std.mem.Allocator, source: []const u16, tokens: []
         }
     }
     if (nesting != 0) return null;
-    parser.tree.root = try parser.expression(start, end, 0) orelse {
+    parser.tree.root = try parser.expression(start, end) orelse {
         parser.tree.deinit();
         return null;
     };
@@ -468,7 +698,7 @@ test "receiver trees accept subscripts and reject unsupported groups malformed c
         defer tree.deinit();
         try std.testing.expect(tree.nodes.items.len > 0);
     }
-    inline for (.{ "nodes[]", "Node.new([)] )", "Node.new() +", "Node.new() if condition else" }) |input| {
+    inline for (.{ "nodes[]", "Node.new([)] )", "Node.new() +", "Node.new() if condition else", "[1 2]", "[-1 2]" }) |input| {
         const source = std.unicode.utf8ToUtf16LeStringLiteral(input);
         const tokens = try lexer.lex(allocator, source);
         defer allocator.free(tokens);
@@ -484,7 +714,7 @@ test "receiver trees accept subscripts and reject unsupported groups malformed c
     }
 }
 
-test "receiver trees accept long postfix chains and bound recursive grouped initializers" {
+test "receiver trees accept long postfix chains and deeply nested grouped initializers" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const source = std.unicode.utf8ToUtf16LeStringLiteral("(\n Node.new()\n).get_parent()\n");
@@ -503,15 +733,49 @@ test "receiver trees accept long postfix chains and bound recursive grouped init
     defer allocator.free(accepted_tokens);
     var accepted_tree = try endingAt(allocator, accepted, accepted_tokens, accepted_tokens.len - 1) orelse return error.TestUnexpectedResult;
     accepted_tree.deinit();
-    const rejected_text = comptime blk: {
+    const nested_text = comptime blk: {
         var value: []const u8 = "Node";
-        for (0..max_nesting_depth) |_| value = "(" ++ value ++ ")";
+        for (0..1000) |_| value = "(" ++ value ++ ")";
         break :blk value;
     };
-    const rejected = std.unicode.utf8ToUtf16LeStringLiteral(rejected_text);
-    const rejected_tokens = try lexer.lex(allocator, rejected);
-    defer allocator.free(rejected_tokens);
-    try std.testing.expect(try endingAt(allocator, rejected, rejected_tokens, rejected_tokens.len - 1) == null);
+    const nested = std.unicode.utf8ToUtf16LeStringLiteral(nested_text);
+    const nested_tokens = try lexer.lex(allocator, nested);
+    defer allocator.free(nested_tokens);
+    var nested_tree = try endingAt(allocator, nested, nested_tokens, nested_tokens.len - 1) orelse return error.TestUnexpectedResult;
+    nested_tree.deinit();
+}
+
+test "receiver trees keep deep unary await and nested container chains on heap stacks" {
+    @setEvalBranchQuota(100_000);
+    const allocator = std.testing.allocator;
+    const deep_unary = comptime blk: {
+        var value: []const u8 = "value";
+        for (0..600) |_| value = "-" ++ value;
+        break :blk value;
+    };
+    const nested_containers = comptime blk: {
+        var value: []const u8 = "0";
+        for (0..600) |_| value = "[" ++ value ++ "]";
+        break :blk value;
+    };
+    const awaited = comptime blk: {
+        var value: []const u8 = "make()";
+        for (0..600) |_| value = "(await " ++ value ++ ")";
+        break :blk value;
+    };
+    const indexed = comptime blk: {
+        var value: []const u8 = "0";
+        for (0..600) |_| value = "[" ++ value ++ "]";
+        break :blk value;
+    };
+    inline for (.{ deep_unary, nested_containers, awaited, indexed }) |input| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(input);
+        const tokens = try lexer.lex(allocator, source);
+        defer allocator.free(tokens);
+        var tree = try initializer(allocator, source, tokens, 0) orelse return error.TestUnexpectedResult;
+        defer tree.deinit();
+        try std.testing.expect(tree.nodes.items.len > 600);
+    }
 }
 
 test "receiver trees retain long subscript and cast chains in order" {
