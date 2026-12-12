@@ -1447,8 +1447,27 @@ const Walk = struct {
         const single = close == call + 3;
         const readable = close == call + 5 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
         if ((!single and !readable) or close != end - 1) return false;
-        const binding = input.local(self.result, first, depth, call + 2) orelse return false;
+        const binding = try self.attachArgument(call + 2, call + 3, depth, first) orelse return false;
         return self.attachNode(binding, call, parent);
+    }
+
+    /// Resolves the child argument of an attachment. A plain local already has
+    /// a node entry; an inline construction such as
+    /// `add_child(preload("res://widget.gd").new())` is proven here and
+    /// appended as a fresh dynamic node. Anything else stays unproven.
+    fn attachArgument(self: *Walk, begin: usize, end: usize, depth: usize, first: usize) std.mem.Allocator.Error!?usize {
+        const input = self.input;
+        const result = self.result;
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
+            return input.local(result, first, depth, begin);
+        }
+        const initializer = (try self.construction(begin, end, depth + 1)) orelse return null;
+        try result.nodes.append(self.allocator, .{
+            .variable = .{ .file = input.file, .index = begin },
+            .initializer = initializer,
+            .depth = depth,
+        });
+        return result.nodes.items.len - 1;
     }
 
     fn deferredAttach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
@@ -1481,14 +1500,18 @@ const Walk = struct {
             if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
         }
         const child = args.get(0) orelse return false;
-        if (child.end != child.start + 1 or input.tokens[child.start].kind != .identifier) return false;
-        const binding = input.local(self.result, first, depth, child.start) orelse return false;
+        const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
         return self.attachNode(binding, call, parent);
     }
 
     fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16) std.mem.Allocator.Error!bool {
         const result = self.result;
         result.touched = true;
+        // An inline construction has no name of its own: the attachment never
+        // becomes a path unless the script named it first, so the entry is
+        // dropped again and the call stays unproven.
+        const disposable = binding + 1 == result.nodes.items.len and result.nodes.items[binding].path == null;
+        defer if (disposable and result.nodes.items[binding].path == null) result.nodes.shrinkRetainingCapacity(binding);
         // Direct and deferred add_child calls keep the
         // explicit name when it is unique; a path collision is rejected below.
         // The `internal` argument would hide the node from path lookup.
