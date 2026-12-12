@@ -220,11 +220,17 @@ fn equality(operation: Binary) bool {
     const left = operation.left;
     const right = operation.right;
     if (!equalityType(left, operation.godot3) or !equalityType(right, operation.godot3)) return false;
-    if (std.mem.eql(u8, left, right) or (numeric(left) and numeric(right))) return true;
+    // Godot 4's typed string operators compare String with StringName. In
+    // Godot 3 DEFAULT_OP_STR_NULL is registered for both String and NodePath
+    // and accepts either as the right operand (NodePath derives from String).
+    const strings = if (operation.godot3)
+        stringLike(left) and stringLike(right)
+    else
+        isStringFamily(left, false) and isStringFamily(right, false);
+    if (strings or (numeric(left) and numeric(right))) return true;
+    if (std.mem.eql(u8, left, right)) return true;
     if (std.mem.eql(u8, left, "Nil") or std.mem.eql(u8, right, "Nil")) return true;
-    const other = if (operation.godot3) "NodePath" else "StringName";
-    return (std.mem.eql(u8, left, "String") and std.mem.eql(u8, right, other)) or
-        (std.mem.eql(u8, left, other) and std.mem.eql(u8, right, "String"));
+    return false;
 }
 
 const Comparison = enum { less, less_equal, greater, greater_equal };
@@ -242,18 +248,27 @@ fn isStringFamily(name: []const u8, godot3: bool) bool {
     return !godot3 and std.mem.eql(u8, name, "StringName");
 }
 
+fn stringLike(name: []const u8) bool {
+    return std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "NodePath");
+}
+
 fn comparison(context: Context, operation: Binary) bool {
     const operator = comparisonOperator(context, operation.index) orelse return false;
     const left = operation.left;
     const right = operation.right;
     if (numeric(left) and numeric(right)) return true;
+    // Godot 3 dispatches ordered comparison on the left operand, and only
+    // DEFAULT_OP_STR for String accepts a NodePath right operand.
+    if (operation.godot3 and std.mem.eql(u8, left, "String") and stringLike(right)) {
+        // Godot 3.6.2 registers > and >= for String < NodePath but crashes evaluating them.
+        if (std.mem.eql(u8, right, "NodePath")) {
+            return operator == .less or operator == .less_equal;
+        }
+        return true;
+    }
     const same = std.mem.eql(u8, left, right);
     if (same and std.mem.eql(u8, left, "bool")) return operator == .less or operator == .greater;
     if (same and isStringFamily(left, operation.godot3)) return true;
-    if (operation.godot3 and std.mem.eql(u8, left, "String") and std.mem.eql(u8, right, "NodePath")) {
-        // Godot 3.6.2 registers > and >= for this pair but crashes evaluating them.
-        return operator == .less or operator == .less_equal;
-    }
     if (!same) return false;
     if (std.mem.eql(u8, left, "Array")) {
         return !operation.godot3 or operator == .less or operator == .greater;
@@ -407,6 +422,9 @@ test "comparison rules follow each generation's registered Variant operators" {
         .{ .operator = ">", .left = "String", .right = "NodePath", .godot3 = true, .expected = null },
         .{ .operator = ">=", .left = "String", .right = "NodePath", .godot3 = true, .expected = null },
         .{ .operator = "<", .left = "NodePath", .right = "String", .godot3 = true, .expected = null },
+        .{ .operator = ">", .left = "NodePath", .right = "String", .godot3 = true, .expected = null },
+        .{ .operator = "<", .left = "NodePath", .right = "String", .godot3 = false, .expected = null },
+        .{ .operator = "<", .left = "String", .right = "NodePath", .godot3 = false, .expected = null },
         .{ .operator = "<", .left = "StringName", .right = "StringName", .godot3 = false, .expected = "bool" },
         .{ .operator = "<", .left = "StringName", .right = "StringName", .godot3 = true, .expected = null },
         .{ .operator = "<=", .left = "StringName", .right = "StringName", .godot3 = false, .expected = "bool" },
@@ -423,6 +441,36 @@ test "comparison rules follow each generation's registered Variant operators" {
         .{ .operator = "<", .left = "Vector2", .right = "Vector2", .godot3 = true, .expected = "bool" },
         .{ .operator = ">=", .left = "Vector4i", .right = "Vector4i", .godot3 = false, .expected = "bool" },
         .{ .operator = ">=", .left = "Dictionary", .right = "Dictionary", .godot3 = false, .expected = null },
+    };
+    for (cases) |case| {
+        const source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case.operator);
+        defer std.testing.allocator.free(source);
+        const tokens = try lexer.lex(std.testing.allocator, source);
+        defer std.testing.allocator.free(tokens);
+        const actual = binary(.{ .source = source, .tokens = tokens }, .{ .index = 0, .left = case.left, .right = case.right, .godot3 = case.godot3 });
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, actual orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(actual == null);
+        }
+    }
+}
+
+test "equality rules follow each generation's registered Variant operators" {
+    const Case = struct { operator: []const u8, left: []const u8, right: []const u8, godot3: bool, expected: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .operator = "==", .left = "String", .right = "NodePath", .godot3 = true, .expected = "bool" },
+        .{ .operator = "!=", .left = "NodePath", .right = "String", .godot3 = true, .expected = "bool" },
+        .{ .operator = "==", .left = "NodePath", .right = "NodePath", .godot3 = true, .expected = "bool" },
+        .{ .operator = "==", .left = "String", .right = "NodePath", .godot3 = false, .expected = null },
+        .{ .operator = "==", .left = "NodePath", .right = "String", .godot3 = false, .expected = null },
+        .{ .operator = "==", .left = "StringName", .right = "String", .godot3 = false, .expected = "bool" },
+        .{ .operator = "!=", .left = "String", .right = "StringName", .godot3 = false, .expected = "bool" },
+        .{ .operator = "==", .left = "StringName", .right = "String", .godot3 = true, .expected = null },
+        .{ .operator = "==", .left = "Nil", .right = "bool", .godot3 = true, .expected = "bool" },
+        .{ .operator = "==", .left = "bool", .right = "Nil", .godot3 = false, .expected = "bool" },
+        .{ .operator = "==", .left = "PoolIntArray", .right = "PackedInt32Array", .godot3 = true, .expected = null },
+        .{ .operator = "==", .left = "int", .right = "String", .godot3 = false, .expected = null },
     };
     for (cases) |case| {
         const source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case.operator);
