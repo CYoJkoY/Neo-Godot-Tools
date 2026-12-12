@@ -348,14 +348,6 @@ const Walk = struct {
         return input.is(function + 4, ")") or (input.is(function + 4, ":") and input.is(function + 5, "bool") and input.is(function + 6, ")"));
     }
 
-    fn helperHeader(self: *const Walk, start: usize, end: usize, factory: bool) bool {
-        const input = self.input;
-        if (!input.is(start + 2, "(") or !input.is(start + 3, ")")) return false;
-        if (end == start + 5) return input.is(start + 4, ":");
-        if (end != start + 7 or !input.is(start + 4, "->") or !input.is(start + 6, ":")) return false;
-        return if (factory) input.tokens[start + 5].kind == .identifier and !input.is(start + 5, "void") else input.is(start + 5, "void");
-    }
-
     /// A plain function header `func name(<params>):` or
     /// `func name(<params>) -> void:`. Parameters are validated separately by
     /// `factoryParameters`; this only checks the shape around them.
