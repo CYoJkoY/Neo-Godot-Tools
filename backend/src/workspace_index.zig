@@ -100,7 +100,7 @@ fn sceneJoin(allocator: Allocator, base: []const u8, path: []const u8) Allocator
 }
 
 fn simpleScenePath(path: []const u8) bool {
-    if (path.len == 0 or path.len > 1024 or std.mem.indexOfAny(u8, path, ":%\\\x00\r\n") != null) return false;
+    if (path.len == 0 or std.mem.indexOfAny(u8, path, ":%\\\x00\r\n") != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
@@ -262,7 +262,7 @@ pub const Store = struct {
             const parent = node.parent.?;
             if (!simpleScenePath(name) or std.mem.indexOfScalar(u8, name, '/') != null) continue;
             const root_child = std.mem.eql(u8, parent, ".");
-            if (!root_child and (!simpleScenePath(parent) or parent.len + name.len + 1 > 1024)) continue;
+            if (!root_child and !simpleScenePath(parent)) continue;
             const path = if (root_child) try retained.dupe(u8, name) else try retained.print("{s}/{s}", .{ parent, name });
             const slot = try target.nodes.getOrPut(retained, path);
             slot.value_ptr.* = if (slot.found_existing) null else try makeSceneNode(retained, root, uri, node);
@@ -1017,7 +1017,6 @@ pub const Store = struct {
         var children = base.iterator();
         while (children.next()) |entry| {
             const child_path = entry.key_ptr.*;
-            if (child_path.len + path.len > 1023) continue;
             var child = entry.value_ptr.*;
             if (child) |*value| if (value.owner) |owner| {
                 value.owner = try sceneJoin(arena, path, owner);
@@ -3481,6 +3480,75 @@ test "scene paths and constructors use long literals beyond the former 1024-byte
             const offset = std.mem.indexOfPos(u16, source, cursor, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             cursor = offset + 6;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(widget_uri, result.locations[0].uri);
+        }
+    }
+}
+
+test "scene node paths beyond 1024 bytes resolve through nested parents and inherited branches" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const widget_uri = root ++ "/widget.gd";
+    const base_uri = root ++ "/base.tscn";
+    const scene_uri = root ++ "/main.tscn";
+    const segment = comptime blk: {
+        var data: [60]u8 = undefined;
+        @memset(&data, 'S');
+        break :blk data;
+    };
+    const deep = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}/{s}", .{
+        segment, segment, segment, segment, segment, segment, segment, segment, segment, segment, segment,
+        segment, segment, segment, segment, segment, segment, segment, segment, segment, segment, segment,
+    });
+    defer allocator.free(deep);
+    const source_text = try std.fmt.allocPrint(allocator, "extends Control\nfunc inspect():\n\t$Branch/{s}/Leaf.marker\n\tget_node(\"Branch/{s}/Leaf\").marker\n", .{ deep, deep });
+    defer allocator.free(source_text);
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, source_text);
+    defer allocator.free(source);
+    inline for (.{ true, false }) |godot3| {
+        const id = if (godot3) "1" else "\"1_caller\"";
+        const widget_id = if (godot3) "2" else "\"2_widget\"";
+        const base_id = if (godot3) "3" else "\"3_base\"";
+        const format = if (godot3) "2" else "3";
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, source);
+        try store.put(2, widget_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        var base_text: std.ArrayList(u8) = .empty;
+        defer base_text.deinit(allocator);
+        try base_text.appendSlice(allocator, "[gd_scene format=" ++ format ++ "]\n");
+        try base_text.appendSlice(allocator, "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=" ++ widget_id ++ "]\n");
+        try base_text.appendSlice(allocator, "[node name=\"Root\" type=\"Control\"]\n");
+        var parent: std.ArrayList(u8) = .empty;
+        defer parent.deinit(allocator);
+        try parent.appendSlice(allocator, ".");
+        for (0..22) |_| {
+            const line = try std.fmt.allocPrint(allocator, "[node name=\"{s}\" type=\"Control\" parent=\"{s}\"]\n", .{ segment, parent.items });
+            defer allocator.free(line);
+            try base_text.appendSlice(allocator, line);
+            if (std.mem.eql(u8, parent.items, ".")) parent.clearRetainingCapacity() else try parent.append(allocator, '/');
+            try parent.appendSlice(allocator, &segment);
+        }
+        const leaf = try std.fmt.allocPrint(allocator, "[node name=\"Leaf\" type=\"Label\" parent=\"{s}\"]\nscript = ExtResource({s})\n", .{ parent.items, widget_id });
+        defer allocator.free(leaf);
+        try base_text.appendSlice(allocator, leaf);
+        try store.setScene(base_uri, base_text.items);
+        const scene_text = try std.fmt.allocPrint(allocator, "[gd_scene format={s}]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id={s}]\n" ++
+            "[ext_resource type=\"PackedScene\" path=\"res://base.tscn\" id={s}]\n" ++
+            "[node name=\"Root\"]\nscript = ExtResource({s})\n[node name=\"Branch\" parent=\".\" instance=ExtResource({s})]\n", .{ format, id, base_id, id, base_id });
+        defer allocator.free(scene_text);
+        try store.setScene(scene_uri, scene_text);
+        const member = std.unicode.utf8ToUtf16LeStringLiteral(".marker");
+        var cursor: usize = 0;
+        for (0..2) |_| {
+            const offset = std.mem.indexOfPos(u16, source, cursor, member).?;
+            cursor = offset + member.len;
+            const result = try store.query(2, caller_uri, offset + 1, true, true);
             try std.testing.expect(result.resolved);
             try std.testing.expectEqualStrings(widget_uri, result.locations[0].uri);
         }
