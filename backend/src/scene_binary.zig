@@ -381,14 +381,16 @@ fn readScalar(reader: *Reader, allocator: Allocator, strings: [][]const u8, exte
             if (!is3) return error.Unsupported;
             // Godot 3 stores an Image as an encoding tag. RAW follows with
             // width/height/mipmaps/format, and every non-empty encoding ends
-            // with a padded byte payload. The format's version bits only
-            // affect how the engine interprets the pixels, not the layout, so
-            // the payload is skipped for any format.
+            // with a padded byte payload. Only encodings 2 and 3 name a known
+            // codec, but the engine reads every other non-empty encoding as a
+            // compressed payload too and only leaves the Image empty, so the
+            // payload is skipped for any encoding. The format's version bits
+            // only affect how the engine interprets the pixels, not the
+            // layout, so the payload is skipped for any format as well.
             switch (try reader.int(u32)) {
                 0 => return .{ .value = .other },
                 1 => _ = try reader.take(16),
-                2, 3 => {},
-                else => return error.Unsupported,
+                else => {},
             }
             try skipBytePayload(reader);
             return .{ .value = .other };
@@ -985,7 +987,7 @@ test "Godot 3 packed real and color arrays follow the file real precision" {
 }
 
 test "Godot 3 legacy image variants are skipped through their declared payload" {
-    var bytes: [160]u8 = @splat(0);
+    var bytes: [192]u8 = @splat(0);
     var end: usize = 0;
     const raw = [_]struct { encoding: u32, extra: []const u32, length: u32 }{
         .{ .encoding = 0, .extra = &.{}, .length = 0 },
@@ -996,6 +998,10 @@ test "Godot 3 legacy image variants are skipped through their declared payload" 
         .{ .encoding = 1, .extra = &.{ 2, 2, 0, 0xff00_0002 }, .length = 3 },
         .{ .encoding = 2, .extra = &.{}, .length = 7 },
         .{ .encoding = 3, .extra = &.{}, .length = 9 },
+        // Unknown encodings are still compressed payloads to the engine; it
+        // only fails to unpack them into an Image.
+        .{ .encoding = 4, .extra = &.{}, .length = 6 },
+        .{ .encoding = 0xffff, .extra = &.{}, .length = 2 },
     };
     for (raw) |image| {
         std.mem.writeInt(u32, bytes[end..][0..4], Variant.legacy_image, .little);
@@ -1020,9 +1026,6 @@ test "Godot 3 legacy image variants are skipped through their declared payload" 
     try std.testing.expectEqual(@as(i64, 42), (try readVariant(&reader, std.testing.allocator, &.{}, externals, 3, true)).integer);
     var modern = Reader{ .source = bytes[0..8] };
     try std.testing.expectError(error.Unsupported, readVariant(&modern, std.testing.allocator, &.{}, externals, 6, false));
-
-    var unknown = Reader{ .source = &(.{ 21, 0, 0, 0, 9, 0, 0, 0 }) };
-    try std.testing.expectError(error.Unsupported, readVariant(&unknown, std.testing.allocator, &.{}, externals, 3, true));
 
     var truncated = Reader{ .source = &(.{ 21, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0, 1, 2, 3 }) };
     try std.testing.expectError(error.InvalidScene, readVariant(&truncated, std.testing.allocator, &.{}, externals, 3, true));
