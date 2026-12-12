@@ -287,6 +287,87 @@ const Walk = struct {
         return path;
     }
 
+    /// Resolves a plain identifier used as a path segment to the value of a
+    /// class-level `const NAME = <string expression>` in the same file. Only
+    /// constant string expressions are followed: a declaration that is not a
+    /// class constant, is declared after the use, or is reassigned anywhere in
+    /// the file stays unproven. The result is owned by the caller.
+    fn constantPath(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        const tokens = input.tokens;
+        if (depth >= self.token_budget) return null;
+        if (tokens[index].kind != .identifier) return null;
+        const name = input.text(index);
+        for (tokens, 0..) |_, declaration| {
+            if (declaration >= index) break;
+            if (!input.is(declaration, "const")) continue;
+            if (declaration + 1 >= tokens.len or !std.mem.eql(u16, input.text(declaration + 1), name)) continue;
+            // A class constant sits at the class body indent; a same-named
+            // local constant inside a function does not carry across scopes.
+            if (!self.classLevel(declaration)) return null;
+            const end = self.lineEnd(declaration);
+            var value_start = declaration + 2;
+            if (value_start < end and input.is(value_start, ":")) {
+                value_start += 1;
+                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+                value_start += 1;
+            }
+            if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
+            // Any later assignment to the name would make the value dynamic.
+            for (tokens[value_start + 1 ..], value_start + 1..) |_, assignment| {
+                if (!std.mem.eql(u16, input.text(assignment), name)) continue;
+                // A read is not a reassignment: only an operator directly after
+                // the name changes it, and a dot after it is a member access.
+                if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
+                if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
+                    input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return null;
+            }
+            return try self.staticPathExpression(value_start + 1, end, depth + 1);
+        }
+        return null;
+    }
+
+    /// True when the token sits at the class body rather than inside a
+    /// function, suite or nested class. The outermost `func` has the smallest
+    /// indent, so any token indented at most that far is class level.
+    fn classLevel(self: *const Walk, index: usize) bool {
+        const tokens = self.input.tokens;
+        var function_indent: ?usize = null;
+        for (tokens, 0..) |token, cursor| {
+            if (cursor >= index) break;
+            if (!self.input.is(cursor, "func")) continue;
+            if (function_indent == null or token.indent < function_indent.?) function_indent = token.indent;
+        }
+        return if (function_indent) |indent| tokens[index].indent <= indent else true;
+    }
+
+    /// Folds a path argument made of plain string literals and class
+    /// constants joined by `+`. Returns an owned string.
+    fn staticPathExpression(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        if (depth >= self.token_budget) return null;
+        if (begin >= end) return null;
+        var path: std.ArrayList(u16) = .empty;
+        errdefer path.deinit(self.allocator);
+        var cursor = begin;
+        while (cursor < end) {
+            const token = input.tokens[cursor];
+            if (token.kind == .string) {
+                const segment = quotedPath(input.text(cursor)) orelse return null;
+                try path.appendSlice(self.allocator, segment);
+            } else {
+                const value = (try self.constantPath(cursor, depth + 1)) orelse return null;
+                defer self.allocator.free(value);
+                try path.appendSlice(self.allocator, value);
+            }
+            cursor += 1;
+            if (cursor == end) break;
+            if (!input.is(cursor, "+") or cursor + 1 >= end) return null;
+            cursor += 1;
+        }
+        return try path.toOwnedSlice(self.allocator);
+    }
+
     /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`
     /// initializer, relative to the script's own node.
     fn nodePath(self: *Walk, begin: usize, end: usize) std.mem.Allocator.Error!?[]const u16 {
@@ -298,20 +379,8 @@ const Walk = struct {
         {
             const first = begin + 2;
             const limit = end - 1;
-            if (first >= limit or tokens[first].kind != .string) return null;
-            var path: std.ArrayList(u16) = .empty;
-            defer path.deinit(self.allocator);
-            var cursor = first;
-            while (cursor < limit) {
-                if (tokens[cursor].kind != .string) return null;
-                const segment = quotedPath(input.text(cursor)) orelse return null;
-                try path.appendSlice(self.allocator, segment);
-                cursor += 1;
-                if (cursor == limit) break;
-                if (!input.is(cursor, "+") or cursor + 1 >= limit) return null;
-                cursor += 1;
-            }
-            return try self.allocator.dupe(u16, path.items);
+            if (first >= limit) return null;
+            return self.staticPathExpression(first, limit, 0);
         }
         if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
         var tree = try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
