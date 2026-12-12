@@ -1329,6 +1329,11 @@ already owned by another node, or a node still lives under the old path; those c
 conservative instead of producing a stale path. An explicit local type must match the constructed
 script type or an indexed native ancestor. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true` or reads the function's sole untyped or `bool` parameter.
+An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
+skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
+receiver. Number literals are only decided when their text matches, since different spellings can
+compare equal at runtime. An `else` or `elif` suite is not followed: the walk stops there
+conservatively, so nodes attached in it stay unproven.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
 Godot 4 and `.instance()` in Godot 3 resolve the preloaded scene's root node, so its native type and
 attached script become the dynamic node's type. A static literal
