@@ -1349,6 +1349,13 @@ are catch-alls, and a `when` guard is decided only when it is a literal (`_ when
 `_ when flag` is not). A wildcard inside a compound pattern such as `[_, name]` is not a catch-all, and
 a later wildcard is not trusted while an earlier pattern may still match. Godot 4's inline match
 suites (`match x: 1: ...`) and Godot 3 match-level `continue` remain unsupported.
+Block `for name in <iterable>:` and `while <condition>:` headers open a loop frame. The body is walked
+once, and the loop is settled only when that pass left the tracked graph unchanged: a node created,
+attached or renamed in the body could be reached again on a later pass, so a loop that changes the
+graph is treated like an undecided branch and a later statement falls back to `Node`. A provably
+false `while` condition skips the body as dead. A query inside the loop body still resolves
+attachments made above it, since they exist whenever the query line is reached. Loops in a factory or
+attachment helper follow the same rule, so a helper whose loop attaches nodes stays unproven.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
 Godot 4 and `.instance()` in Godot 3 resolve the preloaded scene's root node, so its native type and
 attached script become the dynamic node's type. A static literal

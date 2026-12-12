@@ -4210,6 +4210,58 @@ test "match suites follow only provable branches" {
     }
 }
 
+test "loop suites follow a stable first pass but never trust an unstable one" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            // A for loop whose body leaves the graph unchanged cannot change it
+            // on a later pass, so the attachment after it is still provable.
+            .{ "for item in items:\n\t\tpass\n\tadd_child(child)\n", "Label" },
+            // The same holds for a while loop with an undecidable condition.
+            .{ "while flag:\n\t\tpass\n\tadd_child(child)\n", "Label" },
+            // Attaching inside the loop could run again and collide, so the
+            // loop stays uncertain and a later statement is not trusted.
+            .{ "for item in items:\n\t\tadd_child(child)\n", "Node" },
+            // A provably false while body is dead and cannot run at all, so
+            // the loop is settled and a later attachment stays provable.
+            .{ "while false:\n\t\tpass\n\tadd_child(child)\n", "Label" },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(items, flag):\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
+                "\tget_node(\"Maybe\").");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const context = try store.nativeContext(root ++ "/caller.gd", source.len, catalog.value);
+            try std.testing.expect(context.member);
+            if (case[1].len == 0) {
+                try std.testing.expect(context.owner == null);
+            } else {
+                try std.testing.expectEqualStrings(case[1], context.owner orelse return error.TestUnexpectedResult);
+            }
+        }
+        // A query inside the loop body keeps the baseline behavior: the
+        // attachment made there exists whenever the query line is reached.
+        const inside = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(items):\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n" ++
+            "\tfor item in items:\n\t\tadd_child(child)\n\t\t$Maybe.");
+        try store.put(store.revision + 1, root ++ "/caller.gd", inside);
+        const context = try store.nativeContext(root ++ "/caller.gd", inside.len, catalog.value);
+        try std.testing.expect(context.member);
+        try std.testing.expectEqualStrings("Label", context.owner orelse return error.TestUnexpectedResult);
+    }
+}
+
 test "dynamic scene constructors accept arguments without evaluating them" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
