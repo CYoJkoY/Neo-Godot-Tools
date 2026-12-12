@@ -1323,7 +1323,10 @@ to a local, followed by `child.name = "..."` or the native `child.set_name("..."
 `add_child(child)` or `parent.add_child(child)`. Untyped local aliases declared with `var alias = child`
 or `var alias := child` can rename and attach the same node or act as its parent. The analysis tracks
 alias chains by the original constructor and rejects reassignment, unknown mutations and duplicate
-attachments through any binding. An explicit local type must match the constructed
+attachments through any binding. A rename after attachment remains provable: the node keeps its
+parent and only the final path segment changes, unless the binding is a path alias, the new path is
+already owned by another node, or a node still lives under the old path; those cases stay
+conservative instead of producing a stale path. An explicit local type must match the constructed
 script type or an indexed native ancestor. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true` or reads the function's sole untyped or `bool` parameter.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in

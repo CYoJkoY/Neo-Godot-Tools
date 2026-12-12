@@ -702,9 +702,31 @@ const Walk = struct {
             if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[begin + 4].kind == .string) {
                 const literal = input.text(begin + 4);
                 const node = &result.nodes.items[binding.alias_of orelse node_index];
-                if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.path != null or node.initializer == null) return false;
+                if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.initializer == null) return false;
                 node.name = literal[1 .. literal.len - 1];
                 node.calls_set_name = node.calls_set_name or name_call;
+                // Renaming an attached node after `add_child` is still
+                // statically provable: the node keeps its parent and only the
+                // final segment changes. Path aliases, descendants of the old
+                // path and a name already taken by another node stay unproven.
+                if (node.path) |previous| {
+                    if (node.path_alias) return false;
+                    const name = node.name.?;
+                    const parent = if (std.mem.lastIndexOfScalar(u16, previous, '/')) |slash| previous[0..slash] else previous[0..0];
+                    const separator: usize = if (parent.len == 0) 0 else 1;
+                    const renamed = try self.allocator.alloc(u16, parent.len + separator + name.len);
+                    @memcpy(renamed[0..parent.len], parent);
+                    if (separator == 1) renamed[parent.len] = '/';
+                    @memcpy(renamed[parent.len + separator ..], name);
+                    const self_index = binding.alias_of orelse node_index;
+                    for (result.nodes.items, 0..) |other, other_index| {
+                        if (other_index == self_index) continue;
+                        const path = other.path orelse continue;
+                        if (std.mem.eql(u16, path, renamed)) return false;
+                        if (std.mem.startsWith(u16, path, previous) and (path.len == previous.len or path[previous.len] == '/')) return false;
+                    }
+                    node.path = renamed;
+                }
                 return true;
             }
         }
