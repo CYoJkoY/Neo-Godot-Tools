@@ -4034,6 +4034,42 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
     }
 }
 
+test "dynamic scene nodes renamed after attachment keep their parent and reject collisions" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Taken\" type=\"Control\" parent=\".\"]\n");
+        inline for ([_]struct { statements: []const u8, expression: []const u8, expected: bool }{
+            // A rename after attachment only changes the last path segment.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$Second.marker", .expected = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            // The old path no longer exists after the rename.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$First.marker", .expected = false },
+            // Renaming onto an existing node is a collision.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Taken\"\n", .expression = "$Taken.marker", .expected = false },
+            // A descendant of the old path would go stale.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Nested\"\n\t$First.add_child(nested)\n\tchild.name = \"Second\"\n", .expression = "$First/Nested.marker", .expected = false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statements ++ "\t" ++ case.expression ++ "\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case.expected, result.resolved);
+            if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic scene helpers stop at a provable return but keep unproven ones uncertain" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
