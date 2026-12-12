@@ -303,10 +303,11 @@ const Walk = struct {
     }
 
     /// Resolves a plain identifier used as a path segment to the value of a
-    /// class-level `const NAME = <string expression>` in the same file. Only
-    /// constant string expressions are followed: a declaration that is not a
-    /// class constant, is declared after the use, or is reassigned anywhere in
-    /// the file stays unproven. The result is owned by the caller.
+    /// `const NAME = <string expression>` in the same file. A class constant
+    /// or a function-local constant at the queried indent is followed; a
+    /// constant from another function or suite does not carry across scopes.
+    /// A declaration after the use or a reassigned name stays unproven. The
+    /// result is owned by the caller.
     fn constantPath(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         const tokens = input.tokens;
@@ -317,9 +318,7 @@ const Walk = struct {
             if (declaration >= index) break;
             if (!input.is(declaration, "const")) continue;
             if (declaration + 1 >= tokens.len or !std.mem.eql(u16, input.text(declaration + 1), name)) continue;
-            // A class constant sits at the class body indent; a same-named
-            // local constant inside a function does not carry across scopes.
-            if (!self.classLevel(declaration)) return null;
+            if (!self.visibleConstant(declaration, index)) return null;
             const end = self.lineEnd(declaration);
             var value_start = declaration + 2;
             if (value_start < end and input.is(value_start, ":")) {
@@ -328,18 +327,55 @@ const Walk = struct {
                 value_start += 1;
             }
             if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
-            // Any later assignment to the name would make the value dynamic.
-            for (tokens[value_start + 1 ..], value_start + 1..) |_, assignment| {
-                if (!std.mem.eql(u16, input.text(assignment), name)) continue;
-                // A read is not a reassignment: only an operator directly after
-                // the name changes it, and a dot after it is a member access.
-                if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
-                if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
-                    input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return null;
-            }
+            if (self.reassigned(name, value_start + 1)) return null;
             return try self.staticPathExpression(value_start + 1, end, depth + 1);
         }
         return null;
+    }
+
+    /// True when a `const` declaration is visible at `index`: either a class
+    /// constant, or a local constant declared at the function body indent
+    /// before the use. A constant declared inside a branch or loop body stays
+    /// out of scope because its suite may not run; locals of another function
+    /// do not carry across either.
+    fn visibleConstant(self: *const Walk, declaration: usize, index: usize) bool {
+        if (self.classLevel(declaration)) return true;
+        const tokens = self.input.tokens;
+        var function: ?usize = null;
+        for (tokens, 0..) |_, cursor| {
+            if (cursor >= index) break;
+            if (!self.input.is(cursor, "func")) continue;
+            if (tokens[cursor].indent < tokens[index].indent) function = cursor;
+        }
+        const header = function orelse return false;
+        if (declaration <= header) return false;
+        // The function body indent is the first line deeper than the header.
+        var body_indent: ?usize = null;
+        for (tokens[header + 1 .. declaration]) |token| {
+            if (token.kind == .newline or token.kind == .eof) continue;
+            if (token.indent <= tokens[header].indent) continue;
+            body_indent = token.indent;
+            break;
+        }
+        const indent = body_indent orelse return false;
+        return tokens[declaration].indent == indent and tokens[index].indent >= indent;
+    }
+
+    /// True when `name` is assigned again after `from`, which makes a folded
+    /// constant value dynamic. A read is not a reassignment: only an operator
+    /// directly after the name changes it, and a dot after it is a member
+    /// access.
+    fn reassigned(self: *const Walk, name: []const u16, from: usize) bool {
+        const input = self.input;
+        const tokens = input.tokens;
+        for (tokens[from..], from..) |_, assignment| {
+            if (!std.mem.eql(u16, input.text(assignment), name)) continue;
+            if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
+            if (assignment + 1 >= tokens.len) continue;
+            if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
+                input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return true;
+        }
+        return false;
     }
 
     /// True when the token sits at the class body rather than inside a
@@ -661,13 +697,7 @@ const Walk = struct {
                 value_start += 1;
             }
             if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
-            // Any later assignment to the name would make the value dynamic.
-            for (tokens[value_start + 1 ..], value_start + 1..) |_, assignment| {
-                if (!std.mem.eql(u16, input.text(assignment), name)) continue;
-                if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
-                if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
-                    input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return null;
-            }
+            if (self.reassigned(name, value_start + 1)) return null;
             return .{ .start = value_start + 1, .end = end };
         }
         return null;
@@ -1156,6 +1186,10 @@ const Walk = struct {
         const tokens = input.tokens;
         const result = self.result;
         if (end == begin + 1 and input.is(begin, "pass")) return true;
+        // A constant declaration never changes the node graph. Its value is
+        // re-checked by `constantPath` when a later path uses the name, so an
+        // unprovable constant simply stays unusable instead of halting the walk.
+        if (input.is(begin, "const") and begin + 1 < end and tokens[begin + 1].kind == .identifier) return true;
         // An unconditional return in a helper ends its body: later statements
         // at the same level are unreachable, so the caller's graph stays as
         // established up to here.

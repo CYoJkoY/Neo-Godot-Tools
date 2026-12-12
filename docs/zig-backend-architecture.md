@@ -1385,11 +1385,12 @@ flag; a dynamic boolean, a third argument or the `internal` flag is not modeled,
 child is hidden from path lookup.
 `call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>)` attach
 the same way, including through a literal parent such as `$Panel.call_deferred(...)`. A `get_node` or
-`get_node_or_null` argument formed by adding plain, unescaped string literals and class-level
-`const NAME = <string expression>` constants is folded to its static path. A constant is followed only
-when it is declared before the use in the same file and is never reassigned; function-local constants,
-constants declared later and any reassigned name stay unproven, as do variable values, escaped strings
-and other runtime-computed paths. The method name
+`get_node_or_null` argument formed by adding plain, unescaped string literals and
+`const NAME = <string expression>` constants is folded to its static path. A class constant, or a
+function-local constant declared at the function body indent before the use, is followed when it is
+in the same file and is never reassigned. A constant from another function, one declared inside a
+branch or loop body (whose suite may not run), a constant declared later and any reassigned name stay
+unproven, as do variable values, escaped strings and other runtime-computed paths. The method name
 must be a quoted `add_child` literal and the child a plain local node; a computed method name, a
 computed argument or any other deferred method stays unproven.
 Godot 4's `add_child.call_deferred(child)` and
@@ -1404,10 +1405,10 @@ Without a rest parameter it is called with at most one argument per parameter:
 each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type. A
 parameter may have a default; when the argument is omitted, the default is evaluated in the
-declaring file as a constant and bound like an argument. A default that is a class-level `const`
-name declared earlier in the same file and never reassigned is evaluated at its declaration, so
+declaring file as a constant and bound like an argument. A default that is a `const` name declared
+earlier in the same file and never reassigned is evaluated at its declaration, so
 `const WIDGET = preload("res://widget.gd").new()` works as a default; a constant declared later, a
-function-local constant or a reassigned name binds nothing. A literal `null` default, or any default
+constant hidden in another scope or a reassigned name binds nothing. A literal `null` default, or any default
 that is not a provable construction, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
 defaults never see the caller's parameter bindings. An argument after an omitted parameter,

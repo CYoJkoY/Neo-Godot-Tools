@@ -3947,7 +3947,7 @@ test "literal parent expressions resolve dynamic scene attachment paths" {
 }
 
 test "class-level constants fold into static scene paths" {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -3969,8 +3969,19 @@ test "class-level constants fold into static scene paths" {
             .{ "const BASE = \"Panel/\"\n", "\tget_node(BASE + \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             // A later reassignment makes the value dynamic.
             .{ "const BASE = \"Panel\"\n", "\tBASE = other\n\tget_node(BASE).add_child(child)\n\t$Panel/Made.marker\n", false },
-            // A function-local constant does not leak into another scope.
-            .{ "", "\tconst LOCAL = \"Panel\"\n\tget_node(LOCAL).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A function-local constant declared before the use folds like a
+            // class constant.
+            .{ "", "\tconst LOCAL = \"Panel\"\n\tget_node(LOCAL).add_child(child)\n\t$Panel/Made.marker\n", true },
+            // It does not leak into another function.
+            .{ "func other():\n\tconst OUTER = \"Panel\"\n", "\tget_node(OUTER).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A constant declared inside a branch may not run, so it is not
+            // visible after the suite.
+            .{ "", "\tif flag:\n\t\tconst LOCAL = \"Panel\"\n\tget_node(LOCAL).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A local constant reassigned later is dynamic.
+            .{ "", "\tconst LOCAL = \"Panel\"\n\tLOCAL = other\n\tget_node(LOCAL).add_child(child)\n\t$Panel/Made.marker\n", false },
+            // A constant declared after the use is not visible, even in the
+            // same function.
+            .{ "", "\tget_node(AFTER).add_child(child)\n\tconst AFTER = \"Panel\"\n\t$Panel/Made.marker\n", false },
             // A constant declared after the use is not visible.
             .{ "const BASE = \"Panel\"\n", "\tget_node(LATER).add_child(child)\n\t$Panel/Made.marker\n", false },
             // A non-constant value stays unproven.
