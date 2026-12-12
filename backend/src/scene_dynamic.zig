@@ -46,6 +46,21 @@ pub const Node = struct {
     calls_set_name: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
+
+    /// Value equality for the loop stability check. Slices are compared by
+    /// content, so a path rebuilt with the same text still counts as
+    /// unchanged.
+    fn same(left: Node, right: Node) bool {
+        return std.meta.eql(left.variable, right.variable) and
+            std.meta.eql(left.initializer, right.initializer) and
+            std.meta.eql(left.annotation, right.annotation) and
+            left.depth == right.depth and
+            left.alias_of == right.alias_of and
+            left.calls_set_name == right.calls_set_name and
+            left.path_alias == right.path_alias and
+            std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
+            std.mem.eql(u16, left.path orelse &.{}, right.path orelse &.{});
+    }
 };
 
 pub const Analysis = struct {
@@ -459,6 +474,12 @@ const Walk = struct {
         /// Whether this frame is a `match` header. Its patterns are branch
         /// headers of the same chain, and the frame keeps the chain state.
         matching: bool = false,
+        /// Whether this frame belongs to a `for` or `while` suite. A loop is
+        /// not a chain: `elif`/`else` never attach to it, and it is settled
+        /// once its first pass leaves the tracked graph unchanged.
+        loop: bool = false,
+        /// Node state at loop entry, compared when the loop closes.
+        snapshot: []const Node = &.{},
         /// The current branch cannot run: an earlier branch is provably taken
         /// or this condition is provably false. Its lines are walked for
         /// structure only.
@@ -822,6 +843,10 @@ const Walk = struct {
         // statement, or the body result, no longer trusts the attachment.
         var frames: std.ArrayList(Frame) = .empty;
         defer frames.deinit(self.allocator);
+        // Loop-entry snapshots are owned by this body and released on every
+        // return path, including a halted helper.
+        var snapshots = std.heap.ArenaAllocator.init(self.allocator);
+        defer snapshots.deinit();
         try frames.append(self.allocator, .{ .header_indent = tokens[start].indent });
         // Set when a chain that may or may not have run is closed.
         var unsettled = false;
@@ -833,16 +858,16 @@ const Walk = struct {
             const begin = cursor;
             const indent = tokens[begin].indent;
             if (limit) |offset| if (tokens[begin].start > offset) return stopped(frames, unsettled, indent);
-            if (indent <= tokens[start].indent) return !unsettled and complete(frames) and (limit != null or frames.items[0].suite_indent != 0);
+            if (indent <= tokens[start].indent) return self.finish(&frames, unsettled) and (limit != null or frames.items[0].suite_indent != 0);
             // `elif`/`else` belong to the nearest open chain at their indent;
             // frames above it close, but the chain frame itself is reused.
             var sibling = false;
             if (input.is(begin, "elif") or input.is(begin, "else")) {
-                while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = popFrame(&frames) or unsettled;
-                sibling = frames.items[frames.items.len - 1].conditional and !frames.items[frames.items.len - 1].matching and frames.items[frames.items.len - 1].header_indent == indent;
+                while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = self.popFrame(&frames) or unsettled;
+                sibling = frames.items[frames.items.len - 1].conditional and !frames.items[frames.items.len - 1].matching and !frames.items[frames.items.len - 1].loop and frames.items[frames.items.len - 1].header_indent == indent;
             }
             if (!sibling) {
-                while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = popFrame(&frames) or unsettled;
+                while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = self.popFrame(&frames) or unsettled;
                 const frame = &frames.items[frames.items.len - 1];
                 if (frame.dead and indent > frame.header_indent) {
                     while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
@@ -863,17 +888,71 @@ const Walk = struct {
                 try frames.append(self.allocator, .{ .header_indent = indent, .conditional = true, .matching = true });
                 continue;
             }
+            if (try self.loopHeader(begin, cursor, &frames, snapshots.allocator())) continue;
             if (try self.pattern(begin, cursor, &frames)) continue;
             if (limit != null and try self.branch(begin, cursor, &frames)) continue;
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {
                 self.halted = false;
-                return !unsettled and complete(frames);
+                return self.finish(&frames, unsettled);
             }
         }
         const top = frames.items[frames.items.len - 1];
         const awaiting_suite = top.suite_indent == 0 and top.conditional and !top.dead;
-        return !awaiting_suite and !unsettled and complete(frames) and (limit != null or frames.items[0].suite_indent != 0);
+        if (awaiting_suite) return false;
+        if (!self.finish(&frames, unsettled)) return false;
+        return limit != null or frames.items[0].suite_indent != 0;
+    }
+
+    /// Closes every open suite at the end of a walk, so a loop's stability is
+    /// checked even when the input ends without a dedent.
+    fn finish(self: *Walk, frames: *std.ArrayList(Frame), unsettled: bool) bool {
+        var uncertain = unsettled;
+        while (frames.items.len > 1) uncertain = self.popFrame(frames) or uncertain;
+        return !uncertain and complete(frames.*);
+    }
+
+    /// Recognizes a block `for name in <iterable>:` or `while <condition>:`
+    /// header and opens a loop frame. `while false:` is skipped as dead. The
+    /// body is walked once; when it closes, the frame is settled only if that
+    /// pass left the tracked graph unchanged, since another pass could then
+    /// attach or rename the same nodes again.
+    fn loopHeader(self: *Walk, begin: usize, end: usize, frames: *std.ArrayList(Frame), snapshots: std.mem.Allocator) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (end < begin + 3 or !input.is(end - 1, ":")) return false;
+        var dead = false;
+        if (input.is(begin, "for")) {
+            if (input.tokens[begin + 1].kind != .identifier) return false;
+            var separator: ?usize = null;
+            var depth: usize = 0;
+            for (begin + 2..end - 1) |index| {
+                if (input.is(index, "(") or input.is(index, "[") or input.is(index, "{")) {
+                    depth += 1;
+                } else if (input.is(index, ")") or input.is(index, "]") or input.is(index, "}")) {
+                    if (depth == 0) return false;
+                    depth -= 1;
+                } else if (depth == 0 and input.is(index, "in")) {
+                    if (separator != null) return false;
+                    separator = index;
+                }
+            }
+            if (depth != 0) return false;
+            const in_index = separator orelse return false;
+            if (in_index + 1 >= end - 1) return false;
+        } else if (input.is(begin, "while")) {
+            if (end == begin + 2) return false;
+            if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
+        } else return false;
+        const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
+        try frames.append(self.allocator, .{
+            .header_indent = input.tokens[begin].indent,
+            .conditional = true,
+            .loop = true,
+            .trusted = true,
+            .dead = dead,
+            .snapshot = snapshot,
+        });
+        return true;
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent
@@ -964,9 +1043,22 @@ const Walk = struct {
 
     /// Pops the innermost frame and reports whether it leaves the graph
     /// uncertain: a chain is settled once a branch is provably taken or every
-    /// branch is provably false.
-    fn popFrame(frames: *std.ArrayList(Frame)) bool {
+    /// branch is provably false. A loop is settled only when its first pass
+    /// left the tracked graph unchanged; a node created or renamed in the body
+    /// could be reached again on a later pass, so the loop stays uncertain.
+    fn popFrame(self: *Walk, frames: *std.ArrayList(Frame)) bool {
         const frame = frames.pop().?;
+        if (frame.loop and !frame.dead) {
+            const nodes = self.result.nodes.items;
+            if (nodes.len != frame.snapshot.len) return true;
+            for (nodes[0..frame.snapshot.len], frame.snapshot) |node, before| {
+                if (!Node.same(node, before)) return true;
+            }
+            return false;
+        }
+        // A provably false while loop never runs, so it is as settled as a
+        // dead if branch.
+        if (frame.loop and frame.dead) return false;
         return frame.conditional and !frame.settled and !frame.exhausted;
     }
 
