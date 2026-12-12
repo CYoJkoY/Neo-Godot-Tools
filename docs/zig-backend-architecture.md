@@ -1333,7 +1333,10 @@ An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. Number literals are only decided when their text matches, since different spellings can
 compare equal at runtime. An `else` or `elif` suite is not followed: the walk stops there
-conservatively, so nodes attached in it stay unproven.
+conservatively, so nodes attached in it stay unproven. Dot segments in a dynamic attachment path
+(`panel.add_child(child)` under `get_node("./Panel")` or `Panel/../Panel`) are normalized against the
+querying script's origin before the attached node is joined, so they resolve even when the named
+parent is a dynamically attached node rather than a static one.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
 Godot 4 and `.instance()` in Godot 3 resolve the preloaded scene's root node, so its native type and
 attached script become the dynamic node's type. A static literal

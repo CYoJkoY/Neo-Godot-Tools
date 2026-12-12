@@ -1353,12 +1353,17 @@ pub const Store = struct {
                 if (parent.len == 0) return path[index + 1 ..];
                 return try allocator.print("{s}/{s}", .{ parent, path[index + 1 ..] });
             }
-            return try sceneJoin(allocator, origin.path, path);
+            // Dot segments still normalize relative to the origin even when the
+            // named parent (often a dynamically attached node) is not in the
+            // static graph yet.
+            const joined = try sceneJoin(allocator, origin.path, path);
+            return try normalizeScenePath(allocator, joined) orelse joined;
         }
         if (path.len != 0 and (path[0] == '%' or std.mem.startsWith(u8, path, "../") or std.mem.startsWith(u8, path, "./") or std.mem.eql(u8, path, "..") or std.mem.eql(u8, path, "."))) {
             return try followScenePath(allocator, graph, origin.path, path);
         }
-        return try sceneJoin(allocator, origin.path, path);
+        const joined = try sceneJoin(allocator, origin.path, path);
+        return try normalizeScenePath(allocator, joined) orelse joined;
     }
 
     fn optionalTextEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -3871,6 +3876,36 @@ test "member initializers attach dynamic nodes from other methods" {
             std.unicode.utf8ToUtf16LeStringLiteral("$Unproven.").len;
         const unproven_result = try store.query(store.revision, root ++ "/caller.gd", unproven, true, true);
         try std.testing.expect(!unproven_result.resolved);
+    }
+}
+
+test "dynamic attachment paths normalize dot segments against the origin" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n");
+        inline for (.{
+            // `./Panel` and `Panel/../Panel` name the same static node.
+            "\tvar panel = get_node(\"./Panel\")\n",
+            "\tvar panel = get_node(\"Panel/../Panel\")\n",
+        }) |parent| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ parent ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Attached\"\n\tpanel.add_child(child)\n\t$Panel/Attached.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
     }
 }
 
