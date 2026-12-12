@@ -4117,6 +4117,42 @@ test "cross-file factories returning constructed nodes follow inherited scripts"
     }
 }
 
+test "inherited factories ignore unreachable statements without accepting reachable side effects" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/factory.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "func make():\n\tvar child = preload(\"res://widget.gd\").new()\n\treturn child\n\tunknown_call()\n\treturn null\n" ++
+                "func uncertain():\n\tunknown_call()\n\treturn preload(\"res://widget.gd\").new()\n" ++
+                "func conditional(flag):\n\tif flag:\n\t\treturn preload(\"res://widget.gd\").new()\n\treturn null\n",
+        ));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends \"res://factory.gd\"\n" ++
+                "func run():\n\tvar child = make()\n\tchild.name = \"Proven\"\n\tadd_child(child)\n\t$Proven.marker\n" ++
+                "func side_effect():\n\tvar child = uncertain()\n\tchild.name = \"Uncertain\"\n\tadd_child(child)\n\t$Uncertain.marker\n" ++
+                "func branch():\n\tvar child = conditional(null)\n\tchild.name = \"Conditional\"\n\tadd_child(child)\n\t$Conditional.marker\n",
+        );
+        try store.put(3, root ++ "/caller.gd", source);
+        inline for (.{ .{ "$Proven.marker", true }, .{ "$Uncertain.marker", false }, .{ "$Conditional.marker", false } }) |case| {
+            const marker = std.unicode.utf8ToUtf16LeStringLiteral(case[0]);
+            const offset = std.mem.indexOf(u16, source, marker).? + marker.len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "helper parameters accept literal parent paths while runtime parents stay unproven" {
     @setEvalBranchQuota(20000);
     const allocator = std.testing.allocator;

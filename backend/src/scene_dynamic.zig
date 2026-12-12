@@ -573,11 +573,7 @@ const Walk = struct {
             const statement_end = self.lineEnd(statement_start);
             if (target_input.is(statement_start, "return")) {
                 if (statement_start + 1 >= statement_end) return null;
-                const result = try self.construction(statement_start + 1, statement_end, depth + 1);
-                var following = statement_end;
-                while (following < tokens.len and tokens[following].kind == .newline) : (following += 1) {}
-                if (following < tokens.len and tokens[following].kind != .eof and tokens[following].indent > tokens[target.index].indent) return null;
-                return result;
+                return self.construction(statement_start + 1, statement_end, depth + 1);
             }
             if (target_input.is(statement_start, "var") and statement_start + 1 < statement_end and tokens[statement_start + 1].kind == .identifier) {
                 var value_start = statement_start + 2;
