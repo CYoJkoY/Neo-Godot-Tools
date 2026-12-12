@@ -1485,9 +1485,11 @@ storage grows with the expression. Postfix parsing and workspace value resolutio
 stacks for member, call and subscript chains, so chain length does not consume the recursive lookup
 budget. Tests cover 256 repeated calls, properties, casts and subscripts, plus an inferred alias of a
 cross-file script method chain under both engine profiles. Unknown bases and shadowed methods retain
-their conservative behavior. Recursively nested groups, operators and containers, and recursive
-cross-file lookups still share a 64-step safety budget (`receiver_expression.max_nesting_depth`);
-that guard remains necessary while those paths use the native call stack.
+their conservative behavior. Groups, operators, containers and postfix chains are parsed by an
+allocator-backed frame machine, so expression nesting is bounded by memory rather than the native
+call stack; tests exercise 1000 nested groups, 600 unary operators, nested containers and await
+chains. Recursive cross-file lookups still share a 64-step safety budget
+(`receiver_expression.max_nesting_depth`) because they recurse through workspace resolution.
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
