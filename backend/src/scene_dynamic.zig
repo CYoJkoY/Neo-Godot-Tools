@@ -432,6 +432,25 @@ const Walk = struct {
         return .{ .start = after + 1, .end = bounds.end };
     }
 
+    const Outcome = enum { taken, skipped };
+
+    /// Classifies an `if` header for the active suite. A condition that is
+    /// provably true is followed; one that is provably false is skipped.
+    /// Anything else, including `elif` and `else`, returns null and the suite
+    /// is walked conservatively as before.
+    fn condition(self: *const Walk, function: usize, begin: usize, end: usize) ?Outcome {
+        const input = self.input;
+        if (!input.is(begin, "if")) return null;
+        if (!input.is(end - 1, ":")) return null;
+        const expression_end = end - 1;
+        const truth = self.conditionTruth(begin + 1, expression_end) orelse {
+            // The condition is unknown, but a `true` condition on the function's
+            // sole untyped or `bool` parameter is still followed as before.
+            return if (self.localCondition(function, begin, end)) .taken else null;
+        };
+        return if (truth) .taken else .skipped;
+    }
+
     fn localCondition(self: *const Walk, function: usize, begin: usize, end: usize) bool {
         const input = self.input;
         if (end != begin + 3 or !input.is(begin, "if") or !input.is(begin + 2, ":")) return false;
@@ -440,6 +459,37 @@ const Walk = struct {
         if (input.tokens[function + 3].kind != .identifier or input.tokens[begin + 1].kind != .identifier) return false;
         if (!std.mem.eql(u16, input.text(begin + 1), input.text(function + 3))) return false;
         return input.is(function + 4, ")") or (input.is(function + 4, ":") and input.is(function + 5, "bool") and input.is(function + 6, ")"));
+    }
+
+    /// The provable truth value of a literal condition, or null when it is not
+    /// decidable statically. Only literals are evaluated: `true`, `false`,
+    /// `not <literal condition>` and equal/unequal comparisons of two string or
+    /// number literals. Numbers only prove equality when their text matches,
+    /// since different spellings can still compare equal at runtime.
+    fn conditionTruth(self: *const Walk, begin: usize, end: usize) ?bool {
+        const input = self.input;
+        if (begin >= end) return null;
+        if (input.is(begin, "true")) return if (end == begin + 1) true else null;
+        if (input.is(begin, "false")) return if (end == begin + 1) false else null;
+        if (input.is(begin, "not")) {
+            if (end == begin + 1) return null;
+            const value = self.conditionTruth(begin + 1, end) orelse return null;
+            return !value;
+        }
+        if (input.is(begin, "(") and input.is(end - 1, ")")) return self.conditionTruth(begin + 1, end - 1);
+        if (end != begin + 3) return null;
+        const equal = input.is(begin + 1, "==");
+        const unequal = input.is(begin + 1, "!=");
+        if (!equal and !unequal) return null;
+        const left = input.tokens[begin];
+        const right = input.tokens[begin + 2];
+        if (right.kind != left.kind) return null;
+        const same = std.mem.eql(u16, input.text(begin), input.text(begin + 2));
+        return switch (left.kind) {
+            .string => if (equal) same else !same,
+            .number => if (same) equal else null,
+            else => null,
+        };
     }
 
     /// A plain function header `func name(<params>):` or
@@ -704,6 +754,11 @@ const Walk = struct {
         if (limit == null and !self.plainHeader(start, header_end)) return false;
         var cursor = header_end + 1;
         var current_indent: ?usize = null;
+        // A provably false `if` starts a dead suite: its lines are walked for
+        // structure but their attachments are discarded. `dead_indent` is the
+        // header indent, so the suite lasts while lines are indented further.
+        var dead_indent: ?usize = null;
+        // Set while the first line of a provably true suite is expected.
         var awaiting_suite = false;
         while (cursor < tokens.len and tokens[cursor].kind != .eof) {
             if (tokens[cursor].kind == .newline) {
@@ -713,6 +768,14 @@ const Walk = struct {
             const begin = cursor;
             if (limit) |offset| if (tokens[begin].start > offset) break;
             const indent = tokens[begin].indent;
+            if (dead_indent) |dead| {
+                if (indent > dead) {
+                    while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
+                    if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
+                    continue;
+                }
+                dead_indent = null;
+            }
             if (indent <= tokens[start].indent) return limit == null and current_indent != null;
             if (current_indent) |previous| {
                 if (awaiting_suite) {
@@ -723,9 +786,14 @@ const Walk = struct {
             awaiting_suite = false;
             while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
             if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
-            if (limit != null and self.localCondition(start, begin, cursor)) {
-                awaiting_suite = true;
-                continue;
+            if (limit != null) {
+                if (self.condition(start, begin, cursor)) |outcome| {
+                    switch (outcome) {
+                        .taken => awaiting_suite = true,
+                        .skipped => dead_indent = indent,
+                    }
+                    continue;
+                }
             }
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {

@@ -3944,6 +3944,50 @@ test "class-level constants fold into static scene paths" {
     }
 }
 
+test "provably false branches do not contribute dynamic scene nodes" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            // A condition that provably holds lets the attachment resolve.
+            .{ "true", "Label" },
+            .{ "not false", "Label" },
+            .{ "(true)", "Label" },
+            // A condition that provably cannot hold leaves the receiver
+            // unresolved rather than proving an attachment.
+            .{ "false", @as(?[]const u8, null) },
+            .{ "\"a\" == \"b\"", @as(?[]const u8, null) },
+            .{ "\"a\" != \"a\"", @as(?[]const u8, null) },
+            .{ "not true", @as(?[]const u8, null) },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif " ++ case[0] ++ ":\n" ++
+                "\t\tadd_child(child)\n\t\t$Maybe.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const context = try store.nativeContext(root ++ "/caller.gd", offset, catalog.value);
+            try std.testing.expect(context.member);
+            const expected: ?[]const u8 = case[1];
+            if (expected) |name| {
+                try std.testing.expectEqualStrings(name, context.owner orelse return error.TestUnexpectedResult);
+            } else {
+                try std.testing.expect(context.owner == null);
+            }
+        }
+    }
+}
+
 test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
