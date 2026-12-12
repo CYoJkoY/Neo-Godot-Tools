@@ -4048,7 +4048,6 @@ test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
             "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
         inline for (.{
             "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tadd_child(child)\n\tif flag:\n\t\tchild.queue_free()\n",
-            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif flag:\n\t\tadd_child(child)\n",
             "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tadd_child(child)\n\tchild = null\n",
             "\tvar child = preload(\"res://widget.gd\").new()\n\tvar alias := child\n\talias.name = \"Maybe\"\n\tadd_child(alias)\n\talias = null\n",
             "\tvar child = preload(\"res://widget.gd\").new()\n\tvar alias := child\n\talias.name = \"Maybe\"\n\tadd_child(child)\n\talias.queue_free()\n",
@@ -4061,6 +4060,70 @@ test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
             try std.testing.expect(context.member);
             try std.testing.expectEqualStrings("Node", context.owner orelse return error.TestUnexpectedResult);
         }
+        // A branch that cannot be decided is walked, but the result stays
+        // incomplete instead of proving the attachment in it.
+        const undecided = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif flag:\n\t\tadd_child(child)\n\tget_node(\"Maybe\").");
+        try store.put(store.revision + 1, root ++ "/caller.gd", undecided);
+        const uncertain = try store.nativeContext(root ++ "/caller.gd", undecided.len, catalog.value);
+        try std.testing.expect(uncertain.member);
+        try std.testing.expectEqualStrings("Node", uncertain.owner orelse return error.TestUnexpectedResult);
+    }
+}
+
+test "elif and else suites follow only provable branches" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            // The first branch is provably false, so `elif true` runs.
+            .{ "if false:\n\t\tpass\n\telif true:\n\t\tadd_child(child)\n", "Label" },
+            // The first branch is provably false, so `else` runs.
+            .{ "if false:\n\t\tpass\n\telse:\n\t\tadd_child(child)\n", "Label" },
+            // A provably taken branch makes `else` dead.
+            .{ "if true:\n\t\tadd_child(child)\n\telse:\n\t\tpass\n", "Label" },
+            // A provably taken branch makes `elif` dead, so a later query
+            // does not see an attachment made only in that dead suite.
+            .{ "if true:\n\t\tpass\n\telif true:\n\t\tadd_child(child)\n", "" },
+            // A nested provable branch inside a provable suite.
+            .{ "if true:\n\t\tif false:\n\t\t\tpass\n\t\telse:\n\t\t\tadd_child(child)\n", "Label" },
+            .{ "if true:\n\t\tif false:\n\t\t\tadd_child(child)\n", "" },
+            // An undecidable chain may not run: nothing after it is proven.
+            .{ "if flag:\n\t\tadd_child(child)\n", "Node" },
+            .{ "if flag:\n\t\tpass\n\telif true:\n\t\tadd_child(child)\n", "Node" },
+        }) |case| {
+            const source = if (case[1].len == 0) std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
+                "\t$Maybe.") else std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
+                "\tget_node(\"Maybe\").");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const context = try store.nativeContext(root ++ "/caller.gd", source.len, catalog.value);
+            try std.testing.expect(context.member);
+            if (case[1].len == 0) {
+                try std.testing.expect(context.owner == null);
+            } else {
+                try std.testing.expectEqualStrings(case[1], context.owner orelse return error.TestUnexpectedResult);
+            }
+        }
+        // A query inside an undecidable branch keeps the baseline behavior:
+        // the attachment made inside that branch is followed.
+        const inside = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif flag:\n\t\tadd_child(child)\n\t\t$Maybe.");
+        try store.put(store.revision + 1, root ++ "/caller.gd", inside);
+        const context = try store.nativeContext(root ++ "/caller.gd", inside.len, catalog.value);
+        try std.testing.expect(context.member);
+        try std.testing.expectEqualStrings("Label", context.owner orelse return error.TestUnexpectedResult);
     }
 }
 

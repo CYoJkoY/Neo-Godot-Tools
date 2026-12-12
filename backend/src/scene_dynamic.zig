@@ -432,34 +432,48 @@ const Walk = struct {
         return .{ .start = after + 1, .end = bounds.end };
     }
 
-    const Outcome = enum { taken, skipped };
+    const Outcome = enum { proven_true, proven_false };
 
-    /// Classifies an `if` header for the active suite. A condition that is
-    /// provably true is followed; one that is provably false is skipped.
-    /// Anything else, including `elif` and `else`, returns null and the suite
-    /// is walked conservatively as before.
-    fn condition(self: *const Walk, function: usize, begin: usize, end: usize) ?Outcome {
+    /// Classifies an `if` or `elif` header. Only a literal condition is
+    /// decided; anything else returns null and the suite is walked
+    /// conservatively without being trusted afterwards.
+    fn condition(self: *const Walk, begin: usize, end: usize) ?Outcome {
         const input = self.input;
-        if (!input.is(begin, "if")) return null;
+        if (!input.is(begin, "if") and !input.is(begin, "elif")) return null;
         if (!input.is(end - 1, ":")) return null;
-        const expression_end = end - 1;
-        const truth = self.conditionTruth(begin + 1, expression_end) orelse {
-            // The condition is unknown, but a `true` condition on the function's
-            // sole untyped or `bool` parameter is still followed as before.
-            return if (self.localCondition(function, begin, end)) .taken else null;
-        };
-        return if (truth) .taken else .skipped;
+        const truth = self.conditionTruth(begin + 1, end - 1) orelse return null;
+        return if (truth) .proven_true else .proven_false;
     }
 
-    fn localCondition(self: *const Walk, function: usize, begin: usize, end: usize) bool {
-        const input = self.input;
-        if (end != begin + 3 or !input.is(begin, "if") or !input.is(begin + 2, ":")) return false;
-        if (input.is(begin + 1, "true")) return true;
-        if (!input.is(function + 2, "(")) return false;
-        if (input.tokens[function + 3].kind != .identifier or input.tokens[begin + 1].kind != .identifier) return false;
-        if (!std.mem.eql(u16, input.text(begin + 1), input.text(function + 3))) return false;
-        return input.is(function + 4, ")") or (input.is(function + 4, ":") and input.is(function + 5, "bool") and input.is(function + 6, ")"));
-    }
+    /// One open suite. The base frame stands for the function body; every
+    /// `if`/`elif`/`else` chain shares another frame. `suite_indent` is zero
+    /// until the suite's first line is seen, so a header is never mistaken for
+    /// its own suite. Frames are ordered by increasing header indent.
+    const Frame = struct {
+        /// Indent of the header that opened the suite.
+        header_indent: usize,
+        /// Indent of the current branch's first line.
+        suite_indent: usize = 0,
+        /// Whether this frame belongs to an if/elif/else chain.
+        conditional: bool = false,
+        /// The current branch cannot run: an earlier branch is provably taken
+        /// or this condition is provably false. Its lines are walked for
+        /// structure only.
+        dead: bool = false,
+        /// Every branch before the current one is provably false, so the
+        /// current branch is the first one that may run.
+        exhausted: bool = true,
+        /// Some branch is provably taken when reached, so later branches are
+        /// unreachable.
+        taken: bool = false,
+        /// The chain has exactly one possible outcome: a branch is provably
+        /// taken or every branch is provably false. Anything after the chain
+        /// can then trust the graph.
+        settled: bool = false,
+        /// A query inside the current branch can trust the graph because every
+        /// earlier branch is provably false.
+        trusted: bool = true,
+    };
 
     /// The provable truth value of a literal condition, or null when it is not
     /// decidable statically. Only literals are evaluated: `true`, `false`,
@@ -797,55 +811,158 @@ const Walk = struct {
         const header_end = self.lineEnd(start);
         if (limit == null and !self.plainHeader(start, header_end)) return false;
         var cursor = header_end + 1;
-        var current_indent: ?usize = null;
-        // A provably false `if` starts a dead suite: its lines are walked for
-        // structure but their attachments are discarded. `dead_indent` is the
-        // header indent, so the suite lasts while lines are indented further.
-        var dead_indent: ?usize = null;
-        // Set while the first line of a provably true suite is expected.
-        var awaiting_suite = false;
+        // One frame per open suite, innermost last. A dead branch is skipped
+        // line by line: `add_child` and renames mutate existing bindings in
+        // place, so a provably unreachable statement cannot be replayed later.
+        // A branch whose condition is undecidable is walked for the statements
+        // inside it, but the chain is remembered as uncertain: a later
+        // statement, or the body result, no longer trusts the attachment.
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        try frames.append(self.allocator, .{ .header_indent = tokens[start].indent });
+        // Set when a chain that may or may not have run is closed.
+        var unsettled = false;
         while (cursor < tokens.len and tokens[cursor].kind != .eof) {
             if (tokens[cursor].kind == .newline) {
                 cursor += 1;
                 continue;
             }
             const begin = cursor;
-            if (limit) |offset| if (tokens[begin].start > offset) break;
             const indent = tokens[begin].indent;
-            if (dead_indent) |dead| {
-                if (indent > dead) {
+            if (limit) |offset| if (tokens[begin].start > offset) return stopped(frames, unsettled, indent);
+            if (indent <= tokens[start].indent) return !unsettled and complete(frames) and (limit != null or frames.items[0].suite_indent != 0);
+            // `elif`/`else` belong to the nearest open chain at their indent;
+            // frames above it close, but the chain frame itself is reused.
+            var sibling = false;
+            if (input.is(begin, "elif") or input.is(begin, "else")) {
+                while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = popFrame(&frames) or unsettled;
+                sibling = frames.items[frames.items.len - 1].conditional and frames.items[frames.items.len - 1].header_indent == indent;
+            }
+            if (!sibling) {
+                while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = popFrame(&frames) or unsettled;
+                const frame = &frames.items[frames.items.len - 1];
+                if (frame.dead and indent > frame.header_indent) {
                     while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
-                    if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
+                    if (limit) |offset| if (tokens[cursor - 1].end >= offset) return stopped(frames, unsettled, indent);
                     continue;
                 }
-                dead_indent = null;
+                if (frame.suite_indent == 0) {
+                    if (indent <= frame.header_indent) return false;
+                    frame.suite_indent = indent;
+                } else if (indent != frame.suite_indent) return false;
+            } else {
+                // A branch header is a line of the enclosing suite.
+                if (frames.items[frames.items.len - 2].suite_indent != indent) return false;
             }
-            if (indent <= tokens[start].indent) return limit == null and current_indent != null;
-            if (current_indent) |previous| {
-                if (awaiting_suite) {
-                    if (indent <= previous) return false;
-                } else if (indent != previous) return false;
-            }
-            current_indent = indent;
-            awaiting_suite = false;
             while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
-            if (limit) |offset| if (tokens[cursor - 1].end >= offset) break;
-            if (limit != null) {
-                if (self.condition(start, begin, cursor)) |outcome| {
-                    switch (outcome) {
-                        .taken => awaiting_suite = true,
-                        .skipped => dead_indent = indent,
-                    }
-                    continue;
-                }
-            }
+            if (limit) |offset| if (tokens[cursor - 1].end >= offset) return stopped(frames, unsettled, indent);
+            if (limit != null and try self.branch(begin, cursor, &frames)) continue;
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {
                 self.halted = false;
-                return true;
+                return !unsettled and complete(frames);
             }
         }
-        return !awaiting_suite and (limit != null or current_indent != null);
+        const top = frames.items[frames.items.len - 1];
+        const awaiting_suite = top.suite_indent == 0 and top.conditional and !top.dead;
+        return !awaiting_suite and !unsettled and complete(frames) and (limit != null or frames.items[0].suite_indent != 0);
+    }
+
+    /// Pops the innermost frame and reports whether it leaves the graph
+    /// uncertain: a chain is settled once a branch is provably taken or every
+    /// branch is provably false.
+    fn popFrame(frames: *std.ArrayList(Frame)) bool {
+        const frame = frames.pop().?;
+        return frame.conditional and !frame.settled and !frame.exhausted;
+    }
+
+    /// Result of a walk that stopped at the query offset. A query inside a
+    /// suite runs only when that suite runs, so it can trust the branch's
+    /// attachments as long as no earlier sibling branch could have run
+    /// instead. A query after a chain needs the chain to be settled.
+    fn stopped(frames: std.ArrayList(Frame), unsettled: bool, indent: usize) bool {
+        // An earlier chain that may or may not have run can leave the graph in
+        // either state, so nothing after it is provable.
+        if (unsettled) return false;
+        if (frames.items.len > 1 and indent > frames.items[frames.items.len - 1].header_indent) {
+            for (frames.items[1..]) |frame| {
+                if (frame.conditional and !frame.trusted) return false;
+            }
+            return true;
+        }
+        return complete(frames);
+    }
+
+    /// Classifies a branch header (`if`, `elif`, `else`) and updates the open
+    /// suite frames. Returns false when the line is not a branch header. The
+    /// frame of an `if`/`elif`/`else` chain records whether every earlier
+    /// branch is provably false (`exhausted`) or some branch was provably
+    /// taken (`taken`), so a later suite is followed, skipped or kept
+    /// conservative.
+    fn branch(self: *Walk, begin: usize, end: usize, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const is_if = input.is(begin, "if");
+        const is_elif = input.is(begin, "elif");
+        const is_else = input.is(begin, "else");
+        if (!is_if and !is_elif and !is_else) return false;
+        if (!input.is(end - 1, ":")) return false;
+        if (is_if) {
+            try frames.append(self.allocator, .{ .header_indent = input.tokens[begin].indent, .conditional = true });
+        } else if (!frames.items[frames.items.len - 1].conditional) return false;
+        const frame = &frames.items[frames.items.len - 1];
+        frame.suite_indent = 0;
+        // A query inside this branch can trust the graph when no earlier
+        // sibling branch could have run instead (all are provably false) or
+        // one is provably taken, which fixes the graph state.
+        frame.trusted = frame.exhausted or frame.taken;
+        if (is_else) {
+            // `else` runs exactly when no earlier branch did. It is provably
+            // taken only when every earlier branch is provably false, and it
+            // is dead once some branch is provably taken.
+            if (frame.taken) {
+                frame.dead = true;
+            } else if (frame.exhausted) {
+                frame.exhausted = false;
+                frame.taken = true;
+                frame.settled = true;
+                frame.dead = false;
+            } else {
+                frame.dead = false;
+            }
+            return true;
+        }
+        if (frame.taken) {
+            // An earlier branch is provably taken.
+            frame.dead = true;
+        } else if (!frame.exhausted) {
+            // An earlier branch may have run, so this one may or may not.
+            frame.dead = false;
+        } else {
+            if (self.condition(begin, end)) |outcome| {
+                switch (outcome) {
+                    .proven_true => {
+                        frame.exhausted = false;
+                        frame.taken = true;
+                        frame.settled = true;
+                        frame.dead = false;
+                    },
+                    .proven_false => frame.dead = true,
+                }
+            } else {
+                // The branch is walked, but it may or may not run.
+                frame.exhausted = false;
+                frame.dead = false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether every open chain is settled.
+    fn complete(frames: std.ArrayList(Frame)) bool {
+        for (frames.items) |frame| {
+            if (frame.conditional and !frame.settled and !frame.exhausted) return false;
+        }
+        return true;
     }
 
     fn statement(self: *Walk, begin: usize, end: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
