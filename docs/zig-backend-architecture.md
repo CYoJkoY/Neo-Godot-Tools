@@ -1436,9 +1436,12 @@ owner-relative or otherwise unprovable graph changes do not produce concrete dyn
 incomplete dynamic analysis exposes the conservative `Node` API without derived members or new path
 completion candidates. This fallback applies to the receiver type and does not establish node existence.
 An attachment helper such as `func attach(child): add_child(child)` follows the same parameter rules:
-each supplied argument must be a plain local node, a literal `null` or a literal node path in the
+each supplied argument must be a plain local node, a provable inline construction
+(`attach(preload("res://widget.gd").new())`), a literal `null` or a literal node path in the
 caller, it is bound to the parameter as a local of the helper body, and the helper's `add_child` then
-attaches it. Omitted trailing parameters use their declared defaults exactly like factories: a
+attaches it. An inline construction is read in the caller and becomes a fresh dynamic node, so a
+helper that names it (`child.name = "Widget"`) still attaches it; an argument that is neither a local
+nor a provable construction stays unproven. Omitted trailing parameters use their declared defaults exactly like factories: a
 provable construction default is bound as a new local, a literal `null` or an unprovable default
 binds nothing, and a parameter without a default leaves the helper unproven. A default evaluated
 while an enclosing factory is active restores that factory's parameter bindings afterwards. A helper
