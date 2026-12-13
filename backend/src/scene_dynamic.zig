@@ -44,6 +44,11 @@ pub const Node = struct {
     alias_of: ?usize = null,
     name: ?[]const u16 = null,
     calls_set_name: bool = false,
+    /// `child.name = "..."` is a plain node rename only while the script does
+    /// not intercept the property. A script member `name` (or its setter) or a
+    /// `_set` override handles the assignment itself, so the name is recorded
+    /// but the attachment stays unproven.
+    name_intercepted: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
 
@@ -57,6 +62,7 @@ pub const Node = struct {
             left.depth == right.depth and
             left.alias_of == right.alias_of and
             left.calls_set_name == right.calls_set_name and
+            left.name_intercepted == right.name_intercepted and
             left.path_alias == right.path_alias and
             std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
             std.mem.eql(u16, left.path orelse &.{}, right.path orelse &.{});
@@ -1424,6 +1430,7 @@ const Walk = struct {
                 if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.initializer == null) return false;
                 node.name = literal[1 .. literal.len - 1];
                 node.calls_set_name = node.calls_set_name or name_call;
+                node.name_intercepted = node.name_intercepted or name_assignment;
                 // Renaming an attached node after `add_child` is still
                 // statically provable: the node keeps its parent and only the
                 // final segment changes. Path aliases, descendants of the old
