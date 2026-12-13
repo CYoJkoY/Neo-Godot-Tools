@@ -3,6 +3,7 @@ const receiver_expression = @import("receiver_expression.zig");
 const container_literal = @import("container_literal.zig");
 const control_flow = @import("control_flow.zig");
 const scalar_expression = @import("scalar_expression.zig");
+const format_expression = @import("format_expression.zig");
 const documents = @import("document_store.zig");
 const bindings = @import("references.zig");
 const parser = @import("parser.zig");
@@ -1769,58 +1770,59 @@ pub const Store = struct {
         return try path.toOwnedSlice(self.allocator);
     }
 
-    /// Substitutes `%s` and `%%` in an already folded base string with the
-    /// provable argument expression. A non-array argument must be one string
-    /// and fill exactly one placeholder; an array literal fills one
-    /// placeholder per provable element. Any other directive, a placeholder
-    /// count mismatch or an unprovable element stays unproven. The result is
-    /// owned.
+    /// Folds one `%` argument into a string or an integer. An integer literal
+    /// (optionally signed) is a number; any other expression must fold to a
+    /// string through `staticPathExpression`. The string is owned.
+    fn formatArgument(self: *Store, file: *const File, begin: usize, end: usize, depth: usize) Allocator.Error!?format_expression.Argument {
+        var sign: ?bool = null;
+        var start = begin;
+        if (end > begin + 1 and (is(file, begin, "-") or is(file, begin, "+"))) {
+            sign = is(file, begin, "-");
+            start += 1;
+        }
+        if (end == start + 1 and file.snapshot.tokens[start].kind == .number) {
+            const value = container_literal.integerLiteral(text(file, start), self.godot3) orelse return null;
+            if (sign == null) return .{ .integer = value };
+            if (value == 0) return .{ .integer = 0 };
+            // A signed literal must not wrap around i64.
+            if (sign.? and value == std.math.minInt(i64)) return null;
+            return .{ .integer = if (sign.?) -value else value };
+        }
+        if (sign != null) return null;
+        const value = (try self.staticPathExpression(file, begin, end, depth + 1)) orelse return null;
+        return .{ .string = value };
+    }
+
+    /// Substitutes the supported directives of Godot's `String::sprintf` in an
+    /// already folded base string with the provable arguments. A non-array
+    /// argument fills exactly one placeholder; an array literal fills one
+    /// placeholder per provable element. A flag, width, precision, an
+    /// unsupported directive, a placeholder count mismatch or an unprovable
+    /// element stays unproven. The result is owned.
     fn formatPathExpression(self: *Store, file: *const File, base: []const u16, begin: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
         if (depth >= self.resolutionDepth()) return null;
-        var arguments: std.ArrayList([]const u16) = .empty;
+        var arguments: std.ArrayList(format_expression.Argument) = .empty;
         defer {
-            for (arguments.items) |argument| self.allocator.free(argument);
+            for (arguments.items) |argument| switch (argument) {
+                .string => |value| self.allocator.free(value),
+                .integer => {},
+            };
             arguments.deinit(self.allocator);
         }
         if (end > begin + 1 and is(file, begin, "[") and is(file, end - 1, "]")) {
             var cursor = begin + 1;
             while (cursor < end - 1) {
                 const bounds = nextSegment(file, cursor, end - 1) orelse return null;
-                const value = (try self.staticPathExpression(file, bounds.start, bounds.end, depth + 1)) orelse return null;
+                const value = (try self.formatArgument(file, bounds.start, bounds.end, depth + 1)) orelse return null;
                 try arguments.append(self.allocator, value);
                 cursor = bounds.end;
                 if (cursor < end - 1) cursor += 1;
             }
         } else {
-            const value = (try self.staticPathExpression(file, begin, end, depth + 1)) orelse return null;
+            const value = (try self.formatArgument(file, begin, end, depth + 1)) orelse return null;
             try arguments.append(self.allocator, value);
         }
-        var output: std.ArrayList(u16) = .empty;
-        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
-        // on success and still releases the buffer on every `null` return.
-        defer output.deinit(self.allocator);
-        var used: usize = 0;
-        var index: usize = 0;
-        while (index < base.len) {
-            if (base[index] != '%') {
-                try output.append(self.allocator, base[index]);
-                index += 1;
-                continue;
-            }
-            if (index + 1 >= base.len) return null;
-            if (base[index + 1] == '%') {
-                try output.append(self.allocator, '%');
-                index += 2;
-                continue;
-            }
-            if (base[index + 1] != 's') return null;
-            if (used >= arguments.items.len) return null;
-            try output.appendSlice(self.allocator, arguments.items[used]);
-            used += 1;
-            index += 2;
-        }
-        if (used != arguments.items.len) return null;
-        return try output.toOwnedSlice(self.allocator);
+        return format_expression.format(self.allocator, base, arguments.items);
     }
 
     /// Resolves an identifier used as a path segment to a same-file
@@ -4484,7 +4486,15 @@ test "provable format expressions fold into static scene paths" {
             "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
             "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
             "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Item1\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Itemff\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"ItemFF\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item10\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item16\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item1000\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item7\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n" ++
+            "[node name=\"Sub2\" type=\"Control\" parent=\"Panel/Marker\"]\n" ++
             "[node name=\"Unique\" type=\"Control\" parent=\".\"]\nunique_name_in_owner = true\n");
         inline for (.{
             // A single `%s` and a literal `%%` fold to a concrete path.
@@ -4513,7 +4523,28 @@ test "provable format expressions fold into static scene paths" {
             // escape stays unproven.
             .{ "", "\tget_node(\"Panel/Mar\\\nker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "", "\tget_node(\"Panel/\\qMarker\").add_child(child)\n\t$Panel/qMarker/Made.marker\n", false },
-            .{ "", "\tget_node(\"Panel/%d\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
+            // An integer directive folds too, with the engine's base rules.
+            // A formatted segment is prefixed because a purely numeric path
+            // segment is a child index, not a node name.
+            .{ "", "\tget_node(\"Panel/Item%d\" % 1).add_child(child)\n\tget_node(\"Panel/Item1/Made\").marker\n", true },
+            .{ "", "\tget_node(\"Panel/Item%x\" % 255).add_child(child)\n\tget_node(\"Panel/Itemff/Made\").marker\n", true },
+            .{ "", "\tget_node(\"Panel/Item%X\" % 255).add_child(child)\n\tget_node(\"Panel/ItemFF/Made\").marker\n", true },
+            .{ "", "\tget_node(\"Panel/Item%o\" % 8).add_child(child)\n\tget_node(\"Panel/Item10/Made\").marker\n", true },
+            // Integer literals accept the generation's prefixes and underscores.
+            .{ "", "\tget_node(\"Panel/Item%d\" % 0x10).add_child(child)\n\tget_node(\"Panel/Item16/Made\").marker\n", true },
+            .{ "", "\tget_node(\"Panel/Item%d\" % 1_000).add_child(child)\n\tget_node(\"Panel/Item1000/Made\").marker\n", true },
+            // `%s` prints an integer in decimal.
+            .{ "", "\tget_node(\"Panel/Item%s\" % 7).add_child(child)\n\tget_node(\"Panel/Item7/Made\").marker\n", true },
+            // An array literal supplies one argument per placeholder, mixing
+            // strings and integers.
+            .{ "", "\tget_node(\"Panel/%s/Sub%d\" % [\"Marker\", 2]).add_child(child)\n\tget_node(\"Panel/Marker/Sub2/Made\").marker\n", true },
+            // Flags, width and precision change the output and stay unproven,
+            // as do the directive spellings Godot rejects.
+            .{ "", "\tget_node(\"Panel/%05d\" % 1).add_child(child)\n\t$Panel/00001/Made.marker\n", false },
+            .{ "", "\tget_node(\"Panel/%.3d\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
+            .{ "", "\tget_node(\"Panel/%i\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
+            // A string is not a number for an integer directive.
+            .{ "", "\tget_node(\"Panel/%d\" % \"1\").add_child(child)\n\t$Panel/1/Made.marker\n", false },
             .{ "", "\tget_node(\"Panel/%s/%s\" % [\"Marker\"]).add_child(child)\n\t$Panel/Marker/A/Made.marker\n", false },
             .{ "", "\tget_node(\"Panel\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
         }) |case| {
