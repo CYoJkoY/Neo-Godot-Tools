@@ -1,6 +1,8 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const receiver = @import("receiver_expression.zig");
+const container_literal = @import("container_literal.zig");
+const format_expression = @import("format_expression.zig");
 
 /// A token position in one indexed file. Helper bodies may live in another
 /// script than the queried one, so token indexes alone are not unique.
@@ -655,18 +657,45 @@ const Walk = struct {
         return false;
     }
 
-    /// Substitutes `%s` and `%%` in an already folded base string with the
-    /// provable argument expression. A non-array argument must be one string
-    /// and fill exactly one placeholder; an array literal fills one
-    /// placeholder per provable element. Any other directive, a placeholder
-    /// count mismatch or an unprovable element stays unproven. The result is
-    /// owned.
+    /// Folds one `%` argument into a string or an integer. An integer literal
+    /// (optionally signed) is a number; any other expression must fold to a
+    /// string through `staticPathExpression`. The string is owned.
+    fn formatArgument(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?format_expression.Argument {
+        const input = self.input;
+        var sign: ?bool = null;
+        var start = begin;
+        if (end > begin + 1 and (input.is(begin, "-") or input.is(begin, "+"))) {
+            sign = input.is(begin, "-");
+            start += 1;
+        }
+        if (end == start + 1 and input.tokens[start].kind == .number) {
+            const value = container_literal.integerLiteral(input.text(start), input.files.godot3) orelse return null;
+            if (sign == null) return .{ .integer = value };
+            if (value == 0) return .{ .integer = 0 };
+            // A signed literal must not wrap around i64.
+            if (sign.? and value == std.math.minInt(i64)) return null;
+            return .{ .integer = if (sign.?) -value else value };
+        }
+        if (sign != null) return null;
+        const value = (try self.staticPathExpression(begin, end, depth + 1)) orelse return null;
+        return .{ .string = value };
+    }
+
+    /// Substitutes the supported directives of Godot's `String::sprintf` in an
+    /// already folded base string with the provable arguments. A non-array
+    /// argument fills exactly one placeholder; an array literal fills one
+    /// placeholder per provable element. A flag, width, precision, an
+    /// unsupported directive, a placeholder count mismatch or an unprovable
+    /// element stays unproven. The result is owned.
     fn formatExpression(self: *Walk, base: []const u16, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         if (depth >= self.token_budget) return null;
-        var arguments: std.ArrayList([]const u16) = .empty;
+        var arguments: std.ArrayList(format_expression.Argument) = .empty;
         defer {
-            for (arguments.items) |argument| self.allocator.free(argument);
+            for (arguments.items) |argument| switch (argument) {
+                .string => |value| self.allocator.free(value),
+                .integer => {},
+            };
             arguments.deinit(self.allocator);
         }
         if (end > begin + 1 and input.is(begin, "[") and input.is(end - 1, "]")) {
@@ -674,41 +703,16 @@ const Walk = struct {
             var cursor = begin + 1;
             while (cursor < end - 1) {
                 const bounds = elements.next(cursor) orelse return null;
-                const value = (try self.staticPathExpression(bounds.start, bounds.end, depth + 1)) orelse return null;
+                const value = (try self.formatArgument(bounds.start, bounds.end, depth + 1)) orelse return null;
                 try arguments.append(self.allocator, value);
                 cursor = bounds.end;
                 if (cursor < end - 1) cursor += 1;
             }
         } else {
-            const value = (try self.staticPathExpression(begin, end, depth + 1)) orelse return null;
+            const value = (try self.formatArgument(begin, end, depth + 1)) orelse return null;
             try arguments.append(self.allocator, value);
         }
-        var output: std.ArrayList(u16) = .empty;
-        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
-        // on success and still releases the buffer on every `null` return.
-        defer output.deinit(self.allocator);
-        var used: usize = 0;
-        var index: usize = 0;
-        while (index < base.len) {
-            if (base[index] != '%') {
-                try output.append(self.allocator, base[index]);
-                index += 1;
-                continue;
-            }
-            if (index + 1 >= base.len) return null;
-            if (base[index + 1] == '%') {
-                try output.append(self.allocator, '%');
-                index += 2;
-                continue;
-            }
-            if (base[index + 1] != 's') return null;
-            if (used >= arguments.items.len) return null;
-            try output.appendSlice(self.allocator, arguments.items[used]);
-            used += 1;
-            index += 2;
-        }
-        if (used != arguments.items.len) return null;
-        return try output.toOwnedSlice(self.allocator);
+        return format_expression.format(self.allocator, base, arguments.items);
     }
 
     /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`

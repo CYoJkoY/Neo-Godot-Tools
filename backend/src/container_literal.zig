@@ -395,6 +395,12 @@ fn integer(value: []const u16, godot3: bool) ?i64 {
     return result;
 }
 
+/// Integer value of a decimal, hexadecimal or binary literal, or null for a
+/// float, a malformed token or a value that overflows i64.
+pub fn integerLiteral(value: []const u16, godot3: bool) ?i64 {
+    return integer(value, godot3);
+}
+
 fn equal(left: Key, right: Key) bool {
     if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
     return switch (left) {

@@ -11,6 +11,7 @@ test {
     _ = @import("scalar_expression.zig");
     _ = @import("workspace_index.zig");
     _ = @import("formatter.zig");
+    _ = @import("format_expression.zig");
     _ = @import("generation_diagnostics.zig");
     _ = @import("document_store.zig");
     _ = @import("lexer.zig");
