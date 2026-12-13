@@ -1431,10 +1431,11 @@ folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a strin
 element of an array literal per `%s`), `%%` is a literal percent, and `+` binds looser than `%`
 (`"Panel/" + "%s" % NAME`). A non-`%s` directive, a placeholder/argument count mismatch, or an
 unprovable argument keeps the path unproven instead of guessing. A class constant, or a
-function-local constant declared at the function body indent before the use, is followed when it is
-in the same file and is never reassigned. A constant from another function, one declared inside a
-branch or loop body (whose suite may not run), a constant declared later and any reassigned name stay
-unproven, as do variable values, escaped strings and other runtime-computed paths. The method name
+function-local constant declared before the use whose enclosing suite is still open, is followed when
+it is in the same file and is never reassigned. A typed constant and Godot 4's `:=` inferred constant
+fold like an untyped one, and a fully parenthesized expression folds like its content. A constant from
+another function, one declared later, a constant whose branch or loop suite has closed, and any
+reassigned name stay unproven, as do variable values, escaped strings and other runtime-computed paths. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
 unproven. An inline construction (`add_child(preload("res://widget.gd").new())`) is proven like a

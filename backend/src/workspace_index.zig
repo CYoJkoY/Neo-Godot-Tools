@@ -4266,6 +4266,15 @@ test "provable format expressions fold into static scene paths" {
             .{ "", "\tget_node(\"%%Unique\" % []).add_child(child)\n\t$Unique/Made.marker\n", true },
             // A constant argument folds like a literal.
             .{ "const NAME = \"Marker\"\n", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // A typed constant and a parenthesized expression fold the same way.
+            .{ "const NAME: String = \"Marker\"\n", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tget_node((\"Panel\" + \"/Marker\")).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // A constant declared in a branch is visible inside that suite...
+            .{ "", "\tif true:\n\t\tconst INNER = \"Marker\"\n\t\tget_node(\"Panel/%s\" % INNER).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // ...including a deeper nested suite, but not after the suite ends.
+            .{ "", "\tif true:\n\t\tconst INNER = \"Marker\"\n\t\tif true:\n\t\t\tget_node(\"Panel/%s\" % INNER).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tif true:\n\t\tconst INNER = \"Marker\"\n\tget_node(\"Panel/%s\" % INNER).add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
+            .{ "", "\tfor step in [1]:\n\t\tconst INNER = \"Marker\"\n\tget_node(\"Panel/%s\" % INNER).add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
             // Multiple placeholders consume arguments left to right, and an
             // array literal supplies one element per placeholder.
             .{ "", "\tget_node(\"%s/%s\" % [\"Panel\", \"Marker\"]).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
@@ -4285,6 +4294,35 @@ test "provable format expressions fold into static scene paths" {
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case[2], result.resolved);
         }
+    }
+}
+
+test "inferred constants fold into static scene paths" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+        "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+        "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n");
+    inline for (.{
+        // Godot 4's `:=` infers the constant type but keeps the value static.
+        .{ "const NAME := \"Marker\"\n", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+        .{ "", "\tconst NAME := \"Marker\"\n\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+        // A reassigned inferred constant is dynamic.
+        .{ "const NAME := \"Marker\"\n", "\tNAME = \"Other\"\n\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
+    }) |case| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[1]);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expectEqual(case[2], result.resolved);
     }
 }
 

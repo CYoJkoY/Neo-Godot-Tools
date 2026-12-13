@@ -365,7 +365,7 @@ const Walk = struct {
                 if (value_start >= end or tokens[value_start].kind != .identifier) return null;
                 value_start += 1;
             }
-            if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
+            if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
             if (self.reassigned(name, value_start + 1)) return null;
             return try self.staticPathExpression(value_start + 1, end, depth + 1);
         }
@@ -373,10 +373,10 @@ const Walk = struct {
     }
 
     /// True when a `const` declaration is visible at `index`: either a class
-    /// constant, or a local constant declared at the function body indent
-    /// before the use. A constant declared inside a branch or loop body stays
-    /// out of scope because its suite may not run; locals of another function
-    /// do not carry across either.
+    /// constant, or a local constant declared before the use whose enclosing
+    /// suite is still open. A constant declared inside a branch or loop body
+    /// is visible only inside that suite, because the suite may not run for a
+    /// use after it; locals of another function do not carry across either.
     fn visibleConstant(self: *const Walk, declaration: usize, index: usize) bool {
         if (self.classLevel(declaration)) return true;
         const tokens = self.input.tokens;
@@ -397,8 +397,16 @@ const Walk = struct {
             body_indent = token.indent;
             break;
         }
-        const indent = body_indent orelse return false;
-        return tokens[declaration].indent == indent and tokens[index].indent >= indent;
+        const first_indent = body_indent orelse return false;
+        const indent = tokens[declaration].indent;
+        if (indent < first_indent) return false;
+        // A dedent below the declaration's indent closes its suite, so the
+        // constant no longer carries to the use.
+        for (tokens[declaration + 1 .. index]) |token| {
+            if (token.kind == .newline or token.kind == .eof) continue;
+            if (token.indent < indent) return false;
+        }
+        return tokens[index].indent >= indent;
     }
 
     /// True when `name` is assigned again after `from`, which makes a folded
@@ -463,6 +471,10 @@ const Walk = struct {
         const input = self.input;
         if (depth >= self.token_budget) return null;
         if (begin >= end) return null;
+        // A fully parenthesized expression folds like its content.
+        if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) {
+            return self.staticPathExpression(begin + 1, end - 1, depth + 1);
+        }
         // `+` binds loosest, so the rightmost one is the root of the
         // expression and each side folds on its own.
         if (self.topLevel(begin, end, "+")) |plus| {
@@ -490,6 +502,24 @@ const Walk = struct {
             return try self.allocator.dupe(u16, segment);
         }
         return self.constantPath(begin, depth + 1);
+    }
+
+    /// True when the `(` at `begin` closes exactly at `end - 1`.
+    fn wrapped(self: *const Walk, begin: usize, end: usize) bool {
+        var nesting: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (self.input.is(index, "(") or self.input.is(index, "[") or self.input.is(index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (self.input.is(index, ")") or self.input.is(index, "]") or self.input.is(index, "}")) {
+                if (nesting == 0) return false;
+                nesting -= 1;
+                if (nesting == 0) return index == end - 1;
+            }
+        }
+        return false;
     }
 
     /// Substitutes `%s` and `%%` in an already folded base string with the
