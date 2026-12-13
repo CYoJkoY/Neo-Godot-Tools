@@ -639,6 +639,26 @@ const Walk = struct {
     fn conditionTruth(self: *const Walk, begin: usize, end: usize) ?bool {
         const input = self.input;
         if (begin >= end) return null;
+        // `and` / `or` split at the rightmost operator, which gives `and`
+        // higher precedence than `or` (both are left associative). Short
+        // circuiting still decides one side: a false `and` operand, or a true
+        // `or` operand, fixes the result even when the other side is unknown.
+        if (self.topLevel(begin, end, "or")) |op| {
+            if (op == begin or op + 1 >= end) return null;
+            const left = self.conditionTruth(begin, op);
+            if (left != null and left.?) return true;
+            const right = self.conditionTruth(op + 1, end);
+            if (right != null and right.?) return true;
+            return if (left == null or right == null) null else false;
+        }
+        if (self.topLevel(begin, end, "and")) |op| {
+            if (op == begin or op + 1 >= end) return null;
+            const left = self.conditionTruth(begin, op);
+            if (left != null and !left.?) return false;
+            const right = self.conditionTruth(op + 1, end);
+            if (right != null and !right.?) return false;
+            return if (left == null or right == null) null else true;
+        }
         if (input.is(begin, "true")) return if (end == begin + 1) true else null;
         if (input.is(begin, "false")) return if (end == begin + 1) false else null;
         if (input.is(begin, "not")) {
@@ -651,11 +671,11 @@ const Walk = struct {
         const equal = input.is(begin + 1, "==");
         const unequal = input.is(begin + 1, "!=");
         if (!equal and !unequal) return null;
-        const left = input.tokens[begin];
-        const right = input.tokens[begin + 2];
-        if (right.kind != left.kind) return null;
+        const left_token = input.tokens[begin];
+        const right_token = input.tokens[begin + 2];
+        if (right_token.kind != left_token.kind) return null;
         const same = std.mem.eql(u16, input.text(begin), input.text(begin + 2));
-        return switch (left.kind) {
+        return switch (left_token.kind) {
             .string => if (equal) same else !same,
             .number => if (same) equal else null,
             else => null,

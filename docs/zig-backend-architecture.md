@@ -1344,7 +1344,9 @@ script type or an indexed native ancestor. Within a directly enclosing `if` suit
 earlier statements when each condition is `true`.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
-receiver. Number literals are only decided when their text matches, since different spellings can
+receiver. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
+tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
+side is a runtime value, while a chain with no deciding literal stays undecided. Number literals are only decided when their text matches, since different spellings can
 compare equal at runtime. An `elif` is evaluated only when every earlier branch is provably false, and
 an `else` is followed only in that case too; when an earlier branch is provably taken, later `elif`
 and `else` suites are dead and their attachments are discarded. Nested suites are tracked with one
