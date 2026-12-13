@@ -49,6 +49,10 @@ pub const Node = struct {
     /// `_set` override handles the assignment itself, so the name is recorded
     /// but the attachment stays unproven.
     name_intercepted: bool = false,
+    /// `add_child(child, true)` asks the engine for a human-readable unique
+    /// name. The final suffix depends on the merged scene graph, so the
+    /// workspace index resolves it; here the attachment only records intent.
+    readable_name: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
 
@@ -63,6 +67,7 @@ pub const Node = struct {
             left.alias_of == right.alias_of and
             left.calls_set_name == right.calls_set_name and
             left.name_intercepted == right.name_intercepted and
+            left.readable_name == right.readable_name and
             left.path_alias == right.path_alias and
             std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
             std.mem.eql(u16, left.path orelse &.{}, right.path orelse &.{});
@@ -1598,10 +1603,11 @@ const Walk = struct {
         const input = self.input;
         const close = self.matching(call + 1, end) orelse return false;
         const single = close == call + 3;
-        const readable = close == call + 5 and input.is(call + 3, ",") and (input.is(call + 4, "true") or input.is(call + 4, "false"));
+        const force = close == call + 5 and input.is(call + 3, ",") and input.is(call + 4, "true");
+        const readable = force or (close == call + 5 and input.is(call + 3, ",") and input.is(call + 4, "false"));
         if ((!single and !readable) or close != end - 1) return false;
         const binding = try self.attachArgument(call + 2, call + 3, depth, first) orelse return false;
-        return self.attachNode(binding, call, parent);
+        return self.attachNode(binding, call, parent, force);
     }
 
     /// Resolves the child argument of an attachment. A plain local already has
@@ -1648,16 +1654,24 @@ const Walk = struct {
         const args = Segments{ .input = input, .begin = args_start, .end = close };
         const total = args.count() orelse return false;
         if (total != 1 and total != 2) return false;
+        var force = false;
         if (total == 2) {
             const readable = args.get(1) orelse return false;
             if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
+            force = input.is(readable.start, "true");
         }
         const child = args.get(0) orelse return false;
         const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
-        return self.attachNode(binding, call, parent);
+        return self.attachNode(binding, call, parent, force);
     }
 
-    fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16) std.mem.Allocator.Error!bool {
+    /// Attaches a child at `parent`. With `force_readable_name` the engine's
+    /// `_generate_serial_child_name` picks a deterministic `Name`, `Name2`,
+    /// `Name3` … suffix on collision, so the resulting path is still provable
+    /// once the workspace index knows the existing scene children. Without it
+    /// a collision gets the global `@Name@N` counter, which is not statically
+    /// known, so the attachment stays unproven.
+    fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16, force_readable_name: bool) std.mem.Allocator.Error!bool {
         const result = self.result;
         result.touched = true;
         // An inline construction has no name of its own: the attachment never
@@ -1669,26 +1683,27 @@ const Walk = struct {
         // explicit name when it is unique; a path collision is rejected below.
         // The `internal` argument would hide the node from path lookup.
         const child = result.nodes.items[binding].alias_of orelse binding;
-        const node = &result.nodes.items[child];
-        const name = node.name orelse return false;
-        if (node.path != null) return false;
-        if (parent.len == 0) {
-            node.path = name;
-        } else {
-            const path = try self.allocator.alloc(u16, parent.len + name.len + 1);
-            @memcpy(path[0..parent.len], parent);
-            path[parent.len] = '/';
-            @memcpy(path[parent.len + 1 ..], name);
-            node.path = path;
-        }
+        const name = result.nodes.items[child].name orelse return false;
+        if (result.nodes.items[child].path != null) return false;
+        // The final readable suffix needs the merged scene graph; the
+        // workspace index applies it after this analysis.
+        result.nodes.items[child].readable_name = force_readable_name;
+        result.nodes.items[child].path = if (parent.len == 0)
+            name
+        else
+            try self.joinPath(parent, name);
         // The variable now names the attached node rather than the aliased
         // scene node, so it must appear in the dynamic graph.
-        node.path_alias = false;
-        for (result.nodes.items, 0..) |previous, previous_index| {
-            if (previous_index == child) continue;
-            if (previous.path) |path| if (std.mem.eql(u16, path, node.path.?)) return false;
-        }
+        result.nodes.items[child].path_alias = false;
         try result.calls.append(self.allocator, .{ .file = self.input.file, .index = call });
         return true;
+    }
+
+    fn joinPath(self: *Walk, parent: []const u16, name: []const u16) std.mem.Allocator.Error![]const u16 {
+        const path = try self.allocator.alloc(u16, parent.len + name.len + 1);
+        @memcpy(path[0..parent.len], parent);
+        path[parent.len] = '/';
+        @memcpy(path[parent.len + 1 ..], name);
+        return path;
     }
 };

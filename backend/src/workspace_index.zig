@@ -1302,6 +1302,10 @@ pub const Store = struct {
         }
         var graph = base;
         if (analysis.touched) graph = try base.clone(allocator);
+        // `add_child(child, true)` renames on collision with any existing
+        // sibling, including static scene children. The analysis records the
+        // requested path; the final suffix is resolved here against the
+        // merged graph.
         for (analysis.nodes.items) |node| {
             const relative = node.path orelse continue;
             // `var parent = $Path` aliases an existing scene node; it only
@@ -1311,8 +1315,10 @@ pub const Store = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            const absolute = (try dynamicScenePath(allocator, graph, origin, path)) orelse return null;
-            if (graph.contains(absolute)) return null;
+            var absolute = (try dynamicScenePath(allocator, graph, origin, path)) orelse return null;
+            if (node.readable_name) {
+                absolute = try readableScenePath(allocator, graph, absolute, self.project.name_num_separator);
+            } else if (graph.contains(absolute)) return null;
             const initializer = node.initializer orelse return null;
             const value = (try self.dynamicSceneConstructor(self.fileFor(initializer.file) orelse return null, initializer.bounds, catalog)) orelse return null;
             if (value.script) |script| {
@@ -1385,6 +1391,62 @@ pub const Store = struct {
         }
         const joined = try sceneJoin(allocator, origin.path, path);
         return try normalizeScenePath(allocator, joined) orelse joined;
+    }
+
+    /// Mirrors `Node::_generate_serial_child_name` for
+    /// `add_child(child, true)`: trailing digits are stripped, then the name is
+    /// retried with `2`, `3`, … (the configured separator sits between the base
+    /// and the number) until a free sibling name is found. A stripped number is
+    /// incremented first, including decimal carry (`9` -> `10`). The
+    /// non-readable path uses the engine's global `@Name@N` counter instead,
+    /// which is not statically known, so it stays unproven.
+    fn readableScenePath(allocator: Allocator, graph: SceneNodes, requested: []const u8, separator: []const u16) Allocator.Error![]const u8 {
+        if (!graph.contains(requested)) return requested;
+        const separator_utf8 = std.unicode.utf16LeToUtf8Alloc(allocator, separator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        const slash = std.mem.lastIndexOfScalar(u8, requested, '/');
+        const parent = if (slash) |index| requested[0 .. index + 1] else "";
+        const name = if (slash) |index| requested[index + 1 ..] else requested;
+        var digits: usize = 0;
+        while (digits < name.len and std.ascii.isDigit(name[name.len - 1 - digits])) : (digits += 1) {}
+        var base = name[0 .. name.len - digits];
+        var numbers: []const u8 = name[name.len - digits ..];
+        while (true) {
+            const attempt = try allocator.print("{s}{s}{s}", .{ parent, base, numbers });
+            if (!graph.contains(attempt)) return attempt;
+            if (numbers.len == 0) {
+                // The engine skips to 2 for a natural first suffix and only
+                // then inserts the separator.
+                numbers = "2";
+                base = try allocator.print("{s}{s}", .{ base, separator_utf8 });
+            } else {
+                numbers = try increaseNumericString(allocator, numbers);
+            }
+        }
+    }
+
+    /// `increase_numeric_string`: decimal increment of a digit string, with a
+    /// leading `1` when every digit carried.
+    fn increaseNumericString(allocator: Allocator, source: []const u8) Allocator.Error![]const u8 {
+        const result = try allocator.dupe(u8, source);
+        var carry = result.len > 0;
+        var index = result.len;
+        while (index > 0 and carry) {
+            index -= 1;
+            if (result[index] == '9') {
+                result[index] = '0';
+            } else {
+                result[index] += 1;
+                carry = false;
+            }
+        }
+        if (!carry) return result;
+        const widened = try allocator.alloc(u8, result.len + 1);
+        widened[0] = '1';
+        @memcpy(widened[1..], result);
+        return widened;
     }
 
     fn optionalTextEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -4011,6 +4073,85 @@ test "dynamic attachment paths normalize dot segments against the origin" {
             try std.testing.expect(result.resolved);
             try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
         }
+    }
+}
+
+test "readable add_child names a colliding child with the engine serial suffix" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Existing\" type=\"Label\" parent=\".\"]\n" ++
+            "[node name=\"Existing2\" type=\"Label\" parent=\".\"]\n" ++
+            "[node name=\"Existing9\" type=\"Label\" parent=\".\"]\n");
+        inline for (.{
+            // A unique name is kept as-is.
+            .{ "Runtime", "\tadd_child(child, true)\n\t$Runtime.marker\n", true },
+            // A collision appends the next free number.
+            .{ "Existing", "\tadd_child(child, true)\n\t$Existing3.marker\n", true },
+            // A trailing number is stripped before counting, so Existing2
+            // continues from the same base.
+            .{ "Existing2", "\tadd_child(child, true)\n\t$Existing3.marker\n", true },
+            // The stripped number is incremented with decimal carry.
+            .{ "Existing9", "\tadd_child(child, true)\n\t$Existing10.marker\n", true },
+            // Without the readable flag the engine uses its global counter,
+            // which is not statically known.
+            .{ "Existing", "\tadd_child(child)\n\t$Existing2.marker\n", false },
+            .{ "Existing", "\tadd_child(child, false)\n\t$Existing2.marker\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"" ++ case[0] ++ "\"\n" ++ case[1]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "readable add_child suffixes honour the project numeric separator" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const Case = struct { setting: []const u8, path: []const u8 };
+    for ([_]Case{
+        .{ .setting = "naming/node_name_num_separator=2", .path = "$Existing_2.marker" },
+        .{ .setting = "naming/node_name_num_separator=2", .path = "get_node(\"Existing_2\").marker" },
+        .{ .setting = "naming/node_name_num_separator=1", .path = "get_node(\"Existing 2\").marker" },
+        .{ .setting = "naming/node_name_num_separator=3", .path = "get_node(\"Existing-2\").marker" },
+        .{ .setting = "naming/node_name_num_separator=0", .path = "get_node(\"Existing2\").marker" },
+        // An unset setting keeps the engine's registered `0` default.
+        .{ .setting = "", .path = "get_node(\"Existing2\").marker" },
+    }) |case| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.setRoot(root);
+        const project = try std.fmt.allocPrint(allocator, "[editor]\n{s}\n", .{case.setting});
+        defer allocator.free(project);
+        try store.setProject(project);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Existing\" type=\"Label\" parent=\".\"]\n");
+        const text = try std.fmt.allocPrint(allocator, "extends Control\nfunc run():\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Existing\"\n\tadd_child(child, true)\n\t{s}\n", .{case.path});
+        defer allocator.free(text);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, text);
+        defer allocator.free(source);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
     }
 }
 
