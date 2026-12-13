@@ -677,8 +677,40 @@ const Walk = struct {
             return .{ .integer = if (sign.?) -value else value };
         }
         if (sign != null) return null;
+        if (end == begin + 1) {
+            if (try self.constantIntegerValue(begin)) |value| return .{ .integer = value };
+        }
         const value = (try self.staticPathExpression(begin, end, depth + 1)) orelse return null;
         return .{ .string = value };
+    }
+
+    fn constantIntegerValue(self: *Walk, index: usize) std.mem.Allocator.Error!?i64 {
+        const input = self.input;
+        if (index >= input.tokens.len or input.tokens[index].kind != .identifier) return null;
+        const name = input.text(index);
+        const found = self.nearestDeclaration(name, index) orelse return null;
+        if (!found.constant or !self.visibleConstant(found.index, index)) return null;
+        const declaration = found.index;
+        const end = self.lineEnd(declaration);
+        var value_start = declaration + 2;
+        if (value_start < end and input.is(value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or input.tokens[value_start].kind != .identifier) return null;
+            value_start += 1;
+        }
+        if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
+        if (self.reassigned(name, value_start + 1)) return null;
+        var expression_start = value_start + 1;
+        var negative = false;
+        if (input.is(expression_start, "-") or input.is(expression_start, "+")) {
+            negative = input.is(expression_start, "-");
+            expression_start += 1;
+        }
+        if (expression_start + 1 != end or input.tokens[expression_start].kind != .number) return null;
+        const value = container_literal.integerLiteral(input.text(expression_start), input.files.godot3) orelse return null;
+        if (!negative or value == 0) return value;
+        if (value == std.math.minInt(i64)) return null;
+        return -value;
     }
 
     /// Substitutes the supported directives of Godot's `String::sprintf` in an

@@ -1789,8 +1789,47 @@ pub const Store = struct {
             return .{ .integer = if (sign.?) -value else value };
         }
         if (sign != null) return null;
+        if (end == begin + 1) {
+            if (try self.constantIntegerValue(file, begin)) |value| return .{ .integer = value };
+        }
         const value = (try self.staticPathExpression(file, begin, end, depth + 1)) orelse return null;
         return .{ .string = value };
+    }
+
+    fn constantIntegerValue(self: *Store, file: *const File, index: usize) Allocator.Error!?i64 {
+        const tokens = file.snapshot.tokens;
+        if (index >= tokens.len or tokens[index].kind != .identifier) return null;
+        const name = text(file, index);
+        var nearest: ?usize = null;
+        for (tokens, 0..) |_, declaration| {
+            if (declaration >= index) break;
+            if (declaration == 0 or declaration + 1 >= tokens.len) continue;
+            if (!is(file, declaration - 1, "const") and !is(file, declaration - 1, "var")) continue;
+            if (std.mem.eql(u16, text(file, declaration), name)) nearest = declaration;
+        }
+        const name_index = nearest orelse return null;
+        const declaration = name_index - 1;
+        if (!is(file, declaration, "const") or !visibleConstant(file, declaration, index)) return null;
+        var value_start = name_index + 1;
+        const end = lineEnd(file, declaration);
+        if (value_start < end and is(file, value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+            value_start += 1;
+        }
+        if (value_start + 1 >= end or !is(file, value_start, "=")) return null;
+        if (reassigned(file, name, value_start + 1)) return null;
+        var expression_start = value_start + 1;
+        var negative = false;
+        if (is(file, expression_start, "-") or is(file, expression_start, "+")) {
+            negative = is(file, expression_start, "-");
+            expression_start += 1;
+        }
+        if (expression_start + 1 != end or tokens[expression_start].kind != .number) return null;
+        const value = container_literal.integerLiteral(text(file, expression_start), self.godot3) orelse return null;
+        if (!negative or value == 0) return value;
+        if (value == std.math.minInt(i64)) return null;
+        return -value;
     }
 
     /// Substitutes the supported directives of Godot's `String::sprintf` in an
@@ -4493,6 +4532,7 @@ test "provable format expressions fold into static scene paths" {
             "[node name=\"Item16\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Item1000\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Item7\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item-7\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n" ++
             "[node name=\"Sub2\" type=\"Control\" parent=\"Panel/Marker\"]\n" ++
             "[node name=\"Unique\" type=\"Control\" parent=\".\"]\nunique_name_in_owner = true\n");
@@ -4535,6 +4575,11 @@ test "provable format expressions fold into static scene paths" {
             .{ "", "\tget_node(\"Panel/Item%d\" % 1_000).add_child(child)\n\tget_node(\"Panel/Item1000/Made\").marker\n", true },
             // `%s` prints an integer in decimal.
             .{ "", "\tget_node(\"Panel/Item%s\" % 7).add_child(child)\n\tget_node(\"Panel/Item7/Made\").marker\n", true },
+            .{ "const INDEX: int = 7\n", "\tget_node(\"Panel/Item%d\" % INDEX).add_child(child)\n\tget_node(\"Panel/Item7/Made\").marker\n", true },
+            .{ "const INDEX = 7\n", "\tvar INDEX = 8\n\tget_node(\"Panel/Item%d\" % INDEX).add_child(child)\n\tget_node(\"Panel/Item7/Made\").marker\n", false },
+            .{ "", "\tconst INDEX = -7\n\tget_node(\"Panel/Item%d\" % INDEX).add_child(child)\n\tget_node(\"Panel/Item-7/Made\").marker\n", true },
+            .{ "", "\tconst INDEX = 7\n\tINDEX = 8\n\tget_node(\"Panel/Item%d\" % INDEX).add_child(child)\n\tget_node(\"Panel/Item7/Made\").marker\n", false },
+            .{ "", "\tconst INDEX = 42\n\tvar panel = preload(\"res://widget.gd\").new()\n\tpanel.name = \"Generated42\"\n\tadd_child(panel)\n\tget_node(\"Generated%d\" % INDEX).add_child(child)\n\t$Generated42/Made.marker\n", true },
             // An array literal supplies one argument per placeholder, mixing
             // strings and integers.
             .{ "", "\tget_node(\"Panel/%s/Sub%d\" % [\"Marker\", 2]).add_child(child)\n\tget_node(\"Panel/Marker/Sub2/Made\").marker\n", true },
