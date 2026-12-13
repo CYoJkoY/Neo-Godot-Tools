@@ -4137,7 +4137,7 @@ test "direct get_node queries fold constants with the same scope rules" {
 }
 
 test "provably false branches do not contribute dynamic scene nodes" {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -4162,6 +4162,20 @@ test "provably false branches do not contribute dynamic scene nodes" {
             .{ "\"a\" == \"b\"", @as(?[]const u8, null) },
             .{ "\"a\" != \"a\"", @as(?[]const u8, null) },
             .{ "not true", @as(?[]const u8, null) },
+            // `and` / `or` short circuit: one deciding side is enough even
+            // when the other is unknown, and `and` binds tighter than `or`.
+            .{ "false and flag", @as(?[]const u8, null) },
+            .{ "true or flag", "Label" },
+            .{ "true and true", "Label" },
+            .{ "false or false", @as(?[]const u8, null) },
+            .{ "flag or true", "Label" },
+            .{ "flag and false", @as(?[]const u8, null) },
+            .{ "true or false and false", "Label" },
+            .{ "(true or false) and false", @as(?[]const u8, null) },
+            // An undecided condition never proves the branch ran afterwards,
+            // but the query inside it still sees the attachment made there.
+            .{ "flag and flag", "Label" },
+            .{ "flag or flag", "Label" },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\tif " ++ case[0] ++ ":\n" ++
