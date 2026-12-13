@@ -5035,6 +5035,60 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
     }
 }
 
+test "dynamic scene reparent moves an attached child under a provable parent" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Other\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Taken\" type=\"Control\" parent=\"Panel\"]\n");
+        inline for ([_]struct { statements: []const u8, expression: []const u8, godot3: bool, godot4: bool }{
+            // Godot 4 moves the attached node and keeps its name.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // The optional keep_global_transform flag does not change the path.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // A parent attached by this walk works as well.
+            .{ .statements = "\tvar panel = preload(\"res://widget.gd\").new()\n\tpanel.name = \"Runtime\"\n\tadd_child(panel)\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent(panel)\n", .expression = "$Runtime/Moved.marker", .godot3 = false, .godot4 = true },
+            // The old path no longer exists after the move. Godot 3 has no
+            // `reparent`, so the unmodeled call keeps the whole analysis
+            // conservative and nothing is proven there.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel)\n", .expression = "$Moved.marker", .godot3 = false, .godot4 = false },
+            // Previously attached descendants move with the subtree: their
+            // paths are rebased instead of going stale.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Nested\"\n\tchild.add_child(nested)\n\tchild.reparent($Panel)\n", .expression = "$Panel/Moved/Nested.marker", .godot3 = false, .godot4 = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Nested\"\n\tchild.add_child(nested)\n\tchild.reparent($Panel)\n", .expression = "$Moved/Nested.marker", .godot3 = false, .godot4 = false },
+            // A node may not be reparented under itself or its own subtree.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent(child)\n", .expression = "$Moved.marker", .godot3 = false, .godot4 = false },
+            // Moving onto an existing sibling is a collision.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Taken\"\n\tadd_child(child)\n\tchild.reparent($Panel)\n", .expression = "$Panel/Taken.marker", .godot3 = false, .godot4 = false },
+            // An unattached node has no path to move.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tchild.reparent($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
+            // A relative parent path is normalized before the move, so `..`
+            // climbs back out of the node's own subtree.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Nested\"\n\tchild.add_child(nested)\n\tnested.reparent($\"./../Other\")\n", .expression = "$Other/Nested.marker", .godot3 = false, .godot4 = true },
+            // Reparenting onto the current parent is a no-op.
+            .{ .statements = "\tvar panel = preload(\"res://widget.gd\").new()\n\tpanel.name = \"Runtime\"\n\tadd_child(panel)\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tpanel.add_child(child)\n\tchild.reparent(panel)\n", .expression = "$Runtime/Moved.marker", .godot3 = false, .godot4 = true },
+        }) |case| {
+            const expected = if (godot3) case.godot3 else case.godot4;
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statements ++ "\t" ++ case.expression ++ "\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(expected, result.resolved);
+            if (expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic scene helpers stop at a provable return but keep unproven ones uncertain" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
