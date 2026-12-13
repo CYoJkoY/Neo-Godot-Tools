@@ -157,6 +157,10 @@ pub const Store = struct {
     reverse: std.AutoHashMap(Key, std.ArrayList(Location)),
     scripts: std.AutoHashMap(Key, Key),
     resource_literals: std.AutoHashMap(Key, ResourceLiteral),
+    /// Native base of each script owner, keyed by the resolved owner and
+    /// cleared whenever the workspace invalidates. Values point into file or
+    /// engine data, so the map owns only its keys and buckets.
+    native_bases: std.AutoHashMap(Key, ?[]const u8),
     root_uri: ?[]const u8 = null,
     links: std.heap.ArenaAllocator,
     queries: std.heap.ArenaAllocator,
@@ -167,6 +171,8 @@ pub const Store = struct {
     scene_origins_ready: bool = false,
     parses: usize = 0,
     link_builds: usize = 0,
+    native_base_walks: usize = 0,
+    native_base_hits: usize = 0,
     source_units: usize = 0,
     godot3: bool = false,
     catalog_cache: ?std.json.Parsed(engine_api.Api) = null,
@@ -194,6 +200,7 @@ pub const Store = struct {
             .reverse = std.AutoHashMap(Key, std.ArrayList(Location)).init(allocator),
             .scripts = std.AutoHashMap(Key, Key).init(allocator),
             .resource_literals = std.AutoHashMap(Key, ResourceLiteral).init(allocator),
+            .native_bases = std.AutoHashMap(Key, ?[]const u8).init(allocator),
             .links = std.heap.ArenaAllocator.init(allocator),
             .queries = std.heap.ArenaAllocator.init(allocator),
         };
@@ -221,6 +228,7 @@ pub const Store = struct {
         self.reverse.deinit();
         self.scripts.deinit();
         self.resource_literals.deinit();
+        self.native_bases.deinit();
         if (self.root_uri) |uri| self.allocator.free(uri);
         self.links.deinit();
         self.queries.deinit();
@@ -488,6 +496,7 @@ pub const Store = struct {
         self.reverse.clearRetainingCapacity();
         self.scripts.clearRetainingCapacity();
         self.resource_literals.clearRetainingCapacity();
+        self.native_bases.clearRetainingCapacity();
         _ = self.links.reset(.free_all);
         _ = self.queries.reset(.free_all);
         self.lookup_ready = false;
@@ -1690,6 +1699,27 @@ pub const Store = struct {
 
     fn nativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) ?[]const u8 {
         if (depth >= self.resolutionDepth()) return null;
+        if (self.native_bases.get(owner)) |cached| {
+            self.native_base_hits += 1;
+            return cached;
+        }
+        const walk = self.walkNativeBase(owner, api, depth);
+        // A base found before the budget ran out does not depend on the
+        // starting depth, so it is always cacheable. Exhausting the budget is
+        // not a settled answer, so it is never cached.
+        if (walk.base != null or walk.settled) {
+            // A cache write failure only costs a repeated walk; the answer
+            // itself is still correct.
+            self.native_bases.put(owner, walk.base) catch {};
+        }
+        return walk.base;
+    }
+
+    const NativeBaseWalk = struct { base: ?[]const u8, settled: bool };
+
+    fn walkNativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) NativeBaseWalk {
+        self.native_base_walks += 1;
+        const unsettled: NativeBaseWalk = .{ .base = null, .settled = false };
         const limit = self.resolutionDepth();
         const godot3 = std.mem.startsWith(u8, api.version, "3.");
         // Walk the inheritance chain iteratively. Each step is one script
@@ -1698,20 +1728,20 @@ pub const Store = struct {
         var current = owner;
         var steps = depth;
         while (steps < limit) : (steps += 1) {
-            const file = self.fileFor(current.file) orelse return null;
-            const scope = classScope(file, current) orelse return null;
-            const spec = baseSpec(file, scope) orelse return if (godot3) "Reference" else "RefCounted";
+            const file = self.fileFor(current.file) orelse return unsettled;
+            const scope = classScope(file, current) orelse return unsettled;
+            const spec = baseSpec(file, scope) orelse return .{ .base = if (godot3) "Reference" else "RefCounted", .settled = true };
             if (self.baseClass(file, scope)) |base| {
                 current = base;
                 continue;
             }
             const key = std.mem.sliceAsBytes(spec.name);
-            if (self.classes.contains(key) or self.autoloads.contains(key)) return null;
-            if (spec.name.len > 0 and (spec.name[0] == '"' or spec.name[0] == '\'')) return null;
-            for (api.classes) |class| if (equalName(spec.name, class.name)) return class.name;
-            return null;
+            if (self.classes.contains(key) or self.autoloads.contains(key)) return .{ .base = null, .settled = true };
+            if (spec.name.len > 0 and (spec.name[0] == '"' or spec.name[0] == '\'')) return .{ .base = null, .settled = true };
+            for (api.classes) |class| if (equalName(spec.name, class.name)) return .{ .base = class.name, .settled = true };
+            return .{ .base = null, .settled = true };
         }
-        return null;
+        return unsettled;
     }
 
     fn equalName(name: []const u16, ascii: []const u8) bool {
@@ -5085,6 +5115,61 @@ test "cyclic script inheritance terminates instead of exhausting the stack" {
     const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
     const query = try store.query(3, "caller", offset, true, true);
     try std.testing.expect(!query.resolved);
+}
+
+test "native base resolution caches ancestor walks until the workspace changes" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    const api = catalog.value;
+    var store = Store.init(allocator);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var revision: u64 = 0;
+    const links = 8;
+    for (0..links) |index| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        const header = if (index == 0)
+            try std.fmt.allocPrint(scratch, "class_name Chain{d}\nextends Node3D\n", .{index})
+        else
+            try std.fmt.allocPrint(scratch, "class_name Chain{d}\nextends Chain{d}\n", .{ index, index - 1 });
+        try source.appendSlice(allocator, try std.unicode.utf8ToUtf16LeAlloc(scratch, header));
+        revision += 1;
+        try store.put(revision, try std.fmt.allocPrint(scratch, "chain{d}", .{index}), source.items);
+    }
+    const caller = try std.unicode.utf8ToUtf16LeAlloc(scratch, try std.fmt.allocPrint(scratch, "func run(node: Chain{d}):\n\tnode.queue_free()\n", .{links - 1}));
+    revision += 1;
+    try store.put(revision, "caller", caller);
+    const offset = std.mem.indexOf(u16, caller, std.unicode.utf8ToUtf16LeStringLiteral("queue_free")).? + "queue_free".len;
+    const first = try store.nativeContext("caller", offset, api);
+    try std.testing.expectEqualStrings("Node3D", first.owner.?);
+    try std.testing.expectEqual(@as(usize, 1), store.native_base_walks);
+    try std.testing.expectEqual(@as(usize, 0), store.native_base_hits);
+    const second = try store.nativeContext("caller", offset, api);
+    try std.testing.expectEqualStrings("Node3D", second.owner.?);
+    try std.testing.expectEqual(@as(usize, 1), store.native_base_walks);
+    try std.testing.expectEqual(@as(usize, 1), store.native_base_hits);
+    // A miss is cached too: repeating it must not walk the chain again.
+    const broken = std.unicode.utf8ToUtf16LeStringLiteral("class_name Broken\nextends Missing\n");
+    revision += 1;
+    try store.put(revision, "broken", broken);
+    const broken_caller = std.unicode.utf8ToUtf16LeStringLiteral("func run(node: Broken):\n\tnode.queue_free()\n");
+    revision += 1;
+    try store.put(revision, "broken_caller", broken_caller);
+    const broken_offset = std.mem.indexOf(u16, broken_caller, std.unicode.utf8ToUtf16LeStringLiteral("queue_free")).? + "queue_free".len;
+    try std.testing.expect((try store.nativeContext("broken_caller", broken_offset, api)).owner == null);
+    const broken_walks = store.native_base_walks;
+    try std.testing.expect((try store.nativeContext("broken_caller", broken_offset, api)).owner == null);
+    try std.testing.expectEqual(broken_walks, store.native_base_walks);
+    // Any indexed edit invalidates the cache, so the next resolution walks again.
+    revision += 1;
+    try store.put(revision, "unrelated", std.unicode.utf8ToUtf16LeStringLiteral("var value: int\n"));
+    const walks = store.native_base_walks;
+    try std.testing.expectEqualStrings("Node3D", (try store.nativeContext("caller", offset, api)).owner.?);
+    try std.testing.expectEqual(walks + 1, store.native_base_walks);
 }
 
 test "workspace autoloads separate config bindings from script classes and local shadows" {

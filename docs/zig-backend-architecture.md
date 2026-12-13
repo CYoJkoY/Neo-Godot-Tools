@@ -1576,7 +1576,11 @@ initializer chains in large projects resolve while a cyclic or pathological one 
 inheritance walks behind member lookup and native base lookup are iterative with cycle detection, so a
 script that extends itself (directly or through a cycle) terminates at the budget instead of
 overflowing the stack; the remaining recursive lookup sites (function inference, member values, scene
-graphs) still consume the same shared budget.
+graphs) still consume the same shared budget. Native base results are cached per script owner for the
+lifetime of an index generation: found bases and settled misses are reused, while a walk that stopped
+only because the budget ran out is not cached. Indexed edits, removals and profile changes clear the
+cache with the rest of the lookup state, so a long inheritance chain is walked once per owner instead
+of once per query.
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
