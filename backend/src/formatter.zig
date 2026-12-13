@@ -7,6 +7,10 @@ pub const Options = struct {
     insert_final_newline: bool = false,
     trim_final_newlines: bool = false,
     trim_trailing_whitespace: bool = false,
+    /// LSP `tabSize`: width of one indentation level. Zero disables reindentation.
+    tab_size: usize = 0,
+    /// LSP `insertSpaces`: indent with spaces instead of one tab per level.
+    insert_spaces: bool = false,
 };
 
 const Token = struct { text: []const u8, kind: enum { identifier, number, string, symbol, comment } };
@@ -206,15 +210,33 @@ fn sameTokens(expected: []const Token, actual: []const Token) bool {
     return true;
 }
 
-fn formatLine(allocator: Allocator, line: []const u8, tokens: []const Token, options: Options) ![]u8 {
+fn indentWidth(whitespace: []const u8, tab_size: usize) usize {
+    var width: usize = 0;
+    for (whitespace) |byte| width += if (byte == '\t') tab_size else 1;
+    return width;
+}
+
+fn appendIndent(output: *std.ArrayList(u8), allocator: Allocator, levels: usize, options: Options) !void {
+    if (options.insert_spaces) {
+        try output.appendNTimes(allocator, ' ', levels * options.tab_size);
+    } else {
+        try output.appendNTimes(allocator, '\t', levels);
+    }
+}
+
+fn formatLine(allocator: Allocator, line: []const u8, tokens: []const Token, options: Options, depth: usize) ![]u8 {
     const source_line = if (options.trim_trailing_whitespace) std.mem.trimEnd(u8, line, " \t") else line;
     const whitespace = source_line[0..(source_line.len - std.mem.trimStart(u8, source_line, " \t").len)];
     const content = source_line[whitespace.len..];
-    if (content.len == 0 or std.mem.startsWith(u8, content, "<<<<<<<") or std.mem.startsWith(u8, content, "=======") or std.mem.startsWith(u8, content, ">>>>>>>")) return allocator.dupe(u8, source_line);
-    if (tokens.len == 0) return allocator.dupe(u8, source_line);
+    if (content.len == 0 or isConflictMarker(content)) return allocator.dupe(u8, source_line);
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
-    try output.appendSlice(allocator, whitespace);
+    if (options.tab_size == 0) {
+        try output.appendSlice(allocator, whitespace);
+    } else {
+        try appendIndent(&output, allocator, depth, options);
+    }
+    if (tokens.len == 0) return output.toOwnedSlice(allocator);
     for (tokens, 0..) |token, index| {
         if (index > 0 and token.kind == .comment) {
             var spaces = options.spaces_before_end_of_line_comment;
@@ -236,6 +258,10 @@ fn formatLine(allocator: Allocator, line: []const u8, tokens: []const Token, opt
     return output.toOwnedSlice(allocator);
 }
 
+fn isConflictMarker(content: []const u8) bool {
+    return std.mem.startsWith(u8, content, "<<<<<<<") or std.mem.startsWith(u8, content, "=======") or std.mem.startsWith(u8, content, ">>>>>>>");
+}
+
 pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -245,6 +271,10 @@ pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 
     var previous_line_had_colon = false;
     var state: LiteralState = .{};
     var last_content_end: usize = 0;
+    var indents: std.ArrayList(usize) = .empty;
+    defer indents.deinit(allocator);
+    try indents.append(allocator, 0);
+    var open_brackets: usize = 0;
     while (cursor < source.len) {
         const end = cursor + (std.mem.indexOfAny(u8, source[cursor..], "\r\n") orelse source.len - cursor);
         const line = source[cursor..end];
@@ -267,13 +297,35 @@ pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 
         empty_lines = 0;
         var line_options = options;
         if (state.quote != 0) line_options.trim_trailing_whitespace = false;
-        const formatted = if (in_literal) try allocator.dupe(u8, line) else try formatLine(allocator, line, tokens.items, line_options);
+        const leading = line[0..(line.len - std.mem.trimStart(u8, line, " \t").len)];
+        // Lines inside a multiline literal or an open bracket keep their own alignment;
+        // only statement lines take part in the indentation stack.
+        const verbatim = in_literal or open_brackets > 0;
+        const marker = isConflictMarker(line[leading.len..]);
+        const comment_only = tokens.items.len == 1 and tokens.items[0].kind == .comment;
+        if (!verbatim and !marker and options.tab_size != 0) {
+            const width = indentWidth(leading, options.tab_size);
+            while (indents.items.len > 1 and width < indents.items[indents.items.len - 1]) _ = indents.pop();
+            if (!comment_only and width > indents.items[indents.items.len - 1]) try indents.append(allocator, width);
+        }
+        const level = indents.items.len - 1;
+        const formatted = if (verbatim or marker) try allocator.dupe(u8, line) else try formatLine(allocator, line, tokens.items, line_options, level);
         defer allocator.free(formatted);
         try output.appendSlice(allocator, formatted);
         try output.appendSlice(allocator, eol);
         last_content_end = output.items.len;
         emitted = true;
         previous_line_had_colon = tokens.items.len > 0 and is(tokens.items[tokens.items.len - 1].text, ":");
+        if (!in_literal) {
+            for (tokens.items) |token| {
+                if (token.kind != .symbol) continue;
+                if (is(token.text, "(") or is(token.text, "[") or is(token.text, "{")) {
+                    open_brackets += 1;
+                } else if (is(token.text, ")") or is(token.text, "]") or is(token.text, "}")) {
+                    open_brackets -|= 1;
+                }
+            }
+        }
     }
     if (options.trim_final_newlines and state.quote == 0) output.shrinkRetainingCapacity(last_content_end);
     if (options.insert_final_newline and state.quote == 0 and output.items.len > 0 and !std.mem.endsWith(u8, output.items, "\n") and !std.mem.endsWith(u8, output.items, "\r")) {
@@ -354,6 +406,37 @@ test "formatting never merges separate operators or string prefixes" {
         defer after.deinit(std.testing.allocator);
         try std.testing.expect(sameTokens(before.items, after.items));
     }
+}
+
+test "reindentation rewrites mixed leading whitespace from suite nesting" {
+    const source = "func f():\n   if true:\n      var a=1\n  var b=2\n";
+    const spaces = try format(std.testing.allocator, source, .{ .tab_size = 4, .insert_spaces = true });
+    defer std.testing.allocator.free(spaces);
+    try std.testing.expectEqualStrings("func f():\n    if true:\n        var a = 1\n    var b = 2\n", spaces);
+    const tabs = try format(std.testing.allocator, source, .{ .tab_size = 4, .insert_spaces = false });
+    defer std.testing.allocator.free(tabs);
+    try std.testing.expectEqualStrings("func f():\n\tif true:\n\t\tvar a = 1\n\tvar b = 2\n", tabs);
+}
+
+test "reindentation keeps continuation lines and multiline literals verbatim" {
+    const source = "func f():\n\tvar value = call(\n\t      1,\n\t\t2)\n\tvar text = \"\"\"\n  raw\n\tliteral\n\"\"\"\n\treturn\n";
+    const actual = try format(std.testing.allocator, source, .{ .tab_size = 2, .insert_spaces = true });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("func f():\n  var value = call(\n\t      1,\n\t\t2)\n  var text = \"\"\"\n  raw\n\tliteral\n\"\"\"\n  return\n", actual);
+}
+
+test "reindentation lets standalone comments pop but never establish a level" {
+    const source = "func f():\n # loose comment\n   <<<<<<< ours\n  return\n";
+    const actual = try format(std.testing.allocator, source, .{ .tab_size = 4, .insert_spaces = true });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("func f():\n# loose comment\n   <<<<<<< ours\n    return\n", actual);
+}
+
+test "reindentation without tab size keeps the original leading whitespace" {
+    const source = "func f():\n   var a=1\n";
+    const actual = try format(std.testing.allocator, source, .{});
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("func f():\n   var a = 1\n", actual);
 }
 
 test "formatting leaves unterminated and escaped newline literal payloads intact" {
