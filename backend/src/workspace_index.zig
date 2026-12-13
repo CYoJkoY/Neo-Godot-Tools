@@ -3892,6 +3892,15 @@ test "dynamic scene attachment accepts the readable-name argument only as a lite
             .{ "\tself.add_child(child, true)\n", true },
             .{ "\tadd_child(child, flag)\n", false },
             .{ "\tadd_child(child, true, true)\n", false },
+            // Godot 4's third argument is the internal mode: a literal number
+            // or enum name keeps the attachment provable. An internal child
+            // is still reachable by name, so the path is unchanged. Godot 3
+            // has no such parameter.
+            .{ "\tadd_child(child, true, 2)\n", !godot3 },
+            .{ "\tadd_child(child, false, Node.INTERNAL_MODE_FRONT)\n", !godot3 },
+            .{ "\tadd_child.call_deferred(child, false, 1)\n", !godot3 },
+            .{ "\tcall_deferred(\"add_child\", child, false, 1)\n", !godot3 },
+            .{ "\tadd_child(child, true, mode)\n", false },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n" ++ case[0] ++
