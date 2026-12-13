@@ -588,6 +588,21 @@ pub const Store = struct {
         return true;
     }
 
+    /// Index of the token that begins exactly at `start`. Tokens are sorted by
+    /// position, so a receiver recorded by source bounds maps back to its
+    /// tokens without a linear scan.
+    fn tokenAt(file: *const File, start: usize) ?usize {
+        const tokens = file.snapshot.tokens;
+        var low: usize = 0;
+        var high: usize = tokens.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (tokens[middle].start < start) low = middle + 1 else high = middle;
+        }
+        if (low >= tokens.len or tokens[low].start != start) return null;
+        return low;
+    }
+
     fn namedClass(self: *Store, name: []const u16) ?Key {
         return self.classes.get(std.mem.sliceAsBytes(name)) orelse null;
     }
@@ -1483,7 +1498,7 @@ pub const Store = struct {
                 }
             }
             if (before > 0 and tokens[before - 1].end == token.start and (is(file, before - 1, "^") or is(file, before - 1, "@"))) {
-                if (!is(file, before - 1, if (self.godot3) "@" else "^")) return null;
+                if (!self.pathPrefix(file, before - 1)) return null;
                 before -= 1;
             }
             if (before < 2 or !is(file, before - 1, "(")) return null;
@@ -1623,18 +1638,121 @@ pub const Store = struct {
         return self.staticPathExpression(file, start, end, 0);
     }
 
+    /// Rightmost operator at bracket depth zero in [begin, end), mirroring
+    /// GDScript's left associativity: searching the loosest operator first
+    /// makes the rightmost match the root of the expression.
+    fn topLevelOperator(file: *const File, begin: usize, end: usize, operator: []const u8) ?usize {
+        var found: ?usize = null;
+        var nesting: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (is(file, index, "(") or is(file, index, "[") or is(file, index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (is(file, index, ")") or is(file, index, "]") or is(file, index, "}")) {
+                if (nesting == 0) return null;
+                nesting -= 1;
+                continue;
+            }
+            if (nesting == 0 and is(file, index, operator)) found = index;
+        }
+        return found;
+    }
+
+    /// True when the `(` at `begin` closes exactly at `end - 1`.
+    fn wrappedExpression(file: *const File, begin: usize, end: usize) bool {
+        var nesting: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (is(file, index, "(") or is(file, index, "[") or is(file, index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (is(file, index, ")") or is(file, index, "]") or is(file, index, "}")) {
+                if (nesting == 0) return false;
+                nesting -= 1;
+                if (nesting == 0) return index == end - 1;
+            }
+        }
+        return false;
+    }
+
+    /// One comma-separated element of an array literal in [start, limit),
+    /// respecting nested brackets. Returns null for an empty or unbalanced
+    /// element.
+    fn nextSegment(file: *const File, start: usize, limit: usize) ?receiver_expression.Bounds {
+        if (start >= limit) return null;
+        var index = start;
+        var depth: usize = 0;
+        while (index < limit) : (index += 1) {
+            if (is(file, index, "(") or is(file, index, "[") or is(file, index, "{")) {
+                depth += 1;
+            } else if (is(file, index, ")") or is(file, index, "]") or is(file, index, "}")) {
+                if (depth == 0) return null;
+                depth -= 1;
+            } else if (depth == 0 and is(file, index, ",")) {
+                break;
+            }
+        }
+        if (depth != 0 or index == start) return null;
+        return .{ .start = start, .end = index };
+    }
+
+    /// True when `index` spells this generation's NodePath literal prefix
+    /// glued to a string: Godot 3 writes `@"Path"` and Godot 4 `^"Path"`.
+    /// The other generation's prefix and `&` (a StringName) never mark a
+    /// path, and a space between the prefix and the literal is not one.
+    fn pathPrefix(self: *const Store, file: *const File, index: usize) bool {
+        const tokens = file.snapshot.tokens;
+        if (index + 1 >= tokens.len or tokens[index + 1].kind != .string) return false;
+        if (tokens[index].end != tokens[index + 1].start) return false;
+        return if (self.godot3) is(file, index, "@") else is(file, index, "^");
+    }
+
     /// Folds a path argument made of plain string literals and class-level
-    /// `const` string expressions joined by `+`. Returns an owned string.
+    /// `const` string expressions joined by `+`, and `%` formatting whose
+    /// arguments are likewise provable strings (or an array literal of them),
+    /// where a string may carry the generation's NodePath prefix. Mirrors the
+    /// dynamic-scene fold so both halves of the backend agree on one grammar.
+    /// Returns an owned string.
     fn staticPathExpression(self: *Store, file: *const File, start: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
         if (depth >= self.resolutionDepth()) return null;
         const tokens = file.snapshot.tokens;
         if (start >= end) return null;
+        // A fully parenthesized expression folds like its content.
+        if (is(file, start, "(") and is(file, end - 1, ")") and wrappedExpression(file, start, end)) {
+            return self.staticPathExpression(file, start + 1, end - 1, depth + 1);
+        }
+        // `+` binds loosest, so the rightmost one is the root of the
+        // expression and each side folds on its own.
+        if (topLevelOperator(file, start, end, "+")) |plus| {
+            if (plus == start or plus + 1 >= end) return null;
+            const left = (try self.staticPathExpression(file, start, plus, depth + 1)) orelse return null;
+            defer self.allocator.free(left);
+            const right = (try self.staticPathExpression(file, plus + 1, end, depth + 1)) orelse return null;
+            defer self.allocator.free(right);
+            const joined = try self.allocator.alloc(u16, left.len + right.len);
+            @memcpy(joined[0..left.len], left);
+            @memcpy(joined[left.len..], right);
+            return joined;
+        }
+        // `%` is left associative and binds tighter than `+`, so the base is
+        // everything to its left and the argument everything to its right.
+        if (topLevelOperator(file, start, end, "%")) |op| {
+            if (op == start or op + 1 >= end) return null;
+            const base = (try self.staticPathExpression(file, start, op, depth + 1)) orelse return null;
+            defer self.allocator.free(base);
+            return self.formatPathExpression(file, base, op + 1, end, depth + 1);
+        }
         var path: std.ArrayList(u16) = .empty;
         // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
         // on success and still releases the buffer on every `null` return.
         defer path.deinit(self.allocator);
         var cursor = start;
         while (cursor < end) {
+            // A prefixed NodePath literal contributes only its string.
+            if (self.pathPrefix(file, cursor)) cursor += 1;
             if (tokens[cursor].kind == .string) {
                 const segment = quotedScenePath(text(file, cursor)) orelse return null;
                 try path.appendSlice(self.allocator, segment);
@@ -1649,6 +1767,60 @@ pub const Store = struct {
             cursor += 1;
         }
         return try path.toOwnedSlice(self.allocator);
+    }
+
+    /// Substitutes `%s` and `%%` in an already folded base string with the
+    /// provable argument expression. A non-array argument must be one string
+    /// and fill exactly one placeholder; an array literal fills one
+    /// placeholder per provable element. Any other directive, a placeholder
+    /// count mismatch or an unprovable element stays unproven. The result is
+    /// owned.
+    fn formatPathExpression(self: *Store, file: *const File, base: []const u16, begin: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
+        if (depth >= self.resolutionDepth()) return null;
+        var arguments: std.ArrayList([]const u16) = .empty;
+        defer {
+            for (arguments.items) |argument| self.allocator.free(argument);
+            arguments.deinit(self.allocator);
+        }
+        if (end > begin + 1 and is(file, begin, "[") and is(file, end - 1, "]")) {
+            var cursor = begin + 1;
+            while (cursor < end - 1) {
+                const bounds = nextSegment(file, cursor, end - 1) orelse return null;
+                const value = (try self.staticPathExpression(file, bounds.start, bounds.end, depth + 1)) orelse return null;
+                try arguments.append(self.allocator, value);
+                cursor = bounds.end;
+                if (cursor < end - 1) cursor += 1;
+            }
+        } else {
+            const value = (try self.staticPathExpression(file, begin, end, depth + 1)) orelse return null;
+            try arguments.append(self.allocator, value);
+        }
+        var output: std.ArrayList(u16) = .empty;
+        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
+        // on success and still releases the buffer on every `null` return.
+        defer output.deinit(self.allocator);
+        var used: usize = 0;
+        var index: usize = 0;
+        while (index < base.len) {
+            if (base[index] != '%') {
+                try output.append(self.allocator, base[index]);
+                index += 1;
+                continue;
+            }
+            if (index + 1 >= base.len) return null;
+            if (base[index + 1] == '%') {
+                try output.append(self.allocator, '%');
+                index += 2;
+                continue;
+            }
+            if (base[index + 1] != 's') return null;
+            if (used >= arguments.items.len) return null;
+            try output.appendSlice(self.allocator, arguments.items[used]);
+            used += 1;
+            index += 2;
+        }
+        if (used != arguments.items.len) return null;
+        return try output.toOwnedSlice(self.allocator);
     }
 
     /// Resolves an identifier used as a path segment to a same-file
@@ -1749,16 +1921,15 @@ pub const Store = struct {
 
     fn sceneCallValue(self: *Store, file: *const File, name: usize, end: usize, api: ?engine_api.Api) !?Value {
         if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
-        var argument = name + 2;
+        const argument = name + 2;
         const tokens = file.snapshot.tokens;
-        const argument_start = argument;
-        if (argument < end and is(file, argument, if (self.godot3) "@" else "^") and argument + 1 < end) {
-            if (!is(file, argument, if (self.godot3) "@" else "^") or tokens[argument].end != tokens[argument + 1].start) return null;
-            argument += 1;
-        }
+        // The NodePath prefix belongs to the folded path grammar, so
+        // `staticPathExpression` decides it for plain and formatted arguments
+        // alike; this only rejects a call whose outer tokens are not a clean
+        // `get_node(<argument>)`.
         if (end < argument + 2 or !is(file, name + 1, "(") or !is(file, end - 1, ")")) return null;
         const source = file.document.source;
-        for (source[tokens[name + 1].end..tokens[argument_start].start]) |unit| if (unit != ' ' and unit != '\t') return null;
+        for (source[tokens[name + 1].end..tokens[argument].start]) |unit| if (unit != ' ' and unit != '\t') return null;
         for (source[tokens[end - 2].end..tokens[end - 1].start]) |unit| if (unit != ' ' and unit != '\t') return null;
         const path = (try self.staticScenePath(file, argument, end - 1)) orelse return null;
         defer self.allocator.free(path);
@@ -2215,6 +2386,12 @@ pub const Store = struct {
             .node_path => |bounds| {
                 if (bounds.end > file.document.source.len) return null;
                 const raw = file.document.source[bounds.start..bounds.end];
+                // `$^"Panel"` and `$@"Panel"` record the prefix token and the
+                // string; the path is the prefixed string.
+                if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
+                    if (!self.pathPrefix(file, tokenAt(file, bounds.start) orelse return null)) return null;
+                    return self.scenePathValue(file, bounds.start, quotedScenePath(raw[1..]) orelse return null, api);
+                }
                 if (raw[0] == '%') {
                     if (self.godot3) return null;
                     if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
@@ -5639,4 +5816,78 @@ test "scene graphs grow beyond eight thousand nodes" {
     const result = try store.query(2, caller_uri, offset, true, true);
     try std.testing.expect(result.resolved);
     try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
+}
+
+test "node path literals accept the generation's prefix in receiver, alias and parent positions" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const member_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/main.tscn";
+    inline for (.{ true, false }) |godot3| {
+        // `@"..."` is Godot 3's NodePath literal and `^"..."` is Godot 4's;
+        // the other generation's prefix is not a NodePath.
+        const prefix = if (godot3) "@" else "^";
+        const foreign = if (godot3) "^" else "@";
+        // Godot 3's `String % Vector2` has no Vector2 argument here, so the
+        // formatted case only needs a String argument in both generations.
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, member_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(scene_uri, if (godot3)
+            "[gd_scene format=2]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+                "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+                "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n[node name=\"Item\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(2)\n"
+        else
+            "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id=\"1_caller\"]\n" ++
+                "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=\"2_widget\"]\n[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(\"1_caller\")\n" ++
+                "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n[node name=\"Item\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(\"2_widget\")\n");
+        // `available` marks cases whose final path exists: a resolved query
+        // must then point at the member script, and an unproven one stays
+        // unresolved instead of guessing.
+        inline for (.{
+            // A prefixed literal is one value, so `+` and `%` fold around it
+            // exactly like a plain string literal.
+            .{ "\tget_node(PREFIX\"Panel/Item\").marker\n", true },
+            .{ "\tget_node(PREFIX\"Panel/\" + \"Item\").marker\n", true },
+            .{ "\tget_node(PREFIX\"%s/Item\" % \"Panel\").marker\n", true },
+            .{ "\tself.get_node(PREFIX\"Panel/Item\").marker\n", true },
+            .{ "\tget_node_or_null(PREFIX\"Panel/Item\").marker\n", true },
+            // An untyped alias of the prefixed get_node keeps its node.
+            .{ "\tvar item = get_node(PREFIX\"Panel/Item\")\n\titem.marker\n", true },
+            // A prefixed literal is also a provable attachment parent.
+            .{ "\tget_node(PREFIX\"Panel\").add_child(make)\n\t$Panel/Runtime.marker\n", true },
+            .{ "\tget_node(PREFIX\"Panel/Item\").add_child(make)\n\t$Panel/Item/Runtime.marker\n", true },
+            // The other generation's prefix, and `&` (a StringName, not a
+            // NodePath), stay unproven instead of being read as a path.
+            .{ "\tget_node(FOREIGN\"Panel/Item\").marker\n", false },
+            .{ "\tvar item = FOREIGN\"Panel/Item\"\n\titem.marker\n", false },
+            .{ "\tget_node(&\"Panel/Item\").marker\n", false },
+            // A space between the prefix and the literal is not a NodePath
+            // literal, and an unknown escape inside it stays unproven.
+            .{ "\tget_node(PREFIX \"Panel/Item\").marker\n", false },
+            .{ "\tget_node(PREFIX\"Panel/Item\\q\").marker\n", false },
+        }) |case| {
+            const with_prefix = try std.mem.replaceOwned(u8, allocator, case[0], "PREFIX", prefix);
+            defer allocator.free(with_prefix);
+            const statement = try std.mem.replaceOwned(u8, allocator, with_prefix, "FOREIGN", foreign);
+            defer allocator.free(statement);
+            const text = try std.fmt.allocPrint(allocator, "extends Control\nfunc run():\n\tvar make = preload(\"res://widget.gd\").new()\n\tmake.name = \"Runtime\"\n{s}", .{statement});
+            defer allocator.free(text);
+            const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, text);
+            defer allocator.free(source);
+            try store.put(store.revision + 1, caller_uri, source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, caller_uri, offset, true, true);
+            if (case[1]) {
+                try std.testing.expect(result.resolved);
+                try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
+            } else {
+                try std.testing.expect(!result.resolved);
+            }
+        }
+    }
 }

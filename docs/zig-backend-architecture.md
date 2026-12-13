@@ -1308,8 +1308,13 @@ Scene inheritance follows a resolution budget that grows with the indexed source
 For scripts attached at one or more indexed scene locations, a node-path query must resolve consistently at every attachment before the workspace returns a semantic owner. The workspace resolves relative descendants in
 `$Panel/Label`, `$"Named Node"`, `get_node("Panel/Label")` and `self.get_node_or_null("Panel/Label")`.
 `get_node` and `get_node_or_null` arguments also accept `.`, `..` parent traversal and the selected
-profile's `NodePath` prefix. An argument formed by adding plain string literals and
-`const NAME = <string expression>` constants is folded to its static path: a class constant, or a
+profile's `NodePath` prefix: Godot 4 writes `^"Path"` and Godot 3 writes `@"Path"`, the prefix must be
+glued to the string, and the other generation's prefix, `&` (a StringName) or a space between them is
+not a path. An argument formed by adding plain string literals and
+`const NAME = <string expression>` constants is folded to its static path, and `%` formatting folds
+when its base and every argument are provable (`"Panel/%s" % NAME`, one array element per `%s`, `%%`
+for a literal percent), with `+` binding looser than `%`; a non-`%s` directive, a placeholder count
+mismatch or an unprovable argument stays unproven. A class constant, or a
 function-local constant declared at the function body indent before the use, is followed when it is in
 the same file and is never reassigned. A constant from another function, one declared inside a branch
 or loop body (whose suite may not run), a constant declared later and any reassigned name stay

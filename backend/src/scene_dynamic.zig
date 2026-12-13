@@ -28,6 +28,20 @@ fn tokenText(data: FileData, index: usize) []const u16 {
     return data.source[@min(token.start, data.source.len)..@min(token.end, data.source.len)];
 }
 
+/// Index of the token that begins exactly at `start`. Tokens are sorted by
+/// position, so a path recorded by source bounds can be mapped back to its
+/// tokens without a linear scan.
+fn tokenAt(tokens: []const lexer.Token, start: usize) ?usize {
+    var low: usize = 0;
+    var high: usize = tokens.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (tokens[middle].start < start) low = middle + 1 else high = middle;
+    }
+    if (low >= tokens.len or tokens[low].start != start) return null;
+    return low;
+}
+
 /// Collapses `.` and `..` segments of a `/`-separated node path. A leading
 /// `..` above the script's own node is not validated here; the caller compares
 /// normalized text, and the scene graph decides whether the target exists. An
@@ -122,6 +136,21 @@ const Input = struct {
 
     fn bareUniqueAllowed(self: Input) bool {
         return !self.files.godot3;
+    }
+
+    /// True when the token spells this generation's NodePath literal prefix:
+    /// Godot 3 writes `@"Path"` and Godot 4 writes `^"Path"`. The other
+    /// generation's prefix is a different value (or a bitwise operator), so it
+    /// never marks a path.
+    fn pathPrefix(self: Input, index: usize) bool {
+        return self.files.godot3 and self.is(index, "@") or !self.files.godot3 and self.is(index, "^");
+    }
+
+    /// A NodePath literal is the prefix token glued to the string token. A
+    /// space between them or the other generation's prefix is not a path.
+    fn prefixedPathLiteral(self: Input, index: usize) bool {
+        return index + 1 < self.tokens.len and self.tokens[index + 1].kind == .string and
+            self.tokens[index].end == self.tokens[index + 1].start and self.pathPrefix(index);
     }
 
     fn text(self: Input, index: usize) []const u16 {
@@ -547,6 +576,12 @@ const Walk = struct {
             defer self.allocator.free(base);
             return self.formatExpression(base, op + 1, end, depth + 1);
         }
+        // A prefixed NodePath literal such as `^"Panel"` (Godot 4) or
+        // `@"Panel"` (Godot 3) is one value built from two tokens, so the
+        // whole expression is that string.
+        if (begin + 2 == end and input.prefixedPathLiteral(begin)) {
+            return self.quotedPath(input.text(begin + 1));
+        }
         if (begin + 1 != end) return null;
         if (input.tokens[begin].kind == .string) {
             return self.quotedPath(input.text(begin));
@@ -654,6 +689,13 @@ const Walk = struct {
                 if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
                 if (!input.bareUniqueAllowed()) return null;
                 return raw;
+            }
+            // `$^"Panel"` and `$@"Panel"` are prefixed NodePath literals; the
+            // prefix is the token directly before the recorded string.
+            if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
+                const index = tokenAt(tokens, bounds.start) orelse return null;
+                if (!input.prefixedPathLiteral(index) or tokens[index + 1].start != bounds.start + 1) return null;
+                return self.quotedPath(raw[1..]);
             }
             if (raw[0] == '"' or raw[0] == '\'') return try self.quotedPath(raw);
             return raw;
