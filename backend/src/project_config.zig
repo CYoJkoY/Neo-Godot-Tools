@@ -17,6 +17,11 @@ pub const Autoload = struct {
 pub const Config = struct {
     arena: std.heap.ArenaAllocator,
     autoloads: []const Autoload = &.{},
+    /// `editor/naming/node_name_num_separator` (Godot 4) or
+    /// `node/name_num_separator` (Godot 3) as the separator inserted before a
+    /// readable-name suffix. Both engines register `0` (none) as the default,
+    /// so an unset project keeps the plain `Name2` suffix.
+    name_num_separator: []const u16 = &.{},
 
     pub fn init(allocator: Allocator) Config {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -37,6 +42,7 @@ pub const Config = struct {
         var offset: usize = 0;
         var line_number: usize = 0;
         var in_autoload = false;
+        var in_naming = false;
         while (lines.next()) |line| {
             defer offset += line.len + 1;
             defer line_number += 1;
@@ -49,6 +55,12 @@ pub const Config = struct {
                 };
                 const tail = std.mem.trimStart(u16, content[closing + 1 ..], &.{ ' ', '\t', '\r' });
                 in_autoload = std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("autoload")) and (tail.len == 0 or tail[0] == ';');
+                in_naming = std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("editor")) or
+                    std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("node"));
+                continue;
+            }
+            if (in_naming) {
+                if (try nameSeparator(arena, content)) |separator| result.name_num_separator = separator;
                 continue;
             }
             if (!in_autoload) continue;
@@ -112,6 +124,51 @@ fn decodeString(arena: Allocator, source: []const u16) Allocator.Error!?[]const 
         else => return null,
     };
     return parsed.value;
+}
+
+/// Reads the engine's numeric separator setting from a `[editor]` or `[node]`
+/// section line. Godot stores it as an integer: 0 none, 1 space, 2 `_`, 3 `-`;
+/// any other value falls back to the engine's space default. Godot 3 keys the
+/// same setting under `[node]` as `name_num_separator`. A value outside the
+/// enum is kept as a space because `_get_name_num_separator` returns one for
+/// unknown integers.
+fn nameSeparator(arena: Allocator, content: []const u16) Allocator.Error!?[]const u16 {
+    const equals = std.mem.indexOfScalar(u16, content, '=') orelse return null;
+    const key = std.mem.trimEnd(u16, content[0..equals], &.{ ' ', '\t' });
+    if (!std.mem.eql(u16, key, std.unicode.utf8ToUtf16LeStringLiteral("naming/node_name_num_separator")) and
+        !std.mem.eql(u16, key, std.unicode.utf8ToUtf16LeStringLiteral("name_num_separator"))) return null;
+    const value = std.mem.trim(u16, content[equals + 1 ..], &.{ ' ', '\t', '\r' });
+    const number = std.fmt.parseInt(u16, std.unicode.utf16LeToUtf8Alloc(arena, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    }, 10) catch return null;
+    return switch (number) {
+        0 => &.{},
+        1 => &.{' '},
+        2 => &.{'_'},
+        3 => &.{'-'},
+        else => &.{' '},
+    };
+}
+
+test "project config reads the node name numeric separator" {
+    inline for (.{
+        .{ "[editor]\nnaming/node_name_num_separator=0\n", @as([]const u8, "") },
+        .{ "[editor]\nnaming/node_name_num_separator=1\n", " " },
+        .{ "[editor]\nnaming/node_name_num_separator=2\n", "_" },
+        .{ "[editor]\nnaming/node_name_num_separator=3\n", "-" },
+        // Godot 3 keys the same setting under `[node]`.
+        .{ "[node]\nname_num_separator=2\n", "_" },
+        // Unset and unknown values keep the registered `0` default.
+        .{ "", "" },
+        .{ "[editor]\nnaming/node_name_num_separator=9\n", " " },
+    }) |case| {
+        var config = try Config.create(std.testing.allocator, case[0], .godot4);
+        defer config.deinit();
+        const expected = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case[1]);
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualSlices(u16, expected, config.name_num_separator);
+    }
 }
 
 test "project config reads enabled disabled and quoted autoloads with UTF-16 ranges" {
