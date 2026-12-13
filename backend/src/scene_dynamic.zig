@@ -1487,10 +1487,15 @@ const Walk = struct {
                 node.path_alias = false;
                 return true;
             }
-            const name_assignment = end == begin + 5 and input.is(begin + 2, "name") and input.is(begin + 3, "=");
-            const name_call = end == begin + 6 and input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and input.is(begin + 5, ")");
-            if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[begin + 4].kind == .string) {
-                const literal = input.text(begin + 4);
+            // The name argument is a plain string, or Godot 4's `&"..."`
+            // StringName literal, which the lexer splits into `&` and a string.
+            const string_name = begin + 5 < end and input.is(begin + 4, "&");
+            const literal_index = begin + 4 + @intFromBool(string_name);
+            const name_assignment = end == literal_index + 1 and input.is(begin + 2, "name") and input.is(begin + 3, "=");
+            const name_call = input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and
+                end == literal_index + 2 and input.is(end - 1, ")");
+            if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[literal_index].kind == .string) {
+                const literal = input.text(literal_index);
                 const node = &result.nodes.items[binding.alias_of orelse node_index];
                 if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.initializer == null) return false;
                 node.name = literal[1 .. literal.len - 1];

@@ -5056,6 +5056,8 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             // A rename after attachment only changes the last path segment.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$Second.marker", .expected = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            // Godot 4's StringName literal names the node like a plain string.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = &\"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(&\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
             // The old path no longer exists after the rename.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$First.marker", .expected = false },
             // Renaming onto an existing node is a collision.
