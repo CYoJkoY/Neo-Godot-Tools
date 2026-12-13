@@ -334,11 +334,43 @@ const Walk = struct {
         }
     }
 
-    fn quotedPath(literal: []const u16) ?[]const u16 {
-        if (literal.len < 3 or (literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
-        const path = literal[1 .. literal.len - 1];
-        if (std.mem.indexOfAny(u16, path, &.{ '\\', '\n', '\r', literal[0] }) != null) return null;
-        return path;
+    /// Decodes a single-line quoted literal into an owned path. GDScript's
+    /// common escapes are decoded; an unknown escape, a raw quote or a line
+    /// break stays unproven because the engine's exact value is uncertain.
+    fn quotedPath(self: *Walk, literal: []const u16) std.mem.Allocator.Error!?[]const u16 {
+        if (literal.len < 2 or (literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
+        const content = literal[1 .. literal.len - 1];
+        var decoded: std.ArrayList(u16) = .empty;
+        // Deinit is a no-op after `toOwnedSlice`, and releases every failure.
+        defer decoded.deinit(self.allocator);
+        var index: usize = 0;
+        while (index < content.len) : (index += 1) {
+            const code = content[index];
+            if (code == '\n' or code == '\r' or code == literal[0]) return null;
+            if (code != '\\') {
+                try decoded.append(self.allocator, code);
+                continue;
+            }
+            index += 1;
+            if (index >= content.len) return null;
+            const escaped = content[index];
+            const replacement: u16 = switch (escaped) {
+                '\n' => continue,
+                '\r' => {
+                    if (index + 1 < content.len and content[index + 1] == '\n') index += 1;
+                    continue;
+                },
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                else => return null,
+            };
+            try decoded.append(self.allocator, replacement);
+        }
+        return try decoded.toOwnedSlice(self.allocator);
     }
 
     /// Resolves a plain identifier used as a path segment to the value of a
@@ -498,8 +530,7 @@ const Walk = struct {
         }
         if (begin + 1 != end) return null;
         if (input.tokens[begin].kind == .string) {
-            const segment = quotedPath(input.text(begin)) orelse return null;
-            return try self.allocator.dupe(u16, segment);
+            return self.quotedPath(input.text(begin));
         }
         return self.constantPath(begin, depth + 1);
     }
@@ -605,7 +636,7 @@ const Walk = struct {
                 if (!input.bareUniqueAllowed()) return null;
                 return raw;
             }
-            if (raw[0] == '"' or raw[0] == '\'') return quotedPath(raw);
+            if (raw[0] == '"' or raw[0] == '\'') return try self.quotedPath(raw);
             return raw;
         }
         // A formatted path such as `"Panel/%s" % NAME` only becomes a path
@@ -1704,7 +1735,8 @@ const Walk = struct {
         if (!input.is(call + 1, "(") or !input.is(call + 3, ",")) return false;
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
-        const method = quotedPath(input.text(call + 2)) orelse return false;
+        const method = (try self.quotedPath(input.text(call + 2))) orelse return false;
+        defer self.allocator.free(method);
         if (!std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("add_child"))) return false;
         return self.deferredArguments(call, close, call + 4, parent, first, depth);
     }

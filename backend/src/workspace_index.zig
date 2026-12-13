@@ -4283,6 +4283,10 @@ test "provable format expressions fold into static scene paths" {
             // An unknown name, a non-string directive or a placeholder count
             // mismatch stays unproven instead of guessing.
             .{ "", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
+            // A line continuation inside the literal is decoded; an unknown
+            // escape stays unproven.
+            .{ "", "\tget_node(\"Panel/Mar\\\nker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tget_node(\"Panel/\\qMarker\").add_child(child)\n\t$Panel/qMarker/Made.marker\n", false },
             .{ "", "\tget_node(\"Panel/%d\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
             .{ "", "\tget_node(\"Panel/%s/%s\" % [\"Marker\"]).add_child(child)\n\t$Panel/Marker/A/Made.marker\n", false },
             .{ "", "\tget_node(\"Panel\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
