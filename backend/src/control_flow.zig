@@ -75,6 +75,39 @@ const Walker = struct {
         }
     }
 
+    fn lineEnd(self: *const Walker, start: usize) usize {
+        var cursor = start;
+        while (cursor < self.input.tokens.len and self.input.tokens[cursor].kind != .newline and self.input.tokens[cursor].kind != .eof) : (cursor += 1) {}
+        return cursor;
+    }
+
+    /// Index of the suite colon of a compound header. A block suite ends the
+    /// line with it; an inline suite (`if flag: return Node.new()`) continues
+    /// after it. For `for` headers the optional type annotation
+    /// (`for name: Type in ...`) also has a top-level colon, so only a colon
+    /// after the loop's `in` separator counts.
+    fn suiteColon(self: *const Walker, header: Statement) ?usize {
+        var nesting: usize = 0;
+        var separator = !self.is(header.start, "for");
+        for (header.start..header.end) |index| {
+            if (self.is(index, "(") or self.is(index, "[") or self.is(index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (self.is(index, ")") or self.is(index, "]") or self.is(index, "}")) {
+                if (nesting > 0) nesting -= 1;
+                continue;
+            }
+            if (nesting != 0) continue;
+            if (!separator) {
+                separator = self.is(index, "in");
+                continue;
+            }
+            if (self.is(index, ":")) return index;
+        }
+        return null;
+    }
+
     fn statement(self: *Walker) std.mem.Allocator.Error!?Statement {
         if (self.statements >= max_statements) return null;
         self.statements += 1;
@@ -161,13 +194,37 @@ const Walker = struct {
         has_else: bool = false,
         exhaustive: bool = false,
         branch_indent: usize = 0,
+        /// Inline suite: statements after a header's colon on the same logical
+        /// line. The frame closes when the walk reaches `inline_end`.
+        inline_end: ?usize = null,
+        /// Token index to resume at once an inline suite closes.
+        resume_index: ?usize = null,
     };
+
+    /// Opens the suite of a compound header. An inline suite starts right
+    /// after its colon and ends at the end of the logical line; a block suite
+    /// waits for a more indented statement.
+    fn openSuite(self: *Walker, header: Statement, colon: usize, context: Context, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!void {
+        if (colon + 1 < header.end) {
+            const resume_index = self.index;
+            self.index = colon + 1;
+            try frames.append(self.allocator, .{ .context = context, .inline_end = self.lineEnd(header.end), .resume_index = resume_index });
+            return;
+        }
+        try frames.append(self.allocator, .{ .context = context, .awaiting = context.indent });
+    }
 
     /// Completes the top frame and folds its flow into the suspended parent,
     /// resuming an `elif`/`else` or match chain when one is still open.
     /// Returns the root flow once the outermost suite finishes.
     fn pop(self: *Walker, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?Flow {
         const done = frames.pop().?;
+        // An inline suite consumed the rest of its line through `statement`,
+        // which advances past the newline. Resume where the header's line
+        // ended unless a nested block already moved further.
+        if (done.resume_index) |resume_index| {
+            if (self.index < resume_index) self.index = resume_index;
+        }
         var flow = done.flow;
         flow.exits = done.exits;
         if (frames.items.len == 0) return flow;
@@ -190,13 +247,13 @@ const Walker = struct {
                         parent.chain = .none;
                         return null;
                     };
-                    if (!header.colon) {
+                    const colon = self.suiteColon(header) orelse {
                         self.analysis.complete = false;
                         parent.flow = .{};
                         parent.chain = .none;
                         return null;
-                    }
-                    try frames.append(self.allocator, .{ .context = parent.context, .awaiting = parent.context.indent });
+                    };
+                    try self.openSuite(header, colon, parent.context, frames);
                     return null;
                 }
                 parent.flow = .{ .falls_through = !parent.has_else or parent.any_fallthrough, .always_returns = parent.has_else and parent.all_return };
@@ -223,9 +280,9 @@ const Walker = struct {
         return null;
     }
 
-    /// Folds one match branch into the chain state. A block suite pushes a
-    /// frame and suspends the walk (returns true); an inline suite
-    /// (`_: return Node.new()`) is analyzed in place and the chain continues.
+    /// Folds one match branch into the chain state. Both a block suite and an
+    /// inline suite (`_: return Node.new()`) push a frame and suspend the
+    /// walk; the chain resumes when that frame closes.
     fn matchBranch(self: *Walker, pattern: Statement, parent: *Frame, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!bool {
         const limit = self.patternLimit(pattern) orelse {
             self.analysis.complete = false;
@@ -236,40 +293,29 @@ const Walker = struct {
             return false;
         };
         parent.exhaustive = parent.exhaustive or wildcard;
+        const context: Context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth, .in_match = true };
         if (limit + 1 == pattern.end) {
-            const indent = parent.branch_indent;
-            const loop_depth = parent.context.loop_depth;
-            try frames.append(self.allocator, .{ .context = .{ .indent = indent, .loop_depth = loop_depth, .in_match = true }, .awaiting = indent });
+            try frames.append(self.allocator, .{ .context = context, .awaiting = context.indent });
             return true;
         }
-        const flow = try self.inlineBranch(pattern, limit + 1);
-        parent.all_return = parent.all_return and flow.always_returns;
-        parent.any_fallthrough = parent.any_fallthrough or flow.falls_through;
-        return false;
-    }
-
-    /// Flow of the single statement after an inline match suite's colon.
-    /// Anything that opens a further suite stays unresolved: its nested
-    /// suite needs the same indent tracking as a block branch.
-    fn inlineBranch(self: *Walker, pattern: Statement, start: usize) std.mem.Allocator.Error!Flow {
-        if (self.is(start, "return")) return self.recordReturn(.{ .start = start, .end = pattern.end, .colon = false, .nested_function = false });
-        if (self.is(start, "pass")) return .{};
-        self.analysis.complete = false;
-        return .{};
+        const resume_index = self.index;
+        self.index = limit + 1;
+        try frames.append(self.allocator, .{ .context = context, .inline_end = self.lineEnd(pattern.end), .resume_index = resume_index });
+        return true;
     }
 
     fn visit(self: *Walker, header: Statement, frame: *Frame, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!Flow {
         if (self.is(header.start, "return")) return self.recordReturn(header);
         if (self.is(header.start, "if")) {
-            if (!header.colon) {
+            const colon = self.suiteColon(header) orelse {
                 self.analysis.complete = false;
                 return .{};
-            }
+            };
             frame.chain = .conditional;
             frame.all_return = true;
             frame.any_fallthrough = false;
             frame.has_else = false;
-            try frames.append(self.allocator, .{ .context = frame.context, .awaiting = frame.context.indent });
+            try self.openSuite(header, colon, frame.context, frames);
             return .{};
         }
         if (self.is(header.start, "match")) {
@@ -309,8 +355,12 @@ const Walker = struct {
             if (frame.context.loop_depth == 0) self.analysis.complete = false;
             return .{ .falls_through = false, .exits = true };
         }
-        if ((self.is(header.start, "for") or self.is(header.start, "while")) and header.colon) {
-            try frames.append(self.allocator, .{ .context = .{ .indent = frame.context.indent, .loop_depth = frame.context.loop_depth + 1 }, .awaiting = frame.context.indent });
+        if (self.is(header.start, "for") or self.is(header.start, "while")) {
+            const colon = self.suiteColon(header) orelse {
+                self.analysis.complete = false;
+                return .{};
+            };
+            try self.openSuite(header, colon, .{ .indent = frame.context.indent, .loop_depth = frame.context.loop_depth + 1 }, frames);
             return .{};
         }
         if (header.nested_function) {
@@ -331,6 +381,18 @@ const Walker = struct {
             if (!self.available() or !self.analysis.complete) {
                 if (!self.available() and frame.awaiting != null) self.analysis.complete = false;
                 if (try self.pop(&frames)) |flow| return flow;
+                continue;
+            }
+            if (frame.inline_end) |end| {
+                if (self.index >= end) {
+                    if (try self.pop(&frames)) |flow| return flow;
+                    continue;
+                }
+            }
+            // A semicolon separates statements of one suite, including an
+            // inline one (`if flag: return x; pass`).
+            if (self.is(self.index, ";")) {
+                self.index += 1;
                 continue;
             }
             const indent = self.input.tokens[self.index].indent;
@@ -423,7 +485,7 @@ test "return flow leaves unsupported and malformed suites unresolved" {
     try check("match value:\n    var capture:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("if flag:\nreturn Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("return (Node.new()]\n", .{ .count = 0, .always_returns = false, .complete = false });
-    try check("if flag: return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
+    try check("if flag: return Node.new()\n", .{ .count = 1, .always_returns = false });
     try check("break\nreturn Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
 }
 
@@ -461,8 +523,30 @@ test "inline match branches contribute their single statement" {
     try check("match value:\n    1: return Node.new()\n    _:\n        return Node.new()\n", .{ .count = 2, .always_returns = true });
     // A dictionary pattern's colon is not the suite separator.
     try check("match value:\n    {_a: 1}: return Node.new()\n", .{ .count = 1, .always_returns = false });
-    // An inline branch that opens its own suite stays unresolved.
-    try check("match value:\n    _: if flag: return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
+    // An inline branch may open a further inline suite.
+    try check("match value:\n    _: if flag: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    try check("match value:\n    _: if flag: return Node.new()\n    _:\n        pass\n", .{ .count = 1, .always_returns = false });
+}
+
+test "inline compound suites contribute their statement" {
+    // The engine's grammar allows a one-line suite after any compound header.
+    try check("if flag: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    try check("if flag: return Node.new()\nelse: return Resource.new()\n", .{ .count = 2, .always_returns = true });
+    try check("if flag: pass\nelse: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    try check("for item in items: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    try check("for item: Node in items: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    // A loop body's `break` stays a loop exit.
+    try check("while flag: break\nreturn Node.new()\n", .{ .count = 1, .always_returns = true });
+    // Semicolons separate statements of the same inline suite.
+    try check("if flag: return Node.new(); pass\n", .{ .count = 1, .always_returns = false });
+    try check("if flag: return Node.new(); return null\n", .{ .count = 1, .always_returns = false });
+    // A nested inline suite keeps the outer branch conditional.
+    try check("if flag: if other: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    try check("if flag: if other: return Node.new()\nelse: return Resource.new()\n", .{ .count = 2, .always_returns = false });
+    // The chain continues on the next line after an inline branch.
+    try check("if flag: pass\nreturn Node.new()\n", .{ .count = 1, .always_returns = true });
+    // A block branch may follow an inline `if`.
+    try check("if flag: pass\nelse:\n    return Node.new()\n", .{ .count = 1, .always_returns = false });
 }
 
 test "return flow analyzes deeply nested suites and grows return accumulation" {
