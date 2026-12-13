@@ -1371,6 +1371,14 @@ and a node that is not attached, has no explicit name, or carries a readable-nam
 unproven. A `%Unique` parent or a `%Unique` descendant is also unproven, because its final path is
 only known once the scene owner is resolved. Godot 3 has no `reparent`, so the call there keeps the
 analysis conservative.
+`remove_child(child)` (also `self.remove_child(child)`,
+`$Panel.remove_child(child)` and `call_deferred("remove_child", child)`) detaches a proven child
+and its attached descendants: their paths stop resolving, while the bindings keep their identity
+and can be attached again under the same name. A `$Path` receiver must match the child's current
+parent, since the engine returns an error otherwise and the graph stays unchanged. `child.free()`
+destroys the node and its subtree immediately, so a freed binding never produces a path again, even
+when a later `add_child` names it. `queue_free()` is deferred to the end of the frame, so the node
+may still exist afterwards; it stays unmodeled and keeps the analysis conservative.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds

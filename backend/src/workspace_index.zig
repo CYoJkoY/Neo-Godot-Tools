@@ -5463,6 +5463,52 @@ test "dynamic scene helpers stop at a provable return but keep unproven ones unc
     }
 }
 
+test "dynamic scene remove_child detaches a proven subtree and allows reattachment" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n");
+        inline for ([_]struct { statements: []const u8, expression: []const u8, expected: bool }{
+            // After `remove_child` the node no longer lives at its old path.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tremove_child(child)\n", .expression = "$Runtime.marker", .expected = false },
+            // The receiver of a method form is the current parent.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tself.remove_child(child)\n", .expression = "$Runtime.marker", .expected = false },
+            // Detaching from a different parent is an engine error and leaves
+            // the graph as it was.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\t$Panel.remove_child(child)\n", .expression = "$Runtime.marker", .expected = true },
+            // The binding survives a detach and can be attached again.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tremove_child(child)\n\t$Panel.add_child(child)\n", .expression = "$Panel/Runtime.marker", .expected = true },
+            // Attached descendants leave the tree with their parent.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Outer\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Inner\"\n\tchild.add_child(nested)\n\tremove_child(child)\n", .expression = "$Outer/Inner.marker", .expected = false },
+            // The deferred form behaves the same.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tcall_deferred(\"remove_child\", child)\n", .expression = "$Runtime.marker", .expected = false },
+            // `free()` destroys the node immediately.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.free()\n", .expression = "$Runtime.marker", .expected = false },
+            // A freed node can never be attached again, even under a new parent.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.free()\n\t$Panel.add_child(child)\n", .expression = "$Panel/Runtime.marker", .expected = false },
+            // `queue_free` runs at the end of the frame, so the node may still
+            // exist afterwards; the analysis stays conservative instead.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.queue_free()\n", .expression = "$Runtime.marker", .expected = false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statements ++ "\t" ++ case.expression ++ "\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case.expected, result.resolved);
+            if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
 test "a script that intercepts the name property stops a dynamic rename" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;

@@ -99,6 +99,10 @@ pub const Node = struct {
     readable_name: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
+    /// `free()` destroys the node; every later use of the binding stays
+    /// unproven. `remove_child` only leaves the tree, so the binding can be
+    /// attached again.
+    destroyed: bool = false,
 
     /// Value equality for the loop stability check. Slices are compared by
     /// content, so a path rebuilt with the same text still counts as
@@ -113,6 +117,7 @@ pub const Node = struct {
             left.name_intercepted == right.name_intercepted and
             left.readable_name == right.readable_name and
             left.path_alias == right.path_alias and
+            left.destroyed == right.destroyed and
             std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
             std.mem.eql(u16, left.path orelse &.{}, right.path orelse &.{});
     }
@@ -175,11 +180,16 @@ const Input = struct {
 
     fn localOnly(self: Input, result: *const Analysis, first: usize, depth: usize, index: usize) ?usize {
         for (self.bindings) |binding| {
-            if (binding.depth == depth and std.mem.eql(u16, self.text(binding.name), self.text(index))) return binding.node orelse return null;
+            if (binding.depth != depth or !std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
+            const node = binding.node orelse return null;
+            return if (result.nodes.items[node].destroyed) null else node;
         }
         for (result.nodes.items[first..], first..) |node, node_index| {
             if (node.depth != depth) continue;
-            if (std.mem.eql(u16, self.originText(node.variable), self.text(index))) return node_index;
+            if (!std.mem.eql(u16, self.originText(node.variable), self.text(index))) continue;
+            // A freed binding still shadows the name, but it can never be
+            // attached again, so it resolves to nothing instead.
+            return if (node.destroyed) null else node_index;
         }
         return null;
     }
@@ -1474,11 +1484,16 @@ const Walk = struct {
         const frame = frames.pop().?;
         if (frame.loop and !frame.dead) {
             const nodes = self.result.nodes.items;
-            if (nodes.len != frame.snapshot.len) return true;
+            if (nodes.len < frame.snapshot.len) return true;
             for (nodes[0..frame.snapshot.len], frame.snapshot) |node, before| {
                 if (!Node.same(node, before)) return true;
             }
-            return false;
+            // A fresh binding past the snapshot only matters when another
+            // pass could attach it; a node detached or freed in the body is
+            // already gone, so the loop is stable.
+            return for (nodes[frame.snapshot.len..]) |node| {
+                if (!node.destroyed and node.path != null) break true;
+            } else false;
         }
         // A provably false while loop never runs, so it is as settled as a
         // dead if branch.
@@ -1711,6 +1726,13 @@ const Walk = struct {
             if (input.is(begin + 1, ".") and input.is(begin + 2, "reparent")) {
                 return self.reparent(end, begin + 2, node_index, first, depth);
             }
+            // `child.free()` destroys the node and its subtree immediately.
+            // `queue_free()` is deferred to the end of the frame, so the node
+            // may still exist afterwards; it stays unmodeled and keeps the
+            // analysis conservative.
+            if (input.is(begin + 1, ".") and input.is(begin + 2, "free") and begin + 5 == end and input.is(begin + 3, "(") and input.is(begin + 4, ")")) {
+                return self.destroy(node_index);
+            }
         }
         var call = begin;
         var parent: []const u16 = &.{};
@@ -1735,7 +1757,7 @@ const Walk = struct {
         if (!input.is(call, "add_child")) {
             var dot = call;
             while (dot + 2 < end) : (dot += 1) {
-                if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred")) or !input.is(dot + 2, "(")) continue;
+                if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred") or input.is(dot + 1, "remove_child")) or !input.is(dot + 2, "(")) continue;
                 // Godot 4 also writes the deferred attachment as a method call:
                 // `add_child.call_deferred(child)` or
                 // `$Panel.add_child.call_deferred(child)`. The receiver before
@@ -1751,6 +1773,7 @@ const Walk = struct {
                 break;
             }
         }
+        if (input.is(call, "remove_child")) return self.detach(end, call, parent, first, depth);
         if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, parent, first, depth);
         if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
         return self.attach(end, call, parent, first, depth);
@@ -1980,6 +2003,68 @@ const Walk = struct {
         path[parent.len] = '/';
         @memcpy(path[parent.len + 1 ..], name);
         return path;
+    }
+
+    /// `remove_child(child)`, `child.remove_child(grandchild)` and the
+    /// deferred `call_deferred("remove_child", child)` form detach a node from
+    /// the tracked tree. The binding keeps its identity, so it can be attached
+    /// again under the same name; only the path of the node and its attached
+    /// descendants is cleared. A `$Path` receiver must name the current parent.
+    fn detach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
+        if (!input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        if ((args.count() orelse return false) != 1) return false;
+        const argument = args.get(0) orelse return false;
+        const binding = input.localOnly(result, first, depth, argument.start) orelse {
+            // An inline construction was never attached under a provable path.
+            return false;
+        };
+        if (argument.end != argument.start + 1) return false;
+        const child = result.nodes.items[binding].alias_of orelse binding;
+        const path = result.nodes.items[child].path orelse return false;
+        if (result.nodes.items[child].path_alias) return false;
+        if (parent.len != 0) {
+            const normalized = try normalizePath(self.allocator, path);
+            const wanted = try normalizePath(self.allocator, parent);
+            const current_parent = if (std.mem.lastIndexOfScalar(u16, normalized, '/')) |slash| normalized[0..slash] else normalized[0..0];
+            // `remove_child` returns an error for a node that is not a child of
+            // the receiver, so a different parent leaves the graph unchanged.
+            const same_parent = std.mem.eql(u16, current_parent, wanted);
+            self.allocator.free(normalized);
+            self.allocator.free(wanted);
+            if (!same_parent) return true;
+        }
+        self.forgetSubtree(child, path);
+        try result.calls.append(self.allocator, .{ .file = input.file, .index = call });
+        return true;
+    }
+
+    /// Clears the proven path of `root` and of every node attached below it.
+    /// The bindings stay usable for a later `add_child`.
+    fn forgetSubtree(self: *Walk, root: usize, path: []const u16) void {
+        for (self.result.nodes.items, 0..) |*node, index| {
+            const own = node.path orelse continue;
+            const inside = std.mem.startsWith(u16, own, path) and (own.len == path.len or own[path.len] == '/');
+            if (index != root and !inside) continue;
+            node.path = null;
+            node.path_alias = false;
+            node.readable_name = false;
+        }
+    }
+
+    /// `child.free()`: the node and every attached descendant are gone, so
+    /// their bindings never produce a path again.
+    fn destroy(self: *Walk, binding: usize) std.mem.Allocator.Error!bool {
+        const result = self.result;
+        const root = result.nodes.items[binding].alias_of orelse binding;
+        if (result.nodes.items[root].path_alias) return false;
+        if (result.nodes.items[root].path) |path| self.forgetSubtree(root, path);
+        result.nodes.items[root].destroyed = true;
+        return true;
     }
 
     /// Godot 4's `child.reparent(new_parent)` / `child.reparent(new_parent,
