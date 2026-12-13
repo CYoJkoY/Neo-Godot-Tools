@@ -920,7 +920,24 @@ const Walk = struct {
                 continue;
             }
             if (try self.loopHeader(begin, cursor, &frames, snapshots.allocator())) continue;
-            if (try self.pattern(begin, cursor, &frames)) continue;
+            if (try self.pattern(begin, cursor, &frames)) |colon| {
+                // A Godot 4 inline suite puts one statement after the pattern's
+                // colon. It runs only when the branch can run; a dead branch's
+                // statement is skipped exactly like the lines of its suite.
+                if (colon + 1 < cursor) {
+                    if (!frames.items[frames.items.len - 1].dead) {
+                        if (!try self.statement(colon + 1, cursor, first, depth)) return false;
+                        if (self.halted) {
+                            self.halted = false;
+                            return self.finish(&frames, unsettled);
+                        }
+                    }
+                    // The inline branch has no suite, so it closes right away
+                    // and the chain state carries over to the next pattern.
+                    unsettled = self.popFrame(&frames) or unsettled;
+                }
+                continue;
+            }
             if (limit != null and try self.branch(begin, cursor, &frames)) continue;
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {
@@ -990,18 +1007,19 @@ const Walk = struct {
     /// is a pattern header; the suite below it is walked like an `if` branch.
     /// A wildcard pattern (`_`, or Godot 4's `var name`) is the only provable
     /// catch-all, and a guard is decided when it is a literal condition.
-    fn pattern(self: *Walk, begin: usize, end: usize, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!bool {
-        if (frames.items.len == 0) return false;
+    fn pattern(self: *Walk, begin: usize, end: usize, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!?usize {
+        if (frames.items.len == 0) return null;
         const chain = &frames.items[frames.items.len - 1];
-        if (!chain.matching or chain.header_indent >= self.input.tokens[begin].indent) return false;
-        if (self.input.tokens[begin].indent != chain.suite_indent) return false;
-        if (!self.input.is(end - 1, ":")) return false;
-        // A `when` guard is evaluated only after its pattern matched, so its
-        // bounds start after the pattern at the top level of the header.
+        if (!chain.matching or chain.header_indent >= self.input.tokens[begin].indent) return null;
+        if (self.input.tokens[begin].indent != chain.suite_indent) return null;
+        // The header ends at the first colon outside brackets, so dictionary and
+        // slice colons in a pattern are not mistaken for it. Tokens after it
+        // form an inline suite.
         var guard: ?receiver.Bounds = null;
-        var pattern_end = end - 1;
+        var pattern_end = end;
+        var separator: ?usize = null;
         var depth: usize = 0;
-        for (begin..end - 1) |index| {
+        for (begin..end) |index| {
             if (self.input.is(index, "(") or self.input.is(index, "[") or self.input.is(index, "{")) {
                 depth += 1;
                 continue;
@@ -1010,11 +1028,24 @@ const Walk = struct {
                 if (depth > 0) depth -= 1;
                 continue;
             }
-            if (depth == 0 and self.input.is(index, "when")) {
-                guard = .{ .start = index + 1, .end = end - 1 };
+            if (depth != 0) continue;
+            // A `when` guard is evaluated only after its pattern matched, so its
+            // bounds start after the pattern at the top level of the header.
+            if (guard == null and self.input.is(index, "when")) {
+                guard = .{ .start = index + 1, .end = end };
                 pattern_end = index;
+                continue;
+            }
+            if (self.input.is(index, ":")) {
+                separator = index;
                 break;
             }
+        }
+        const colon = separator orelse return null;
+        if (guard) |bounds| {
+            guard = .{ .start = bounds.start, .end = colon };
+        } else {
+            pattern_end = colon;
         }
         const guard_truth = if (guard) |bounds| self.conditionTruth(bounds.start, bounds.end) else null;
         // An earlier pattern may have matched unless every one is provably
@@ -1037,7 +1068,7 @@ const Walk = struct {
         // backing storage and invalidate `chain`.
         const settled = chain.settled;
         try frames.append(self.allocator, .{ .header_indent = self.input.tokens[begin].indent, .conditional = true, .dead = dead, .trusted = trusted, .settled = dead or (always and settled), .exhausted = dead });
-        return true;
+        return colon;
     }
 
     /// Whether a pattern (already stripped of its guard) matches anything.

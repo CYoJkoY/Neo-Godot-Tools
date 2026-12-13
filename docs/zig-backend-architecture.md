@@ -1262,8 +1262,10 @@ ends only its own branch: later branches and statements after the loop still par
 `break` outside a loop leaves the suite unresolved. Multiline
 headers/expressions, comments, semicolons and CRLF are supported. Indented `match` suites contribute
 return coverage when an unguarded `_` branch makes them exhaustive and all branches return. Godot 4
-`when` guards do not make a wildcard exhaustive. Binding `var` patterns and inline match suites stay
-unsupported; Godot 3 match-level `continue` conservatively prevents a complete result. Mixed or
+`when` guards do not make a wildcard exhaustive. An inline match branch (`_: return Node.new()`)
+contributes its single `return` or `pass`; a branch whose inline statement opens another suite stays
+unresolved. Binding `var` patterns stay unsupported; Godot 3 match-level `continue` conservatively
+prevents a complete result. Mixed or
 unresolved returns, bare returns, implicit fallthrough and inline compound suites remain unknown. The walk stops
 conservatively at 65,536 statements, exposed as `max_statements` in `control_flow.zig`. Suite
 nesting runs on an allocator-backed frame stack, so it grows with the source and available memory
@@ -1354,7 +1356,8 @@ Indented `match` suites share the same chain state: each pattern header is a bra
 are catch-alls, and a `when` guard is decided only when it is a literal (`_ when true` is exhaustive,
 `_ when flag` is not). A wildcard inside a compound pattern such as `[_, name]` is not a catch-all, and
 a later wildcard is not trusted while an earlier pattern may still match. Godot 4's inline match
-suites (`match x: 1: ...`) and Godot 3 match-level `continue` remain unsupported.
+suites (`match x: 1: add_child(child)`) run under the same branch rules, with the statement after
+the colon walked only when the branch can run. Godot 3 match-level `continue` remains unsupported.
 Block `for name in <iterable>:` and `while <condition>:` headers open a loop frame. The body is walked
 once, and the loop is settled only when that pass left the tracked graph unchanged: a node created,
 attached or renamed in the body could be reached again on a later pass, so a loop that changes the
