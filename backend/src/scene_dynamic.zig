@@ -421,35 +421,82 @@ const Walk = struct {
         return try decoded.toOwnedSlice(self.allocator);
     }
 
-    /// Resolves a plain identifier used as a path segment to the value of a
-    /// `const NAME = <string expression>` in the same file. A class constant
-    /// or a function-local constant at the queried indent is followed; a
-    /// constant from another function or suite does not carry across scopes.
-    /// A declaration after the use or a reassigned name stays unproven. The
-    /// result is owned by the caller.
+    /// One `const` or `var` declaration of a name, found by scanning backwards
+    /// from a use. The nearest declaration wins, so a local shadows a member.
+    const Declaration = struct {
+        index: usize,
+        constant: bool,
+    };
+
+    fn nearestDeclaration(self: *const Walk, name: []const u16, index: usize) ?Declaration {
+        const input = self.input;
+        const tokens = input.tokens;
+        var cursor = index;
+        while (cursor > 0) {
+            cursor -= 1;
+            if (!input.is(cursor, "const") and !input.is(cursor, "var")) continue;
+            if (cursor + 1 >= tokens.len or !std.mem.eql(u16, input.text(cursor + 1), name)) continue;
+            return .{ .index = cursor, .constant = input.is(cursor, "const") };
+        }
+        return null;
+    }
+
+    /// Resolves a plain identifier used as a path segment to the value of the
+    /// nearest `const NAME = <string expression>` in the same file. A class
+    /// constant or a function-local constant at the queried indent is
+    /// followed; a constant from another function or suite does not carry
+    /// across scopes. A declaration after the use, a nearer `var` that shadows
+    /// the constant or a reassigned name stays unproven. The result is owned
+    /// by the caller.
     fn constantPath(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         const tokens = input.tokens;
         if (depth >= self.token_budget) return null;
         if (tokens[index].kind != .identifier) return null;
         const name = input.text(index);
-        for (tokens, 0..) |_, declaration| {
-            if (declaration >= index) break;
-            if (!input.is(declaration, "const")) continue;
-            if (declaration + 1 >= tokens.len or !std.mem.eql(u16, input.text(declaration + 1), name)) continue;
-            if (!self.visibleConstant(declaration, index)) return null;
-            const end = self.lineEnd(declaration);
-            var value_start = declaration + 2;
-            if (value_start < end and input.is(value_start, ":")) {
-                value_start += 1;
-                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
-                value_start += 1;
-            }
-            if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
-            if (self.reassigned(name, value_start + 1)) return null;
-            return try self.staticPathExpression(value_start + 1, end, depth + 1);
+        const found = self.nearestDeclaration(name, index) orelse return null;
+        if (!found.constant) return null;
+        const declaration = found.index;
+        if (!self.visibleConstant(declaration, index)) return null;
+        const end = self.lineEnd(declaration);
+        var value_start = declaration + 2;
+        if (value_start < end and input.is(value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+            value_start += 1;
         }
-        return null;
+        if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
+        if (self.reassigned(name, value_start + 1)) return null;
+        return try self.staticPathExpression(value_start + 1, end, depth + 1);
+    }
+
+    /// Resolves a plain identifier used as a path segment to the nearest
+    /// function-local `var NAME = <string expression>` that is still in scope
+    /// and never reassigned. Class members are handled as nodes rather than
+    /// folded here, so only locals participate. The result is owned by the
+    /// caller.
+    fn localPathValue(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        const tokens = input.tokens;
+        if (depth >= self.token_budget or tokens[index].kind != .identifier) return null;
+        const name = input.text(index);
+        const found = self.nearestDeclaration(name, index) orelse return null;
+        if (found.constant) return null;
+        const declaration = found.index;
+        if (self.classLevel(declaration) or !self.visibleConstant(declaration, index)) return null;
+        const end = self.lineEnd(declaration);
+        var value_start = declaration + 2;
+        if (value_start < end and input.is(value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+            value_start += 1;
+            while (value_start + 1 < end and input.is(value_start, ".")) : (value_start += 2) {
+                if (tokens[value_start + 1].kind != .identifier) return null;
+            }
+        }
+        if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
+        if (self.reassigned(name, value_start + 1)) return null;
+        return try self.staticPathExpression(value_start + 1, end, depth + 1);
     }
 
     /// True when a `const` declaration is visible at `index`: either a class
@@ -586,7 +633,8 @@ const Walk = struct {
         if (input.tokens[begin].kind == .string) {
             return self.quotedPath(input.text(begin));
         }
-        return self.constantPath(begin, depth + 1);
+        if (try self.constantPath(begin, depth + 1)) |path| return path;
+        return self.localPathValue(begin, depth + 1);
     }
 
     /// True when the `(` at `begin` closes exactly at `end - 1`.
@@ -1542,6 +1590,11 @@ const Walk = struct {
                     } else if (result.nodes.items[original].path_alias) {
                         path = result.nodes.items[original].path;
                     } else return false;
+                } else if (try self.staticPathExpression(after_name + 1, end, depth + 1)) |folded| {
+                    // A string expression bound to a local is not a node
+                    // alias, but the declaration is modeled so later path
+                    // arguments can fold it through `localPathValue`.
+                    self.allocator.free(folded);
                 } else {
                     initializer = (try self.construction(after_name + 1, end, depth + 1)) orelse return false;
                 }
