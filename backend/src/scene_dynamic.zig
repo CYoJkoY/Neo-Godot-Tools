@@ -393,31 +393,120 @@ const Walk = struct {
         return if (function_indent) |indent| tokens[index].indent <= indent else true;
     }
 
+    /// Index of the rightmost operator at bracket depth zero in the range.
+    /// Splitting there respects GDScript's left associativity and precedence
+    /// as long as callers search the loosest operator first.
+    fn topLevel(self: *const Walk, begin: usize, end: usize, comptime operator: []const u8) ?usize {
+        const input = self.input;
+        var found: ?usize = null;
+        var nesting: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (input.is(index, "(") or input.is(index, "[") or input.is(index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (input.is(index, ")") or input.is(index, "]") or input.is(index, "}")) {
+                if (nesting == 0) return null;
+                nesting -= 1;
+                continue;
+            }
+            if (nesting == 0 and input.is(index, operator)) found = index;
+        }
+        return found;
+    }
+
     /// Folds a path argument made of plain string literals and class
-    /// constants joined by `+`. Returns an owned string.
+    /// constants joined by `+`, and `%` formatting whose arguments are
+    /// likewise provable strings (or an array literal of them). Returns an
+    /// owned string.
     fn staticPathExpression(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         if (depth >= self.token_budget) return null;
         if (begin >= end) return null;
-        var path: std.ArrayList(u16) = .empty;
-        errdefer path.deinit(self.allocator);
-        var cursor = begin;
-        while (cursor < end) {
-            const token = input.tokens[cursor];
-            if (token.kind == .string) {
-                const segment = quotedPath(input.text(cursor)) orelse return null;
-                try path.appendSlice(self.allocator, segment);
-            } else {
-                const value = (try self.constantPath(cursor, depth + 1)) orelse return null;
-                defer self.allocator.free(value);
-                try path.appendSlice(self.allocator, value);
-            }
-            cursor += 1;
-            if (cursor == end) break;
-            if (!input.is(cursor, "+") or cursor + 1 >= end) return null;
-            cursor += 1;
+        // `+` binds loosest, so the rightmost one is the root of the
+        // expression and each side folds on its own.
+        if (self.topLevel(begin, end, "+")) |plus| {
+            if (plus == begin or plus + 1 >= end) return null;
+            const left = (try self.staticPathExpression(begin, plus, depth + 1)) orelse return null;
+            defer self.allocator.free(left);
+            const right = (try self.staticPathExpression(plus + 1, end, depth + 1)) orelse return null;
+            defer self.allocator.free(right);
+            const joined = try self.allocator.alloc(u16, left.len + right.len);
+            @memcpy(joined[0..left.len], left);
+            @memcpy(joined[left.len..], right);
+            return joined;
         }
-        return try path.toOwnedSlice(self.allocator);
+        // `%` is left associative and binds tighter than `+`, so the base is
+        // everything to its left and the argument everything to its right.
+        if (self.topLevel(begin, end, "%")) |op| {
+            if (op == begin or op + 1 >= end) return null;
+            const base = (try self.staticPathExpression(begin, op, depth + 1)) orelse return null;
+            defer self.allocator.free(base);
+            return self.formatExpression(base, op + 1, end, depth + 1);
+        }
+        if (begin + 1 != end) return null;
+        if (input.tokens[begin].kind == .string) {
+            const segment = quotedPath(input.text(begin)) orelse return null;
+            return try self.allocator.dupe(u16, segment);
+        }
+        return self.constantPath(begin, depth + 1);
+    }
+
+    /// Substitutes `%s` and `%%` in an already folded base string with the
+    /// provable argument expression. A non-array argument must be one string
+    /// and fill exactly one placeholder; an array literal fills one
+    /// placeholder per provable element. Any other directive, a placeholder
+    /// count mismatch or an unprovable element stays unproven. The result is
+    /// owned.
+    fn formatExpression(self: *Walk, base: []const u16, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        if (depth >= self.token_budget) return null;
+        var arguments: std.ArrayList([]const u16) = .empty;
+        defer {
+            for (arguments.items) |argument| self.allocator.free(argument);
+            arguments.deinit(self.allocator);
+        }
+        if (end > begin + 1 and input.is(begin, "[") and input.is(end - 1, "]")) {
+            const elements = Segments{ .input = input, .begin = begin + 1, .end = end - 1 };
+            var cursor = begin + 1;
+            while (cursor < end - 1) {
+                const bounds = elements.next(cursor) orelse return null;
+                const value = (try self.staticPathExpression(bounds.start, bounds.end, depth + 1)) orelse return null;
+                try arguments.append(self.allocator, value);
+                cursor = bounds.end;
+                if (cursor < end - 1) cursor += 1;
+            }
+        } else {
+            const value = (try self.staticPathExpression(begin, end, depth + 1)) orelse return null;
+            try arguments.append(self.allocator, value);
+        }
+        var output: std.ArrayList(u16) = .empty;
+        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
+        // on success and still releases the buffer on every `null` return.
+        defer output.deinit(self.allocator);
+        var used: usize = 0;
+        var index: usize = 0;
+        while (index < base.len) {
+            if (base[index] != '%') {
+                try output.append(self.allocator, base[index]);
+                index += 1;
+                continue;
+            }
+            if (index + 1 >= base.len) return null;
+            if (base[index + 1] == '%') {
+                try output.append(self.allocator, '%');
+                index += 2;
+                continue;
+            }
+            if (base[index + 1] != 's') return null;
+            if (used >= arguments.items.len) return null;
+            try output.appendSlice(self.allocator, arguments.items[used]);
+            used += 1;
+            index += 2;
+        }
+        if (used != arguments.items.len) return null;
+        return try output.toOwnedSlice(self.allocator);
     }
 
     /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`
@@ -435,6 +524,12 @@ const Walk = struct {
             return self.staticPathExpression(first, limit, 0);
         }
         if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
+        // A formatted path such as `"Panel/%s" % NAME` only becomes a path
+        // when the format proves every placeholder; a plain string assignment
+        // is not a path alias, so only a top-level `%` enters this fold.
+        if (self.topLevel(begin, end, "%") != null) {
+            if (try self.staticPathExpression(begin, end, 0)) |path| return path;
+        }
         var tree = try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
         defer tree.deinit();
         const root = tree.nodes.items[tree.root].value;
