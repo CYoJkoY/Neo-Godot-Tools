@@ -336,14 +336,16 @@ fn formattingOptions(params: std.json.ObjectMap) Error!formatter.Options {
         else => return error.InvalidParams,
     };
     if (tab_size <= 0 or tab_size > std.math.maxInt(u32)) return error.InvalidParams;
-    switch (try field(options, "insertSpaces")) {
-        .bool => {},
+    const insert_spaces = switch (try field(options, "insertSpaces")) {
+        .bool => |value| value,
         else => return error.InvalidParams,
-    }
+    };
     return .{
         .insert_final_newline = try optionalBoolean(options, "insertFinalNewline"),
         .trim_final_newlines = try optionalBoolean(options, "trimFinalNewlines"),
         .trim_trailing_whitespace = try optionalBoolean(options, "trimTrailingWhitespace"),
+        .tab_size = @intCast(tab_size),
+        .insert_spaces = insert_spaces,
     };
 }
 
@@ -1390,6 +1392,26 @@ test "formatting options validate mandatory fields and optional newline policies
     const options = try formattingOptions(parsed.value.object);
     try std.testing.expect(options.insert_final_newline);
     try std.testing.expect(options.trim_final_newlines);
+}
+
+test "formatting request reindents with the client tab size and insert spaces" {
+    var store = documents.Store.init(std.testing.allocator);
+    defer store.deinit();
+    _ = try store.put("file:///indent.gd", std.unicode.utf8ToUtf16LeStringLiteral("func f():\n   if true:\n      return\n"), 1);
+
+    var session: Session = .{};
+    defer session.deinit();
+    var request_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer request_arena.deinit();
+    const id = std.json.Value{ .integer = 1 };
+    const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"textDocument\":{\"uri\":\"file:///indent.gd\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}", .{});
+    defer params.deinit();
+    const response = try request(std.Io.Threaded.global_single_threaded.io(), std.testing.allocator, request_arena.allocator(), id, "textDocument/formatting", params.value, &store, null, &session);
+    defer std.testing.allocator.free(response);
+    const parsed_response = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{});
+    defer parsed_response.deinit();
+    const edit = parsed_response.value.object.get("result").?.array.items[0].object;
+    try std.testing.expectEqualStrings("func f():\n    if true:\n        return\n", edit.get("newText").?.string);
 }
 
 test "Godot generation profiles select documented protocol labels" {

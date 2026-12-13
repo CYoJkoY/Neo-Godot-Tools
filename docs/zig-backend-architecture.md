@@ -43,13 +43,17 @@ spacing. An opening parenthesis keeps the space of a preceding assignment or bin
 attached, and `%` after an operand remains modulo instead of being read as unique-node shorthand.
 LSP formatting requires valid `tabSize` and `insertSpaces`; optional `insertFinalNewline` and
 `trimFinalNewlines` control final newlines, and `trimTrailingWhitespace` trims only outside multiline
-literals. Existing final-newline state is preserved by default. `tabSize` and `insertSpaces` are
-validated according to LSP but do not trigger indentation rewriting; this remains a spacing formatter.
+literals. Existing final-newline state is preserved by default. `tabSize` and `insertSpaces` also
+drive reindentation: the formatter derives each statement's level from the source's own indentation
+stack (an increase opens a suite, a decrease closes one), writes spaces or tabs for that level, and
+keeps continuation lines inside open brackets and multiline literals verbatim. Standalone comments
+can close a level but never open one, and conflict-marker lines are left untouched.
 
 Still outside the implemented scope:
 
-- full Godot language-server parity: engine-aware type checking, complete formatter parity (this is a
-  spacing formatter, not an indentation rewriter), general scene and resource parsing, debug protocol
+- full Godot language-server parity: engine-aware type checking, complete formatter parity (it
+  normalizes token spacing and suite indentation but not line wrapping or Godot editor style),
+  general scene and resource parsing, debug protocol
   and the Godot LSP bridge. Code lens, color presentation and Godot 4 save-wait requests answer with
   the same empty results as the official handlers, so they are no longer open gaps;
 - persistent state or caches on disk. The project root is scanned once at `initialized` and individual
@@ -1820,7 +1824,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 | Document links | Content range for resolved path | Official parser uses the token range | Content range in the Godot 3 profile and the full string-token range in the Godot 4 profile, matching each official parser; escape, triple-quote, raw-prefix and Godot 4 line-continuation decoding as described above. Godot 3 multi-line ranges are not observable because a real newline cannot form a valid path |
 | Document symbols | Flat `SymbolInformation` with `containerName` | Hierarchical `DocumentSymbol` with `selectionRange` and `children` | Generation-specific LSP shape from the shared outline |
 | Save preparation | No `willSaveWaitUntil` binding | Clears loaded script editor cache | Godot 4 advertises and returns no edits (no editor cache to clear); Godot 3 rejects it |
-| Formatting | Not an LSP method in the official server | Not an LSP method in the official server | The standalone server experimentally offers lexical token spacing. Multiline literals, prefixes (`r`, `&`, `^`, `@`), node paths and comments are preserved; it handles `trimTrailingWhitespace`, `insertFinalNewline` and `trimFinalNewlines`, and validates `tabSize` and `insertSpaces` without reindenting. It does not match the extension's TextMate formatter or Godot editor formatting; this handler is not parity with either generation. |
+| Formatting | Not an LSP method in the official server | Not an LSP method in the official server | The standalone server experimentally offers lexical token spacing plus suite reindentation from `tabSize`/`insertSpaces`. Multiline literals, prefixes (`r`, `&`, `^`, `@`), node paths and comments are preserved; it handles `trimTrailingWhitespace`, `insertFinalNewline` and `trimFinalNewlines`. Continuation lines inside open brackets keep their alignment. It does not match the extension's TextMate formatter or Godot editor formatting; this handler is not parity with either generation. |
 | Code lens / color presentation | Official handlers return empty arrays | Official handlers return empty arrays | Explicit requests return empty arrays. Provider capabilities are omitted. |
 | Workspace changes | Custom delete notification | Custom delete notification | Delete and watched-file changes update the index; conditional dynamic watchers cover project config, scripts and scenes; Godot 4 also watches UID sidecars; open buffers take precedence |
 | Autoload globals | `autoload/` project settings; `*` enables a singleton global | `AutoloadInfo.is_singleton`; completion and lookup use project metadata | Root `project.godot` globals, indexed script members and bounded text/embedded-binary scene root script/inheritance |
