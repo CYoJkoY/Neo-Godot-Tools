@@ -737,15 +737,20 @@ pub const Store = struct {
     }
 
     fn member(self: *Store, owner: Key, name: []const u16, depth: usize) ?Key {
-        if (depth >= self.resolutionDepth()) return null;
-        const file = self.fileFor(owner.file) orelse return null;
-        const scope = classScope(file, owner) orelse return null;
-        switch (directMember(file, scope, name)) {
-            .ambiguous => return null,
-            .found => |index| return .{ .file = file.id, .offset = file.document.symbols[index].name_offset },
-            .missing => {},
+        const limit = self.resolutionDepth();
+        var current = owner;
+        var steps = depth;
+        while (steps < limit) : (steps += 1) {
+            const file = self.fileFor(current.file) orelse return null;
+            const scope = classScope(file, current) orelse return null;
+            switch (directMember(file, scope, name)) {
+                .ambiguous => return null,
+                .found => |index| return .{ .file = file.id, .offset = file.document.symbols[index].name_offset },
+                .missing => {},
+            }
+            current = self.baseClass(file, scope) orelse return null;
         }
-        return self.member(self.baseClass(file, scope) orelse return null, name, depth + 1);
+        return null;
     }
 
     fn resolve(self: *Store, file: *const File, index: usize) ?Key {
@@ -1685,14 +1690,27 @@ pub const Store = struct {
 
     fn nativeBase(self: *Store, owner: Key, api: engine_api.Api, depth: usize) ?[]const u8 {
         if (depth >= self.resolutionDepth()) return null;
-        const file = self.fileFor(owner.file) orelse return null;
-        const scope = classScope(file, owner) orelse return null;
-        const spec = baseSpec(file, scope) orelse return if (std.mem.startsWith(u8, api.version, "3.")) "Reference" else "RefCounted";
-        if (self.baseClass(file, scope)) |base| return self.nativeBase(base, api, depth + 1);
-        const key = std.mem.sliceAsBytes(spec.name);
-        if (self.classes.contains(key) or self.autoloads.contains(key)) return null;
-        if (spec.name.len > 0 and (spec.name[0] == '"' or spec.name[0] == '\'')) return null;
-        for (api.classes) |class| if (equalName(spec.name, class.name)) return class.name;
+        const limit = self.resolutionDepth();
+        const godot3 = std.mem.startsWith(u8, api.version, "3.");
+        // Walk the inheritance chain iteratively. Each step is one script
+        // lookup, so a cycle or a chain longer than the source-derived budget
+        // stops instead of exhausting the native stack.
+        var current = owner;
+        var steps = depth;
+        while (steps < limit) : (steps += 1) {
+            const file = self.fileFor(current.file) orelse return null;
+            const scope = classScope(file, current) orelse return null;
+            const spec = baseSpec(file, scope) orelse return if (godot3) "Reference" else "RefCounted";
+            if (self.baseClass(file, scope)) |base| {
+                current = base;
+                continue;
+            }
+            const key = std.mem.sliceAsBytes(spec.name);
+            if (self.classes.contains(key) or self.autoloads.contains(key)) return null;
+            if (spec.name.len > 0 and (spec.name[0] == '"' or spec.name[0] == '\'')) return null;
+            for (api.classes) |class| if (equalName(spec.name, class.name)) return class.name;
+            return null;
+        }
         return null;
     }
 
@@ -5052,6 +5070,21 @@ test "workspace resolution budget grows with indexed source beyond the former 64
     try std.testing.expect(query.resolved);
     try std.testing.expectEqual(@as(usize, 1), query.locations.len);
     try std.testing.expectEqualStrings("link0", query.locations[0].uri);
+}
+
+test "cyclic script inheritance terminates instead of exhausting the stack" {
+    const allocator = std.testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+    // Two class names that extend each other. Resolution must stop at the
+    // source-derived budget, not recurse until the native stack overflows.
+    try store.put(1, "first", std.unicode.utf8ToUtf16LeStringLiteral("class_name First\nextends Second\n"));
+    try store.put(2, "second", std.unicode.utf8ToUtf16LeStringLiteral("class_name Second\nextends First\n"));
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run(node: First):\n\tnode.marker\n");
+    try store.put(3, "caller", source);
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+    const query = try store.query(3, "caller", offset, true, true);
+    try std.testing.expect(!query.resolved);
 }
 
 test "workspace autoloads separate config bindings from script classes and local shadows" {
