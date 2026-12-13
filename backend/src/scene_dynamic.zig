@@ -178,6 +178,25 @@ const Input = struct {
         }
         return null;
     }
+
+    /// Godot 4's third `add_child` argument: `INTERNAL_MODE_DISABLED` (0),
+    /// `INTERNAL_MODE_FRONT` (1) or `INTERNAL_MODE_BACK` (2), as a literal
+    /// number or the enum name, optionally qualified as `Node.INTERNAL_MODE_*`.
+    /// Godot 3 has no such parameter.
+    fn internalMode(self: Input, start: usize, end: usize) bool {
+        if (self.files.godot3) return false;
+        if (end == start + 1 and self.tokens[start].kind == .number) {
+            return self.is(start, "0") or self.is(start, "1") or self.is(start, "2");
+        }
+        const name = if (end == start + 1)
+            start
+        else if (end == start + 3 and self.is(start, "Node") and self.is(start + 1, ".")) start + 2 else return false;
+        const names = [_][]const u8{ "INTERNAL_MODE_DISABLED", "INTERNAL_MODE_FRONT", "INTERNAL_MODE_BACK" };
+        inline for (names) |candidate| {
+            if (self.is(name, candidate)) return true;
+        }
+        return false;
+    }
 };
 
 const Binding = struct {
@@ -1703,11 +1722,28 @@ const Walk = struct {
     fn attach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
         const close = self.matching(call + 1, end) orelse return false;
-        const single = close == call + 3;
-        const force = close == call + 5 and input.is(call + 3, ",") and input.is(call + 4, "true");
-        const readable = force or (close == call + 5 and input.is(call + 3, ",") and input.is(call + 4, "false"));
-        if ((!single and !readable) or close != end - 1) return false;
-        const binding = try self.attachArgument(call + 2, call + 3, depth, first) orelse return false;
+        if (close != end - 1) return false;
+        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        const total = args.count() orelse return false;
+        // `add_child(child)`, `add_child(child, readable)` and
+        // `add_child(child, readable, internal)`. The readable flag must be a
+        // literal boolean; the internal mode only reorders the child among
+        // get_child/get_children results, which this graph does not model, so
+        // a literal mode keeps the path provable and anything else stays
+        // unproven.
+        if (total < 1 or total > 3) return false;
+        var force = false;
+        if (total >= 2) {
+            const readable = args.get(1) orelse return false;
+            if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
+            force = input.is(readable.start, "true");
+        }
+        if (total == 3) {
+            const internal = args.get(2) orelse return false;
+            if (!input.internalMode(internal.start, internal.end)) return false;
+        }
+        const child = args.get(0) orelse return false;
+        const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
         return self.attachNode(binding, call, parent, force);
     }
 
@@ -1755,12 +1791,16 @@ const Walk = struct {
         const input = self.input;
         const args = Segments{ .input = input, .begin = args_start, .end = close };
         const total = args.count() orelse return false;
-        if (total != 1 and total != 2) return false;
+        if (total < 1 or total > 3) return false;
         var force = false;
-        if (total == 2) {
+        if (total >= 2) {
             const readable = args.get(1) orelse return false;
             if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
             force = input.is(readable.start, "true");
+        }
+        if (total == 3) {
+            const internal = args.get(2) orelse return false;
+            if (!input.internalMode(internal.start, internal.end)) return false;
         }
         const child = args.get(0) orelse return false;
         const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
@@ -1783,7 +1823,9 @@ const Walk = struct {
         defer if (disposable and result.nodes.items[binding].path == null) result.nodes.shrinkRetainingCapacity(binding);
         // Direct and deferred add_child calls keep the
         // explicit name when it is unique; a path collision is rejected below.
-        // The `internal` argument would hide the node from path lookup.
+        // An internal child is still reachable by name through get_node and
+        // `$`, since Node keeps every child in its name table; only
+        // get_child/get_children skip it, and this graph has no child order.
         const child = result.nodes.items[binding].alias_of orelse binding;
         const name = result.nodes.items[child].name orelse return false;
         if (result.nodes.items[child].path != null) return false;

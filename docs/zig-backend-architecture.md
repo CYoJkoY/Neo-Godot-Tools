@@ -1415,8 +1415,13 @@ The parent of `add_child` may also be a literal expression written directly in t
 `get_node("Panel/" + "Nested").add_child(child)`, `self.get_node("Panel").add_child(child)`
 and Godot 4's `%Unique.add_child(child)` attach to that path when the whole statement is the call.
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
-flag; a dynamic boolean, a third argument or the `internal` flag is not modeled, since an internal
-child is hidden from path lookup. With `true` the engine runs `_generate_serial_child_name`: trailing
+flag, and Godot 4's third argument only as a literal internal mode (`0`/`1`/`2`,
+`INTERNAL_MODE_DISABLED`/`_FRONT`/`_BACK`, optionally qualified as `Node.…`); a dynamic boolean or
+mode is not modeled. An internal child is still reachable by name through `get_node`/`$`, since the
+engine keeps every child in the node's name table and only `get_child`/`get_children` skip internal
+ones, so the internal mode does not change the provable path; Godot 3 has no such parameter.
+PackedScene does not serialize the internal flag, so static scene graphs cannot and need not
+distinguish it. With `true` the engine runs `_generate_serial_child_name`: trailing
 digits are stripped, then the name is retried with `2`, `3`, … (the configured separator sits between
 the base and the number, and a stripped number is incremented with decimal carry, `9` -> `10`) until
 no sibling uses it. The analysis records the requested path and the workspace index resolves the
@@ -1424,8 +1429,9 @@ final suffix against the merged scene graph, reading the separator from
 `editor/naming/node_name_num_separator` (Godot 4) or `node/name_num_separator` (Godot 3) in the
 project file (`0` none, `1` space, `2` `_`, `3` `-`). Without `true` a colliding name gets the
 engine's global `@Name@N` counter, which is not statically known, so the attachment stays unproven.
-`call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>)` attach
-the same way, including through a literal parent such as `$Panel.call_deferred(...)`. A `get_node` or
+`call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>[, <literal
+internal mode>])` attach the same way, including through a literal parent such as
+`$Panel.call_deferred(...)`. A `get_node` or
 `get_node_or_null` argument formed by adding plain string literals and
 `const NAME = <string expression>` constants is folded to its static path. String formatting is
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
