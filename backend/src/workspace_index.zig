@@ -1547,7 +1547,9 @@ pub const Store = struct {
         const tokens = file.snapshot.tokens;
         if (start >= end) return null;
         var path: std.ArrayList(u16) = .empty;
-        errdefer path.deinit(self.allocator);
+        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
+        // on success and still releases the buffer on every `null` return.
+        defer path.deinit(self.allocator);
         var cursor = start;
         while (cursor < end) {
             if (tokens[cursor].kind == .string) {
@@ -4038,6 +4040,50 @@ test "class-level constants fold into static scene paths" {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[1] ++
                 "const LATER = \"Panel\"\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "provable format expressions fold into static scene paths" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n" ++
+            "[node name=\"Unique\" type=\"Control\" parent=\".\"]\nunique_name_in_owner = true\n");
+        inline for (.{
+            // A single `%s` and a literal `%%` fold to a concrete path.
+            .{ "", "\tget_node(\"Panel/%s\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tget_node(\"%%Unique\" % []).add_child(child)\n\t$Unique/Made.marker\n", true },
+            // A constant argument folds like a literal.
+            .{ "const NAME = \"Marker\"\n", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // Multiple placeholders consume arguments left to right, and an
+            // array literal supplies one element per placeholder.
+            .{ "", "\tget_node(\"%s/%s\" % [\"Panel\", \"Marker\"]).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // Concatenation binds looser than formatting on both sides.
+            .{ "", "\tget_node(\"Panel/\" + \"%s\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            // An unknown name, a non-string directive or a placeholder count
+            // mismatch stays unproven instead of guessing.
+            .{ "", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
+            .{ "", "\tget_node(\"Panel/%d\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
+            .{ "", "\tget_node(\"Panel/%s/%s\" % [\"Marker\"]).add_child(child)\n\t$Panel/Marker/A/Made.marker\n", false },
+            .{ "", "\tget_node(\"Panel\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[1]);
             try store.put(store.revision + 1, root ++ "/caller.gd", source);
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);

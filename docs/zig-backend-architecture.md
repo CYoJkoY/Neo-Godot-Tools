@@ -1400,7 +1400,11 @@ child is hidden from path lookup.
 `call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>)` attach
 the same way, including through a literal parent such as `$Panel.call_deferred(...)`. A `get_node` or
 `get_node_or_null` argument formed by adding plain, unescaped string literals and
-`const NAME = <string expression>` constants is folded to its static path. A class constant, or a
+`const NAME = <string expression>` constants is folded to its static path. String formatting is
+folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
+element of an array literal per `%s`), `%%` is a literal percent, and `+` binds looser than `%`
+(`"Panel/" + "%s" % NAME`). A non-`%s` directive, a placeholder/argument count mismatch, or an
+unprovable argument keeps the path unproven instead of guessing. A class constant, or a
 function-local constant declared at the function body indent before the use, is followed when it is
 in the same file and is never reassigned. A constant from another function, one declared inside a
 branch or loop body (whose suite may not run), a constant declared later and any reassigned name stay
