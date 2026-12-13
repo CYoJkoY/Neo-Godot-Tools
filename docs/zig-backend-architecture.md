@@ -1315,8 +1315,9 @@ not a path. An argument formed by adding plain string literals and
 when its base and every argument are provable (`"Panel/%s" % NAME`, one array element per placeholder,
 `%%` for a literal percent), with `+` binding looser than `%`. Supported directives are `%s` (string
 or integer in decimal), `%d`, `%o`, `%x` and `%X` (integer in decimal, octal or hexadecimal). Integer
-arguments must be literals, optionally signed, and follow the selected Godot generation's integer
-literal syntax. Flags, width, precision, unsupported directives, mismatched argument counts and
+arguments may be optionally signed literals or visible, unchanged class/function-body integer
+constants initialized by one integer literal; their spelling follows the selected Godot generation's
+integer literal syntax. Flags, width, precision, unsupported directives, mismatched argument counts and
 unprovable arguments stay unproven. A class constant, or a
 function-local constant declared at the function body indent before the use, is followed when it is in
 the same file and is never reassigned. A function-local `var` holding the same provable string is
@@ -1447,10 +1448,10 @@ internal mode>])` attach the same way, including through a literal parent such a
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
 element of an array literal per placeholder), `%%` is a literal percent, and `+` binds looser than `%`
 (`"Panel/" + "%s" % NAME`). Supported directives are `%s` (string or integer in decimal), `%d`, `%o`,
-`%x` and `%X` (integer in decimal, octal or hexadecimal); numeric arguments must be signed or unsigned
-integer literals accepted by the selected generation. Flags, width, precision, other directives,
-argument count mismatches and unprovable arguments keep the path unproven instead of guessing. A class
-constant, or a
+`%x` and `%X` (integer in decimal, octal or hexadecimal); numeric arguments may be signed or unsigned
+integer literals or visible, unchanged constants initialized by one integer literal accepted by the
+selected generation. Flags, width, precision, other directives, argument count mismatches and
+unprovable arguments keep the path unproven instead of guessing. A class constant, or a
 function-local constant declared before the use whose enclosing suite is still open, is followed when
 it is in the same file and is never reassigned. A typed constant and Godot 4's `:=` inferred constant
 fold like an untyped one, and a fully parenthesized expression folds like its content. A constant from
