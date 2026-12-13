@@ -4430,6 +4430,46 @@ test "class-level constants fold into static scene paths" {
     }
 }
 
+test "local path variables fold into static scene paths" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+        "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+        "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n");
+    inline for (.{
+        // A local `var` path declared before the use folds like a constant.
+        .{ "", "\tvar local = \"Panel\"\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", true },
+        // A typed local with a qualified type annotation folds too.
+        .{ "", "\tvar local: NodePath = \"Panel\"\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", true },
+        // A later reassignment makes the value dynamic.
+        .{ "", "\tvar local = \"Panel\"\n\tlocal = other\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // Another function's local does not leak into this one.
+        .{ "func other():\n\tvar outer = \"Panel\"\n", "\tget_node(outer).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // A local declared inside a branch may not run.
+        .{ "", "\tif flag:\n\t\tvar local = \"Panel\"\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // A class member is not a function local.
+        .{ "var member = \"Panel\"\n", "\tget_node(member).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // A nearer `var` shadows an outer constant.
+        .{ "const BASE = \"Panel\"\n", "\tvar BASE = dynamic\n\tget_node(BASE).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // A local declaration after the use is not visible.
+        .{ "", "\tget_node(later).add_child(child)\n\tvar later = \"Panel\"\n\t$Panel/Made.marker\n", false },
+    }) |case| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n" ++ case[1]);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expectEqual(case[2], result.resolved);
+    }
+}
+
 test "provable format expressions fold into static scene paths" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
