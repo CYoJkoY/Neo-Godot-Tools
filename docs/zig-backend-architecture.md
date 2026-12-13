@@ -1347,6 +1347,18 @@ attached under a guessed path. The same check applies to `set_name(...)` when th
 own `set_name`. An explicit local type must match the constructed script type or an indexed native
 ancestor. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true`.
+Godot 4's `child.reparent(new_parent)` and `child.reparent(new_parent, <literal bool>)` move an
+already attached, explicitly named child: the child keeps its name and only its parent path
+changes, so `$Panel/Name` resolves after the call. The new parent follows the same rules as an
+`add_child` parent (a literal `$Path` or `get_node(...)` expression, a local attached by this walk,
+or a helper parameter bound to a scene path); `keep_global_transform` only affects the transform and
+is accepted as a literal `true` or `false`. Parent and child paths are normalized (`./` and `../`)
+before they are compared. Descendants attached earlier move with the subtree and are rebased, a move
+onto an existing sibling path, under the node itself or under one of its descendants is rejected,
+and a node that is not attached, has no explicit name, or carries a readable-name suffix stays
+unproven. A `%Unique` parent or a `%Unique` descendant is also unproven, because its final path is
+only known once the scene owner is resolved. Godot 3 has no `reparent`, so the call there keeps the
+analysis conservative.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds

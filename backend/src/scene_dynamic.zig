@@ -28,6 +28,34 @@ fn tokenText(data: FileData, index: usize) []const u16 {
     return data.source[@min(token.start, data.source.len)..@min(token.end, data.source.len)];
 }
 
+/// Collapses `.` and `..` segments of a `/`-separated node path. A leading
+/// `..` above the script's own node is not validated here; the caller compares
+/// normalized text, and the scene graph decides whether the target exists. An
+/// owned result is always returned, so callers can treat it uniformly.
+fn normalizePath(allocator: std.mem.Allocator, path: []const u16) std.mem.Allocator.Error![]const u16 {
+    var output: std.ArrayList(u16) = .empty;
+    defer output.deinit(allocator);
+    var index: usize = 0;
+    const dot = [_]u16{'.'};
+    const dot_dot = [_]u16{ '.', '.' };
+    while (index <= path.len) {
+        const slash = std.mem.indexOfScalarPos(u16, path, index, '/') orelse path.len;
+        const segment = path[index..slash];
+        if (segment.len == 0 or std.mem.eql(u16, segment, &dot)) {
+            // Empty segments and `.` keep the current node.
+        } else if (std.mem.eql(u16, segment, &dot_dot)) {
+            const keep = std.mem.lastIndexOfScalar(u16, output.items, '/') orelse 0;
+            output.items.len = keep;
+        } else {
+            if (output.items.len != 0) try output.append(allocator, '/');
+            try output.appendSlice(allocator, segment);
+        }
+        if (slash == path.len) break;
+        index = slash + 1;
+    }
+    return if (output.items.len == 0) try allocator.alloc(u16, 0) else output.toOwnedSlice(allocator);
+}
+
 /// A token range together with the file that owns it. Bounds recorded while
 /// walking an inherited helper body point into that helper's script, not the
 /// queried one.
@@ -535,26 +563,28 @@ const Walk = struct {
             return self.staticPathExpression(first, limit, 0);
         }
         if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
+        var tree = (try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end })) orelse return null;
+        defer tree.deinit();
+        const root = tree.nodes.items[tree.root].value;
+        if (root == .node_path) {
+            const bounds = root.node_path;
+            if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
+            const raw = input.source[bounds.start..bounds.end];
+            if (raw[0] == '%') {
+                if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
+                if (!input.bareUniqueAllowed()) return null;
+                return raw;
+            }
+            if (raw[0] == '"' or raw[0] == '\'') return quotedPath(raw);
+            return raw;
+        }
         // A formatted path such as `"Panel/%s" % NAME` only becomes a path
         // when the format proves every placeholder; a plain string assignment
         // is not a path alias, so only a top-level `%` enters this fold.
         if (self.topLevel(begin, end, "%") != null) {
             if (try self.staticPathExpression(begin, end, 0)) |path| return path;
         }
-        var tree = try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end }) orelse return null;
-        defer tree.deinit();
-        const root = tree.nodes.items[tree.root].value;
-        if (root != .node_path) return null;
-        const bounds = root.node_path;
-        if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
-        const raw = input.source[bounds.start..bounds.end];
-        if (raw[0] == '%') {
-            if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
-            if (!self.input.bareUniqueAllowed()) return null;
-            return raw;
-        }
-        if (raw[0] == '"' or raw[0] == '\'') return quotedPath(raw);
-        return raw;
+        return null;
     }
 
     fn enter(self: *Walk, start: Origin, depth: usize) std.mem.Allocator.Error!bool {
@@ -1460,6 +1490,11 @@ const Walk = struct {
                 }
                 return true;
             }
+            // `child.reparent(new_parent)` keeps the child's own name and only
+            // changes its parent path.
+            if (input.is(begin + 1, ".") and input.is(begin + 2, "reparent")) {
+                return self.reparent(end, begin + 2, node_index, first, depth);
+            }
         }
         var call = begin;
         var parent: []const u16 = &.{};
@@ -1705,5 +1740,92 @@ const Walk = struct {
         path[parent.len] = '/';
         @memcpy(path[parent.len + 1 ..], name);
         return path;
+    }
+
+    /// Godot 4's `child.reparent(new_parent)` / `child.reparent(new_parent,
+    /// keep_global_transform)`: the attached child keeps its own name and only
+    /// its parent path changes, so `$Panel/Name` stays provable after the call.
+    /// The child must already be attached by this walk and the new parent must
+    /// be a provable path; the node itself and its earlier attached
+    /// descendants are moved together. Godot 3 has no `reparent`, so it stays
+    /// unproven there.
+    fn reparent(self: *Walk, end: usize, call: usize, child_index: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
+        if (input.files.godot3) return false;
+        if (!input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        const total = args.count() orelse return false;
+        if (total != 1 and total != 2) return false;
+        if (total == 2) {
+            // `keep_global_transform` only moves the transform, never the path.
+            const flag = args.get(1) orelse return false;
+            if (flag.end != flag.start + 1 or !(input.is(flag.start, "true") or input.is(flag.start, "false"))) return false;
+        }
+        const parent = args.get(0) orelse return false;
+        const child = result.nodes.items[child_index].alias_of orelse child_index;
+        const node = &result.nodes.items[child];
+        const previous_raw = node.path orelse return false;
+        if (node.path_alias) return false;
+        // An unnamed node keeps the engine's auto-generated name, which is not
+        // statically known; only a node the script named can move provably.
+        const name = node.name orelse return false;
+        // A readable name gets its serial suffix from the merged scene graph,
+        // so the final path is not known here.
+        if (node.readable_name) return false;
+        const previous = try normalizePath(self.allocator, previous_raw);
+        const target_raw = try self.reparentParent(parent.start, parent.end, first, depth) orelse return false;
+        const target = try normalizePath(self.allocator, target_raw);
+        // `%Unique` resolves against the scene owner, so a prefix comparison
+        // on the raw text would be a guess.
+        if (std.mem.indexOfScalar(u16, previous, '%') != null or std.mem.indexOfScalar(u16, target, '%') != null) return false;
+        // `Node::reparent` fails when the new parent is the node itself or one
+        // of its descendants, and returns without moving when it is unchanged.
+        if (std.mem.startsWith(u16, target, previous) and (target.len == previous.len or target[previous.len] == '/')) return false;
+        if (std.mem.eql(u16, target, previous[0..if (std.mem.lastIndexOfScalar(u16, previous, '/')) |slash| slash else 0])) {
+            try result.calls.append(self.allocator, .{ .file = input.file, .index = call });
+            return true;
+        }
+        const moved = if (target.len == 0) name else try self.joinPath(target, name);
+        // Descendants attached earlier follow the subtree. A relative segment
+        // is normalized first; a readable name or `%Unique` hides the final
+        // path until the workspace index resolves it against the scene, so
+        // those entries stay unproven.
+        var rebased: std.ArrayList(struct { index: usize, path: []const u16 }) = .empty;
+        defer rebased.deinit(self.allocator);
+        for (result.nodes.items, 0..) |other, other_index| {
+            if (other_index == child) continue;
+            if (other.path_alias) continue;
+            const raw = other.path orelse continue;
+            const path = try normalizePath(self.allocator, raw);
+            if (std.mem.eql(u16, path, moved)) return false;
+            if (!std.mem.startsWith(u16, path, previous) or path.len == previous.len or path[previous.len] != '/') continue;
+            if (other.readable_name or std.mem.indexOfScalar(u16, path, '%') != null) return false;
+            try rebased.append(self.allocator, .{ .index = other_index, .path = try self.joinPath(moved, path[previous.len + 1 ..]) });
+        }
+        for (rebased.items) |entry| result.nodes.items[entry.index].path = entry.path;
+        node.path = moved;
+        try result.calls.append(self.allocator, .{ .file = input.file, .index = call });
+        return true;
+    }
+
+    /// Resolves the new parent argument of `reparent`: a plain local attached
+    /// by this walk, a helper parameter bound to a scene path, or a literal
+    /// node path expression. An unattached local stays unproven.
+    fn reparentParent(self: *Walk, begin: usize, end: usize, first: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        const result = self.result;
+        // `$Panel` is one identifier token with `$` just outside its bounds, so
+        // the prefix decides whether the token is a local or a node path.
+        const literal = input.tokens[begin].start > 0 and input.source[input.tokens[begin].start - 1] == '$';
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier and !literal) {
+            if (input.bindingPath(depth, begin)) |path| return path;
+            const index = input.local(result, first, depth, begin) orelse return null;
+            const original = result.nodes.items[index].alias_of orelse index;
+            return result.nodes.items[original].path;
+        }
+        return self.nodePath(begin, end);
     }
 };
