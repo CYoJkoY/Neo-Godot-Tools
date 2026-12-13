@@ -1339,8 +1339,13 @@ alias chains by the original constructor and rejects reassignment, unknown mutat
 attachments through any binding. A rename after attachment remains provable: the node keeps its
 parent and only the final path segment changes, unless the binding is a path alias, the new path is
 already owned by another node, or a node still lives under the old path; those cases stay
-conservative instead of producing a stale path. An explicit local type must match the constructed
-script type or an indexed native ancestor. Within a directly enclosing `if` suite, the walk can follow
+conservative instead of producing a stale path. Renaming through `name = "..."` is only taken as a
+node rename while the constructed script does not intercept the property: a script member `name`
+(including its setter) or a `_set` override handles the assignment itself, matching
+`GDScriptInstance::set` in both engine generations, so the node stays unproven instead of being
+attached under a guessed path. The same check applies to `set_name(...)` when the script declares its
+own `set_name`. An explicit local type must match the constructed script type or an indexed native
+ancestor. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true`.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no

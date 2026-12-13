@@ -1317,6 +1317,13 @@ pub const Store = struct {
             const value = (try self.dynamicSceneConstructor(self.fileFor(initializer.file) orelse return null, initializer.bounds, catalog)) orelse return null;
             if (value.script) |script| {
                 if (node.calls_set_name and self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("set_name"), 0) != null) return null;
+                // `name = "..."` goes through the script's own setter: a member
+                // `name` (with or without a setter) or a `_set` override handles
+                // the assignment instead of renaming the node.
+                if (node.name_intercepted) {
+                    if (self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("name"), 0) != null) return null;
+                    if (self.member(script, std.unicode.utf8ToUtf16LeStringLiteral("_set"), 0) != null) return null;
+                }
             }
             const annotation = if (node.annotation) |expression| (try self.resolveTypeName(self.fileFor(expression.file) orelse return null, expression.bounds.start, expression.bounds.end, catalog, 0)) orelse return null else null;
             if (annotation) |expected| {
@@ -4911,6 +4918,37 @@ test "dynamic scene helpers stop at a provable return but keep unproven ones unc
             const result = try store.query(store.revision, root ++ "/caller.gd", marker, true, true);
             try std.testing.expectEqual(returns, result.resolved);
             if (returns) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "a script that intercepts the name property stops a dynamic rename" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for ([_]struct { widget: []const u8, statements: []const u8, expected: bool }{
+            // A plain node rename stays provable.
+            .{ .widget = "extends Label\nvar marker: int\n", .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n", .expected = true },
+            // A script member `name` handles the assignment instead of the node.
+            .{ .widget = "extends Label\nvar name: String\nvar marker: int\n", .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n", .expected = false },
+            // A `_set` override receives unknown properties before native ones.
+            .{ .widget = "extends Label\nvar marker: int\nfunc _set(property, value):\n\treturn true\n", .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n", .expected = false },
+        }) |case| {
+            try store.put(store.revision + 1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral(case.widget));
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statements ++ "\t$First.marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case.expected, result.resolved);
+            if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
         }
     }
 }
