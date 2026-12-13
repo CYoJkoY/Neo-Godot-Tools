@@ -50,6 +50,32 @@ pub const AttachedScript = union(enum) { external: ScriptReference, embedded: Em
 const Token = struct { kind: enum { atom, string, punctuation, eof }, text: []const u8 };
 const Value = struct { kind: enum { atom, string, external, internal, other }, text: []const u8 = "" };
 const Resource = struct { path: []const u8, kind: []const u8, uid: ?[]const u8 };
+
+const Slot = usize;
+
+const Frame = union(enum) {
+    group: Group,
+    identifier: Identifier,
+    prefix: Slot,
+
+    const Group = struct {
+        closing: []const u8,
+        on_close: OnClose,
+        base: usize,
+    };
+
+    const Identifier = struct {
+        value: Slot,
+        result: Slot,
+        external: bool,
+    };
+
+    const OnClose = union(enum) {
+        discard: Slot,
+        typed_atom: struct { token: Token, slot: Slot },
+    };
+};
+
 pub const Node = struct {
     name: ?[]const u8 = null,
     parent: ?[]const u8 = null,
@@ -151,63 +177,147 @@ const Reader = struct {
     }
 
     fn value(self: *Reader) ParseError!Value {
-        return self.valueDepth(0);
-    }
-
-    fn valueDepth(self: *Reader, depth: usize) ParseError!Value {
-        if (depth >= 64) return error.InvalidScene;
-        const token = try self.next();
-        if (token.kind == .string) {
-            const decoded = decodeString(self.allocator, token.text[1 .. token.text.len - 1]) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .kind = .other },
-            };
-            return .{ .kind = .string, .text = decoded };
-        }
-        if (token.kind == .punctuation) {
-            if (std.mem.eql(u8, token.text, "&") or std.mem.eql(u8, token.text, "^")) {
-                _ = try self.valueDepth(depth + 1);
-                return .{ .kind = .other };
-            }
-            if (std.mem.eql(u8, token.text, "[") or std.mem.eql(u8, token.text, "{")) {
-                try self.skipGroup(if (token.text[0] == '[') "]" else "}", depth + 1);
-                return .{ .kind = .other };
-            }
-            return error.InvalidScene;
-        }
-        if (token.kind != .atom) return error.InvalidScene;
-        var following = try self.peek();
-        if ((std.mem.eql(u8, token.text, "Array") or std.mem.eql(u8, token.text, "Dictionary")) and following.kind == .punctuation and std.mem.eql(u8, following.text, "[")) {
-            _ = try self.next();
-            try self.skipGroup("]", depth + 1);
-            following = try self.peek();
-        }
-        if (following.kind != .punctuation or !std.mem.eql(u8, following.text, "(")) return .{ .kind = .atom, .text = token.text };
-        _ = try self.next();
-        if (std.mem.eql(u8, token.text, "ExtResource") or std.mem.eql(u8, token.text, "SubResource")) {
-            const identifier = try self.valueDepth(depth + 1);
-            if (identifier.kind != .string and identifier.kind != .atom) return error.InvalidScene;
-            try self.expect(")");
-            return .{ .kind = if (std.mem.eql(u8, token.text, "ExtResource")) .external else .internal, .text = identifier.text };
-        }
-        try self.skipGroup(")", depth + 1);
-        return .{ .kind = .other };
-    }
-
-    fn skipGroup(self: *Reader, closing: []const u8, depth: usize) ParseError!void {
-        if (depth >= 64) return error.InvalidScene;
+        var values: std.ArrayList(Value) = .empty;
+        defer values.deinit(self.allocator);
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        try values.append(self.allocator, .{ .kind = .other });
+        var target: Slot = 0;
         while (true) {
-            const entry = try self.peek();
-            if (entry.kind == .eof) return error.InvalidScene;
-            if (entry.kind == .punctuation and std.mem.eql(u8, entry.text, closing)) {
-                _ = try self.next();
-                return;
+            if (frames.items.len > 0 and std.meta.activeTag(frames.items[frames.items.len - 1]) == .group) {
+                const group = frames.items[frames.items.len - 1].group;
+                const entry = try self.peek();
+                if (entry.kind == .eof) return error.InvalidScene;
+                if (entry.kind == .punctuation and std.mem.eql(u8, entry.text, group.closing)) {
+                    _ = try self.next();
+                    _ = frames.pop();
+                    values.shrinkRetainingCapacity(group.base);
+                    if (try self.closeGroup(group.on_close, &values, &frames, &target)) return values.items[0];
+                    continue;
+                }
+                if (entry.kind == .punctuation and (std.mem.eql(u8, entry.text, ",") or std.mem.eql(u8, entry.text, ":"))) {
+                    _ = try self.next();
+                    continue;
+                }
+                try values.append(self.allocator, .{ .kind = .other });
+                target = values.items.len - 1;
             }
-            if (entry.kind == .punctuation and (std.mem.eql(u8, entry.text, ",") or std.mem.eql(u8, entry.text, ":"))) {
-                _ = try self.next();
+            const token = try self.next();
+            if (token.kind == .string) {
+                const decoded = decodeString(self.allocator, token.text[1 .. token.text.len - 1]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                values.items[target] = if (decoded) |text| .{ .kind = .string, .text = text } else .{ .kind = .other };
+                if (try self.finish(&values, &frames)) return values.items[0];
                 continue;
             }
-            _ = try self.valueDepth(depth + 1);
+            if (token.kind == .punctuation) {
+                if (std.mem.eql(u8, token.text, "&") or std.mem.eql(u8, token.text, "^")) {
+                    try frames.append(self.allocator, .{ .prefix = target });
+                    try values.append(self.allocator, .{ .kind = .other });
+                    target = values.items.len - 1;
+                    continue;
+                }
+                if (std.mem.eql(u8, token.text, "[") or std.mem.eql(u8, token.text, "{")) {
+                    try frames.append(self.allocator, .{ .group = .{
+                        .closing = if (token.text[0] == '[') "]" else "}",
+                        .on_close = .{ .discard = target },
+                        .base = values.items.len,
+                    } });
+                    continue;
+                }
+                return error.InvalidScene;
+            }
+            if (token.kind != .atom) return error.InvalidScene;
+            const following = try self.peek();
+            if ((std.mem.eql(u8, token.text, "Array") or std.mem.eql(u8, token.text, "Dictionary")) and following.kind == .punctuation and std.mem.eql(u8, following.text, "[")) {
+                _ = try self.next();
+                try frames.append(self.allocator, .{ .group = .{
+                    .closing = "]",
+                    .on_close = .{ .typed_atom = .{ .token = token, .slot = target } },
+                    .base = values.items.len,
+                } });
+                continue;
+            }
+            if (following.kind == .punctuation and std.mem.eql(u8, following.text, "(")) {
+                _ = try self.next();
+                if (std.mem.eql(u8, token.text, "ExtResource") or std.mem.eql(u8, token.text, "SubResource")) {
+                    try values.append(self.allocator, .{ .kind = .other });
+                    const value_slot = values.items.len - 1;
+                    try frames.append(self.allocator, .{ .identifier = .{
+                        .value = value_slot,
+                        .result = target,
+                        .external = std.mem.eql(u8, token.text, "ExtResource"),
+                    } });
+                    target = value_slot;
+                    continue;
+                }
+                try frames.append(self.allocator, .{ .group = .{
+                    .closing = ")",
+                    .on_close = .{ .discard = target },
+                    .base = values.items.len,
+                } });
+                continue;
+            }
+            values.items[target] = .{ .kind = .atom, .text = token.text };
+            if (try self.finish(&values, &frames)) return values.items[0];
+        }
+    }
+
+    fn finish(self: *Reader, values: *std.ArrayList(Value), frames: *std.ArrayList(Frame)) ParseError!bool {
+        while (frames.pop()) |frame| {
+            switch (frame) {
+                .prefix => |result| values.items[result] = .{ .kind = .other },
+                .identifier => |identifier| {
+                    const id = values.items[identifier.value];
+                    if (id.kind != .string and id.kind != .atom) return error.InvalidScene;
+                    try self.expect(")");
+                    values.items[identifier.result] = .{
+                        .kind = if (identifier.external) .external else .internal,
+                        .text = id.text,
+                    };
+                },
+                .group => {
+                    try frames.append(self.allocator, frame);
+                    return false;
+                },
+            }
+        }
+        return true;
+    }
+
+    fn closeGroup(self: *Reader, on_close: Frame.OnClose, values: *std.ArrayList(Value), frames: *std.ArrayList(Frame), target: *Slot) ParseError!bool {
+        switch (on_close) {
+            .discard => |slot| {
+                values.items[slot] = .{ .kind = .other };
+                return self.finish(values, frames);
+            },
+            .typed_atom => |typed| {
+                const following = try self.peek();
+                if (following.kind == .punctuation and std.mem.eql(u8, following.text, "(")) {
+                    _ = try self.next();
+                    if (std.mem.eql(u8, typed.token.text, "ExtResource") or std.mem.eql(u8, typed.token.text, "SubResource")) {
+                        try values.append(self.allocator, .{ .kind = .other });
+                        const value_slot = values.items.len - 1;
+                        try frames.append(self.allocator, .{ .identifier = .{
+                            .value = value_slot,
+                            .result = typed.slot,
+                            .external = std.mem.eql(u8, typed.token.text, "ExtResource"),
+                        } });
+                        target.* = value_slot;
+                        return false;
+                    }
+                    try frames.append(self.allocator, .{ .group = .{
+                        .closing = ")",
+                        .on_close = .{ .discard = typed.slot },
+                        .base = values.items.len,
+                    } });
+                    return false;
+                }
+                values.items[typed.slot] = .{ .kind = .atom, .text = typed.token.text };
+                return self.finish(values, frames);
+            },
         }
     }
 };
@@ -569,4 +679,29 @@ test "scene metadata retains more than 8192 child nodes" {
     defer scene.deinit();
     try std.testing.expectEqual(@as(usize, 8193), scene.nodes.len);
     try std.testing.expectEqualStrings("Node8192", scene.nodes[8192].name.?);
+}
+
+test "scene metadata parses deeply nested container values without a fixed depth limit" {
+    const depth = 4096;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://deep.gd\" id=\"1\"]\n" ++
+        "[node name=\"Root\" type=\"Node\"]\nmetadata/deep = ");
+    for (0..depth) |_| try source.append(std.testing.allocator, '[');
+    try source.appendSlice(std.testing.allocator, "ExtResource(\"1\")");
+    for (0..depth) |_| try source.append(std.testing.allocator, ']');
+    try source.appendSlice(std.testing.allocator, "\nmetadata/mixed = Array[Dictionary]({");
+    for (0..depth) |_| try source.appendSlice(std.testing.allocator, "&[");
+    try source.appendSlice(std.testing.allocator, "1");
+    for (0..depth) |_| try source.appendSlice(std.testing.allocator, "]");
+    try source.appendSlice(std.testing.allocator, "})\nscript = ExtResource(\"1\")\n");
+    var scene = try Metadata.create(std.testing.allocator, source.items);
+    defer scene.deinit();
+    try std.testing.expectEqualStrings("res://deep.gd", scene.root.script.?);
+}
+
+test "scene metadata rejects malformed nested values" {
+    try std.testing.expectError(error.InvalidScene, Metadata.create(std.testing.allocator, "[gd_scene format=3]\n[node name=\"Root\" type=\"Node\"]\nmetadata/deep = [[[\n"));
+    try std.testing.expectError(error.InvalidScene, Metadata.create(std.testing.allocator, "[gd_scene format=3]\n[node name=\"Root\" type=\"Node\"]\nmetadata/deep = ExtResource([1])\n"));
+    try std.testing.expectError(error.InvalidScene, Metadata.create(std.testing.allocator, "[gd_scene format=3]\n[node name=\"Root\" type=\"Node\"]\nmetadata/deep = Array[String](\n"));
 }
