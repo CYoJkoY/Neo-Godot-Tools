@@ -4292,6 +4292,13 @@ test "match suites follow only provable branches" {
             .{ "match value:\n\t\t[_, other]:\n\t\t\tadd_child(child)\n", "Node" },
             // A later wildcard is not trusted while an earlier pattern may match.
             .{ "match value:\n\t\t1:\n\t\t\tpass\n\t\t_:\n\t\t\tadd_child(child)\n", "Node" },
+            // An inline branch suite runs under the same branch rules.
+            .{ "match value:\n\t\t_: add_child(child)\n", "Label" },
+            .{ "match value:\n\t\t_ when true: add_child(child)\n", "Label" },
+            .{ "match value:\n\t\t_ when flag: add_child(child)\n", "Node" },
+            .{ "match value:\n\t\t1: add_child(child)\n", "Node" },
+            // A dead inline branch is skipped, so a later wildcard still runs.
+            .{ "match value:\n\t\t_: pass\n\t\t1: add_child(child)\n", "Node" },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(value, flag):\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
@@ -4305,7 +4312,7 @@ test "match suites follow only provable branches" {
         // the attachment made inside that pattern is followed.
         const inside = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(value, flag):\n" ++
             "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n" ++
-            "\tmatch value:\n\t\t_: when flag:\n\t\t\tadd_child(child)\n\t\t\t$Maybe.");
+            "\tmatch value:\n\t\t_ when flag:\n\t\t\tadd_child(child)\n\t\t\t$Maybe.");
         try store.put(store.revision + 1, root ++ "/caller.gd", inside);
         const context = try store.nativeContext(root ++ "/caller.gd", inside.len, catalog.value);
         try std.testing.expect(context.member);

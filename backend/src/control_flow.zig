@@ -107,22 +107,37 @@ const Walker = struct {
         return .{ .falls_through = false, .always_returns = true };
     }
 
-    fn patternWildcard(self: *const Walker, header: Statement) ?bool {
-        if (!header.colon or header.end <= header.start + 1) return null;
+    /// End of the pattern part of a match branch header, excluding the colon.
+    /// A block suite ends the line with its colon; an inline suite
+    /// (`_: return Node.new()`) has the colon at the first top-level separator,
+    /// so dictionary and slice colons inside brackets are not mistaken for it.
+    fn patternLimit(self: *const Walker, header: Statement) ?usize {
+        if (header.colon) return header.end - 1;
+        var nesting: usize = 0;
+        for (header.start..header.end) |index| {
+            if (self.is(index, "(") or self.is(index, "[") or self.is(index, "{")) nesting += 1;
+            if (self.is(index, ")") or self.is(index, "]") or self.is(index, "}")) nesting -= 1;
+            if (nesting == 0 and self.is(index, ":") and index + 1 < header.end) return index;
+        }
+        return null;
+    }
+
+    fn patternWildcard(self: *const Walker, header: Statement, limit: usize) ?bool {
+        if (limit <= header.start) return null;
         var nesting: usize = 0;
         var start = header.start;
         var wildcard = false;
-        for (header.start..header.end - 1) |index| {
+        for (header.start..limit) |index| {
             if (self.is(index, "var")) return null;
             if (self.is(index, "(") or self.is(index, "[") or self.is(index, "{")) nesting += 1;
             if (self.is(index, ")") or self.is(index, "]") or self.is(index, "}")) nesting -= 1;
             if (nesting != 0) continue;
-            if (self.is(index, "when")) return if (self.input.generation == .godot4 and index + 1 < header.end - 1) false else null;
+            if (self.is(index, "when")) return if (self.input.generation == .godot4 and index + 1 < limit) false else null;
             if (!self.is(index, ",")) continue;
             wildcard = wildcard or (index == start + 1 and self.is(start, "_"));
             start = index + 1;
         }
-        return wildcard or (header.end == start + 2 and self.is(start, "_"));
+        return wildcard or (limit == start + 1 and self.is(start, "_"));
     }
 
     const Context = struct { indent: usize, loop_depth: usize = 0, in_match: bool = false };
@@ -195,13 +210,8 @@ const Walker = struct {
                         self.analysis.complete = false;
                         break;
                     };
-                    const wildcard = self.patternWildcard(pattern) orelse {
-                        self.analysis.complete = false;
-                        break;
-                    };
-                    parent.exhaustive = parent.exhaustive or wildcard;
-                    try frames.append(self.allocator, .{ .context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth, .in_match = true }, .awaiting = parent.branch_indent });
-                    return null;
+                    if (try self.matchBranch(pattern, parent, frames)) return null;
+                    if (!self.analysis.complete) break;
                 }
                 parent.flow = if (self.analysis.complete)
                     .{ .falls_through = !parent.exhaustive or parent.any_fallthrough, .always_returns = parent.exhaustive and parent.all_return }
@@ -211,6 +221,41 @@ const Walker = struct {
             },
         }
         return null;
+    }
+
+    /// Folds one match branch into the chain state. A block suite pushes a
+    /// frame and suspends the walk (returns true); an inline suite
+    /// (`_: return Node.new()`) is analyzed in place and the chain continues.
+    fn matchBranch(self: *Walker, pattern: Statement, parent: *Frame, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!bool {
+        const limit = self.patternLimit(pattern) orelse {
+            self.analysis.complete = false;
+            return false;
+        };
+        const wildcard = self.patternWildcard(pattern, limit) orelse {
+            self.analysis.complete = false;
+            return false;
+        };
+        parent.exhaustive = parent.exhaustive or wildcard;
+        if (limit + 1 == pattern.end) {
+            const indent = parent.branch_indent;
+            const loop_depth = parent.context.loop_depth;
+            try frames.append(self.allocator, .{ .context = .{ .indent = indent, .loop_depth = loop_depth, .in_match = true }, .awaiting = indent });
+            return true;
+        }
+        const flow = try self.inlineBranch(pattern, limit + 1);
+        parent.all_return = parent.all_return and flow.always_returns;
+        parent.any_fallthrough = parent.any_fallthrough or flow.falls_through;
+        return false;
+    }
+
+    /// Flow of the single statement after an inline match suite's colon.
+    /// Anything that opens a further suite stays unresolved: its nested
+    /// suite needs the same indent tracking as a block branch.
+    fn inlineBranch(self: *Walker, pattern: Statement, start: usize) std.mem.Allocator.Error!Flow {
+        if (self.is(start, "return")) return self.recordReturn(.{ .start = start, .end = pattern.end, .colon = false, .nested_function = false });
+        if (self.is(start, "pass")) return .{};
+        self.analysis.complete = false;
+        return .{};
     }
 
     fn visit(self: *Walker, header: Statement, frame: *Frame, frames: *std.ArrayList(Frame)) std.mem.Allocator.Error!Flow {
@@ -237,17 +282,27 @@ const Walker = struct {
             frame.all_return = true;
             frame.any_fallthrough = false;
             frame.exhaustive = false;
-            const pattern = try self.statement() orelse {
+            var pattern = try self.statement() orelse {
                 self.analysis.complete = false;
                 return .{};
             };
-            const wildcard = self.patternWildcard(pattern) orelse {
-                self.analysis.complete = false;
-                return .{};
-            };
-            frame.exhaustive = wildcard;
-            try frames.append(self.allocator, .{ .context = .{ .indent = frame.branch_indent, .loop_depth = frame.context.loop_depth, .in_match = true }, .awaiting = frame.branch_indent });
-            return .{};
+            // Inline branches do not push a frame, so the next pattern line is
+            // consumed here; a block branch suspends the walk in `pop`.
+            while (true) {
+                if (try self.matchBranch(pattern, frame, frames)) return .{};
+                if (!self.analysis.complete) return .{};
+                if (!self.available() or self.input.tokens[self.index].indent != frame.branch_indent) break;
+                pattern = try self.statement() orelse {
+                    self.analysis.complete = false;
+                    return .{};
+                };
+            }
+            const flow: Flow = if (self.analysis.complete)
+                .{ .falls_through = !frame.exhaustive or frame.any_fallthrough, .always_returns = frame.exhaustive and frame.all_return }
+            else
+                .{};
+            frame.chain = .none;
+            return flow;
         }
         if (self.is(header.start, "break") or self.is(header.start, "continue")) {
             if (frame.context.in_match and self.input.generation == .godot3 and self.is(header.start, "continue")) self.analysis.complete = false;
@@ -385,12 +440,29 @@ test "match return coverage requires an unguarded top-level wildcard and all bra
 
 test "match flow rejects malformed branches and keeps loop continue distinct" {
     try check("match value:\n    _:\n    return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
-    try check("match value:\n    _: return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
+    try check("match value:\n    _: return Node.new()\n", .{ .count = 1, .always_returns = true });
     try check("match value:\n    _ when:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("for value in values:\n    match value:\n        1:\n            continue\n        _:\n            return Node.new()\nreturn Node.new()\n", .{ .count = 2, .always_returns = true });
     try check("match value:\n    _ when flag:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false, .generation = .godot3 });
     try check("match value:\n    1:\n        if flag:\n            continue\n    _:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false, .generation = .godot3 });
     try check("match value:\n    _:\n        for item in items:\n            continue\n        return Node.new()\n", .{ .count = 1, .always_returns = true, .generation = .godot3 });
+}
+
+test "inline match branches contribute their single statement" {
+    // A wildcard inline branch is exhaustive, so its return always runs.
+    try check("match value:\n    _: return Node.new()\n", .{ .count = 1, .always_returns = true });
+    // A non-wildcard pattern may not match.
+    try check("match value:\n    1: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    // A guarded wildcard is not exhaustive for Godot 4.
+    try check("match value:\n    _ when flag: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    // An inline branch that falls through keeps the match incomplete.
+    try check("match value:\n    1: pass\n    _: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    // Inline branches and block branches can be mixed.
+    try check("match value:\n    1: return Node.new()\n    _:\n        return Node.new()\n", .{ .count = 2, .always_returns = true });
+    // A dictionary pattern's colon is not the suite separator.
+    try check("match value:\n    {_a: 1}: return Node.new()\n", .{ .count = 1, .always_returns = false });
+    // An inline branch that opens its own suite stays unresolved.
+    try check("match value:\n    _: if flag: return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
 }
 
 test "return flow analyzes deeply nested suites and grows return accumulation" {
