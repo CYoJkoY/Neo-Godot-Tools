@@ -1791,7 +1791,7 @@ pub const Store = struct {
                 if (sign.? and value == std.math.minInt(i64)) return null;
                 return .{ .integer = if (sign.?) -value else value };
             }
-            const value = container_literal.floatLiteral(spelling, self.godot3) orelse return null;
+            const value = container_literal.floatLiteral(self.allocator, spelling, self.godot3) orelse return null;
             if (sign == null) return .{ .float = value };
             return .{ .float = if (sign.?) -value else value };
         }
