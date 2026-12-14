@@ -3499,9 +3499,9 @@ test "constant bitwise container keys preserve cross file ownership and reject d
         try store.put(1, result_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
         const factory = std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nconst Local = preload(\"res://result.gd\")\nvar nodes := {3 & 1: Local.new()}\n");
         try store.put(2, factory_uri, factory);
-        const source = std.unicode.utf8ToUtf16LeStringLiteral("func run(typed: Factory):\n\ttyped.nodes[~(-2)].health\n\ttyped.nodes[3 ^ 2].health\n\ttyped.nodes[0 | 1].health\n\ttyped.nodes[(-9223372036854775807 - 1) / -1].health\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("func run(typed: Factory):\n\ttyped.nodes[~(-2)].health\n\ttyped.nodes[3 ^ 2].health\n\ttyped.nodes[0 | 1].health\n\ttyped.nodes[1 << 0].health\n\ttyped.nodes[2 >> 1].health\n\ttyped.nodes[1 << 64].health\n\ttyped.nodes[-1 << 1].health\n\ttyped.nodes[(-9223372036854775807 - 1) / -1].health\n");
         try store.put(3, caller_uri, source);
-        inline for (.{ "typed.nodes[~(-2)].health", "typed.nodes[3 ^ 2].health", "typed.nodes[0 | 1].health" }) |expression| {
+        inline for (.{ "typed.nodes[~(-2)].health", "typed.nodes[3 ^ 2].health", "typed.nodes[0 | 1].health", "typed.nodes[1 << 0].health", "typed.nodes[2 >> 1].health" }) |expression| {
             const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
             const offset = std.mem.indexOf(u16, source, units).? + units.len;
             const definition = try store.query(3, caller_uri, offset, true, true);
@@ -3511,7 +3511,14 @@ test "constant bitwise container keys preserve cross file ownership and reject d
             try std.testing.expectEqual(@as(usize, 1), completions.len);
             try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("health"), completions[0].name);
         }
-        const overflow_offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).? + "health".len;
+        // A Variant shift is only defined for a non-negative value and a count
+        // below 64, so out-of-range shift keys stay unproven.
+        inline for (.{ "typed.nodes[1 << 64].health", "typed.nodes[-1 << 1].health" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            try std.testing.expect(!(try store.query(3, caller_uri, offset, true, true)).resolved);
+        }
+        const overflow_offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("(-9223372036854775807 - 1) / -1].health")).? + "(-9223372036854775807 - 1) / -1].health".len;
         try std.testing.expect(!(try store.query(3, caller_uri, overflow_offset, true, true)).resolved);
         const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("health")).? + "health".len;
         try store.put(4, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nvar nodes := {3 & 1: Node.new()}\n"));

@@ -52,6 +52,18 @@ pub const Query = struct {
         if (std.mem.eql(u16, operator, &.{'&'})) return .{ .integer = left.integer & right.integer };
         if (std.mem.eql(u16, operator, &.{'|'})) return .{ .integer = left.integer | right.integer };
         if (std.mem.eql(u16, operator, &.{'^'})) return .{ .integer = left.integer ^ right.integer };
+        // Variant integer shifts are only defined for a non-negative value and
+        // a shift count below the i64 width. Godot 4 additionally rejects a
+        // negative left operand in debug builds (release is undefined), so a
+        // negative value stays unproven instead of being folded.
+        if (std.mem.eql(u16, operator, &.{ '<', '<' }) or std.mem.eql(u16, operator, &.{ '>', '>' })) {
+            if (left.integer < 0 or right.integer < 0 or right.integer >= 64) return null;
+            const shift: u6 = @intCast(right.integer);
+            // Shift the unsigned bit pattern: Zig checks signed shifts for
+            // overflow, while Godot's Variant shift truncates.
+            const bits: u64 = @bitCast(left.integer);
+            return .{ .integer = @bitCast(if (std.mem.eql(u16, operator, &.{ '<', '<' })) bits << shift else bits >> shift) };
+        }
         if (right.integer == 0) return null;
         if (left.integer == std.math.minInt(i64) and right.integer == -1) return null;
         if (std.mem.eql(u16, operator, &.{'/'})) return .{ .integer = @divTrunc(left.integer, right.integer) };
@@ -566,5 +578,21 @@ test "constant bitwise keys select exact array and dictionary elements" {
         try expectSelectionFor("{1: 10, 3 & 1: 20}[1]", null, godot3);
         try expectSelectionFor("[10][true & 1]", null, godot3);
         try expectSelectionFor("[10][~false]", null, godot3);
+    }
+}
+
+test "constant shift keys fold only in the Variant range" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("[10, 20][1 << 0]", "20", godot3);
+        try expectSelectionFor("[10, 20][2 >> 1]", "20", godot3);
+        try expectSelectionFor("[10, 20][(1 << 1) >> 1]", "20", godot3);
+        try expectSelectionFor("{3 << 2: 10}[12]", "10", godot3);
+        // Variant shifts reject a negative operand, a negative count and a
+        // count of 64 or more, so those keys stay unproven.
+        try expectSelectionFor("[10, 20][-1 << 1]", null, godot3);
+        try expectSelectionFor("[10, 20][1 << -1]", null, godot3);
+        try expectSelectionFor("[10, 20][1 << 64]", null, godot3);
+        try expectSelectionFor("[10, 20][1 >> 64]", null, godot3);
+        try expectSelectionFor("[10, 20][1 << 0x40]", null, godot3);
     }
 }
