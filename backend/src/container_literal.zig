@@ -413,6 +413,25 @@ pub fn integerLiteral(value: []const u16, godot3: bool) ?i64 {
     return integer(value, godot3);
 }
 
+/// Value of a float literal, or null for an integer, a malformed token or a
+/// value that is not finite. The engine parses the spelling with `strtod`
+/// (Godot 3 skips `_` first), so the token is validated here and then handed
+/// to the standard library's parser.
+pub fn floatLiteral(value: []const u16, godot3: bool) ?f64 {
+    if (numberKind(value, godot3) != .float) return null;
+    var cleaned: [128]u8 = undefined;
+    var length: usize = 0;
+    for (value) |unit| {
+        if (unit == '_') continue;
+        // A validated number literal is ASCII.
+        if (unit > 0x7f or length == cleaned.len) return null;
+        cleaned[length] = @intCast(unit);
+        length += 1;
+    }
+    const parsed = std.fmt.parseFloat(f64, cleaned[0..length]) catch return null;
+    return if (std.math.isFinite(parsed)) parsed else null;
+}
+
 fn equal(left: Key, right: Key) bool {
     if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
     return switch (left) {

@@ -1314,10 +1314,13 @@ not a path. An argument formed by adding plain string literals and
 `const NAME = <string expression>` constants is folded to its static path, and `%` formatting folds
 when its base and every argument are provable (`"Panel/%s" % NAME`, one array element per placeholder,
 `%%` for a literal percent), with `+` binding looser than `%`. Supported directives are `%s` (string
-or integer in decimal), `%d`, `%o`, `%x` and `%X` (integer in decimal, octal or hexadecimal). Integer
-arguments may be optionally signed literals or visible, unchanged class/function-body integer
-constants initialized by one integer literal; their spelling follows the selected Godot generation's
-integer literal syntax. Flags, width, precision, unsupported directives, mismatched argument counts and
+or integer in decimal), `%c` (a character), `%d`, `%o`, `%x`, `%X` (integer in decimal, octal or
+hexadecimal), `%f` (a float, only when its requested precision is exactly representable) and, on
+Godot 4, `%u` (unsigned decimal). Flags (`-`, `+`, `0`, and `u` on Godot 4), field width and precision
+are applied with the engine's `String::sprintf` rules; integer arguments may be optionally signed
+literals or visible, unchanged class/function-body constants initialized by one integer literal, and
+float arguments may be literals. Their spelling follows the selected Godot generation's literal
+syntax. `%v`, a dynamic width/precision (`*`), unsupported directives, mismatched argument counts and
 unprovable arguments stay unproven. A class constant, or a
 function-local constant declared at the function body indent before the use, is followed when it is in
 the same file and is never reassigned. A function-local `var` holding the same provable string is
@@ -1456,10 +1459,11 @@ internal mode>])` attach the same way, including through a literal parent such a
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
 element of an array literal per placeholder), `%%` is a literal percent, and `+` binds looser than `%`
 (`"Panel/" + "%s" % NAME`). Supported directives are `%s` (string or integer in decimal), `%d`, `%o`,
-`%x` and `%X` (integer in decimal, octal or hexadecimal); numeric arguments may be signed or unsigned
-integer literals or visible, unchanged constants initialized by one integer literal accepted by the
-selected generation. Flags, width, precision, other directives, argument count mismatches and
-unprovable arguments keep the path unproven instead of guessing. A class constant, or a
+`%x`, `%X`, `%c` and `%f` (float only at an exactly representable precision), plus `%u` on Godot 4;
+numeric arguments may be signed or unsigned integer literals, float literals, or visible, unchanged
+constants initialized by one integer literal accepted by the selected generation. Flags, width and
+precision follow the engine's `String::sprintf`; `%v`, a `*` width/precision, other directives,
+argument count mismatches and unprovable arguments keep the path unproven instead of guessing. A class constant, or a
 function-local constant declared before the use whose enclosing suite is still open, is followed when
 it is in the same file and is never reassigned. A typed constant and Godot 4's `:=` inferred constant
 fold like an untyped one, and a fully parenthesized expression folds like its content. A constant from

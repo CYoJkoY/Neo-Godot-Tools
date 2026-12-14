@@ -684,12 +684,17 @@ const Walk = struct {
             start += 1;
         }
         if (end == start + 1 and input.tokens[start].kind == .number) {
-            const value = container_literal.integerLiteral(input.text(start), input.files.godot3) orelse return null;
-            if (sign == null) return .{ .integer = value };
-            if (value == 0) return .{ .integer = 0 };
-            // A signed literal must not wrap around i64.
-            if (sign.? and value == std.math.minInt(i64)) return null;
-            return .{ .integer = if (sign.?) -value else value };
+            const spelling = input.text(start);
+            if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| {
+                if (sign == null) return .{ .integer = value };
+                if (value == 0) return .{ .integer = 0 };
+                // A signed literal must not wrap around i64.
+                if (sign.? and value == std.math.minInt(i64)) return null;
+                return .{ .integer = if (sign.?) -value else value };
+            }
+            const value = container_literal.floatLiteral(spelling, input.files.godot3) orelse return null;
+            if (sign == null) return .{ .float = value };
+            return .{ .float = if (sign.?) -value else value };
         }
         if (sign != null) return null;
         if (end == begin + 1) {
@@ -741,7 +746,7 @@ const Walk = struct {
         defer {
             for (arguments.items) |argument| switch (argument) {
                 .string => |value| self.allocator.free(value),
-                .integer => {},
+                .integer, .float => {},
             };
             arguments.deinit(self.allocator);
         }
@@ -759,7 +764,7 @@ const Walk = struct {
             const value = (try self.formatArgument(begin, end, depth + 1)) orelse return null;
             try arguments.append(self.allocator, value);
         }
-        return format_expression.format(self.allocator, base, arguments.items);
+        return format_expression.format(self.allocator, base, arguments.items, input.files.godot3);
     }
 
     /// Returns the node path of a `$Path` / `%Unique` / `get_node("Path")`
