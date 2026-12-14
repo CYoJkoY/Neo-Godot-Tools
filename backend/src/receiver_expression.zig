@@ -302,18 +302,21 @@ const Parser = struct {
     const Expression = struct { node: usize, next: usize };
     const Context = struct { start: usize, end: usize, precedence: u8 = 0 };
     const Operator = struct { text: []const u8, precedence: u8 };
+    /// Precedence of `in` in the operator table below. Godot 4's content-test
+    /// `not in` shares it (`PREC_CONTENT_TEST`).
+    const membership_precedence = 8;
     const operators = [_]Operator{
-        .{ .text = "or", .precedence = 5 },  .{ .text = "||", .precedence = 5 },
-        .{ .text = "and", .precedence = 6 }, .{ .text = "&&", .precedence = 6 },
-        .{ .text = "in", .precedence = 8 },  .{ .text = "==", .precedence = 9 },
-        .{ .text = "!=", .precedence = 9 },  .{ .text = "<", .precedence = 9 },
-        .{ .text = "<=", .precedence = 9 },  .{ .text = ">", .precedence = 9 },
-        .{ .text = ">=", .precedence = 9 },  .{ .text = "|", .precedence = 10 },
-        .{ .text = "^", .precedence = 11 },  .{ .text = "&", .precedence = 12 },
-        .{ .text = "<<", .precedence = 13 }, .{ .text = ">>", .precedence = 13 },
-        .{ .text = "+", .precedence = 14 },  .{ .text = "-", .precedence = 14 },
-        .{ .text = "*", .precedence = 15 },  .{ .text = "/", .precedence = 15 },
-        .{ .text = "%", .precedence = 15 },  .{ .text = "**", .precedence = 18 },
+        .{ .text = "or", .precedence = 5 },                     .{ .text = "||", .precedence = 5 },
+        .{ .text = "and", .precedence = 6 },                    .{ .text = "&&", .precedence = 6 },
+        .{ .text = "in", .precedence = membership_precedence }, .{ .text = "==", .precedence = 9 },
+        .{ .text = "!=", .precedence = 9 },                     .{ .text = "<", .precedence = 9 },
+        .{ .text = "<=", .precedence = 9 },                     .{ .text = ">", .precedence = 9 },
+        .{ .text = ">=", .precedence = 9 },                     .{ .text = "|", .precedence = 10 },
+        .{ .text = "^", .precedence = 11 },                     .{ .text = "&", .precedence = 12 },
+        .{ .text = "<<", .precedence = 13 },                    .{ .text = ">>", .precedence = 13 },
+        .{ .text = "+", .precedence = 14 },                     .{ .text = "-", .precedence = 14 },
+        .{ .text = "*", .precedence = 15 },                     .{ .text = "/", .precedence = 15 },
+        .{ .text = "%", .precedence = 15 },                     .{ .text = "**", .precedence = 18 },
         .{ .text = "is", .precedence = 19 },
     };
 
@@ -374,6 +377,10 @@ const Parser = struct {
         stage: enum { start, operand, after_ternary_condition, after_ternary_right, after_cast } = .start,
         left: Expression = .{ .node = 0, .next = 0 },
         operator: usize = 0,
+        /// Godot 4 parses `x not in y` as `not (x in y)`. The `not` token is
+        /// kept here so the membership binary can be wrapped once its right
+        /// operand is complete. Godot 3 rejects the form while parsing.
+        negation: ?usize = null,
         unary: bool = false,
         condition: usize = 0,
         operand_end: usize = 0,
@@ -470,7 +477,13 @@ const Parser = struct {
                     frame.left = .{ .node = node, .next = operand.next };
                     frame.started = true;
                 } else if (frame.started) {
-                    const node = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = operand.next, .value = .{ .binary = .{ .operator = frame.operator, .left = frame.left.node, .right = operand.node } } });
+                    const binary = try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = operand.next, .value = .{ .binary = .{ .operator = frame.operator, .left = frame.left.node, .right = operand.node } } });
+                    // `not in` spans the whole content test, starting at the left operand
+                    // (Godot resets the operator's extents to the previous operand).
+                    const node = if (frame.negation) |negation|
+                        try self.tree.append(self.allocator, .{ .start = self.tree.nodes.items[frame.left.node].start, .end = operand.next, .value = .{ .unary = .{ .operator = negation, .operand = binary } } })
+                    else
+                        binary;
                     frame.left = .{ .node = node, .next = operand.next };
                 } else {
                     frame.left = operand;
@@ -541,9 +554,23 @@ const Parser = struct {
             frame.stage = .after_cast;
             return null;
         }
+        // Godot 4 binds binary `not in` at the same precedence as `in` and
+        // builds `not (x in y)`. Its parser only reduces the `not` token as an
+        // infix operator when the surrounding precedence allows `in`, so the
+        // same guard applies here. Godot 3 rejects the form while parsing.
+        const membership = if (self.is(index, "not")) self.skip(index + 1, context.end) else index;
+        if (membership != index and context.precedence <= membership_precedence and membership < context.end and self.is(membership, "in")) {
+            frame.operator = membership;
+            frame.negation = index;
+            frame.unary = false;
+            frame.stage = .operand;
+            try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = membership + 1, .end = context.end, .precedence = 9 } } });
+            return null;
+        }
         const priority = self.precedence(index) orelse return .{ .expression = frame.left };
         if (priority < context.precedence) return .{ .expression = frame.left };
         frame.operator = index;
+        frame.negation = null;
         frame.unary = false;
         frame.stage = .operand;
         try frames.append(self.allocator, .{ .operation = .{ .context = .{ .start = index + 1, .end = context.end, .precedence = priority + 1 } } });
@@ -882,6 +909,44 @@ test "expression trees support conditional chains casts and grouped postfix rece
         defer allocator.free(tokens);
         try std.testing.expect(try initializer(allocator, source, tokens, 0) == null);
     }
+}
+
+test "content test parses not in as a negated membership binary at in's precedence" {
+    const allocator = std.testing.allocator;
+    // `x not in y` becomes `not (x in y)`; the `not` token wraps the `in` binary.
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("value not in items\n");
+    const tokens = try lexer.lex(allocator, source);
+    defer allocator.free(tokens);
+    var tree = try initializer(allocator, source, tokens, 0) orelse return error.TestUnexpectedResult;
+    defer tree.deinit();
+    const root = tree.nodes.items[tree.root].value;
+    try std.testing.expectEqual(@as(usize, 1), root.unary.operator);
+    const membership = tree.nodes.items[root.unary.operand].value.binary;
+    try std.testing.expectEqual(@as(usize, 2), membership.operator);
+
+    // `in` and `not in` share one precedence level and are left associative, so
+    // `1 + 2 not in [3]` groups the sum before the content test.
+    const sum_source = std.unicode.utf8ToUtf16LeStringLiteral("1 + 2 not in [3]\n");
+    const sum_tokens = try lexer.lex(allocator, sum_source);
+    defer allocator.free(sum_tokens);
+    var sum_tree = try initializer(allocator, sum_source, sum_tokens, 0) orelse return error.TestUnexpectedResult;
+    defer sum_tree.deinit();
+    const negated = sum_tree.nodes.items[sum_tree.root].value.unary;
+    const test_in = sum_tree.nodes.items[negated.operand].value.binary;
+    try std.testing.expectEqual(@as(usize, 4), test_in.operator);
+    try std.testing.expectEqual(@as(usize, 1), sum_tree.nodes.items[test_in.left].value.binary.operator);
+
+    // Chaining a second content test keeps the left operand of the next test.
+    const chain_source = std.unicode.utf8ToUtf16LeStringLiteral("value not in first not in second\n");
+    const chain_tokens = try lexer.lex(allocator, chain_source);
+    defer allocator.free(chain_tokens);
+    var chain_tree = try initializer(allocator, chain_source, chain_tokens, 0) orelse return error.TestUnexpectedResult;
+    defer chain_tree.deinit();
+    const outer = chain_tree.nodes.items[chain_tree.root].value.unary;
+    const outer_in = chain_tree.nodes.items[outer.operand].value.binary;
+    const inner = chain_tree.nodes.items[outer_in.left].value.unary;
+    const inner_in = chain_tree.nodes.items[inner.operand].value.binary;
+    try std.testing.expectEqual(@as(usize, 0), inner_in.left);
 }
 
 test "container trees retain ordered entries dictionary keys and subscript expressions" {
