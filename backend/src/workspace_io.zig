@@ -115,6 +115,51 @@ pub fn resourceUri(io: std.Io, arena: Allocator, root_uri: []const u8, document_
     return fileUri(arena, try std.fs.path.join(arena, &.{ root, relative }));
 }
 
+/// Like `resourceUri`, for a document-link literal. Matches each generation's
+/// `update_document_links`: a `res://` path is relative to the project root,
+/// Godot 4 simplifies a relative path against the document's directory first,
+/// and Godot 3 uses a relative path as written unless it names no existing
+/// file, in which case it retries it under the document's directory. Every
+/// candidate must stay inside the project root.
+pub fn linkedResourceUri(io: std.Io, arena: Allocator, root_uri: []const u8, document_uri: []const u8, literal: []const u8, godot3: bool) ![]const u8 {
+    if (std.mem.startsWith(u8, literal, "res://")) return resourceUri(io, arena, root_uri, document_uri, literal);
+    const base = std.fs.path.dirname(try filePath(arena, document_uri)) orelse return error.InvalidUri;
+    if (godot3) if (try existingResourcePath(io, arena, root_uri, literal)) |absolute| return fileUri(arena, absolute);
+    // Godot 4 simplifies the joined path; Godot 3's fallback is the same join.
+    const candidate = try std.fs.path.resolve(arena, &.{ base, literal });
+    const relative = try projectRelative(arena, root_uri, candidate);
+    return resourceUri(io, arena, root_uri, document_uri, try std.fmt.allocPrint(arena, "res://{s}", .{relative}));
+}
+
+/// Returns the absolute path of `literal` when it names an existing file
+/// directly inside the project root, matching Godot 3's first lookup.
+fn existingResourcePath(io: std.Io, arena: Allocator, root_uri: []const u8, literal: []const u8) !?[]const u8 {
+    if (literal.len == 0 or std.fs.path.isAbsolute(literal) or std.mem.indexOfAny(u8, literal, ":\\\r\n\x00") != null) return null;
+    const root = try filePath(arena, root_uri);
+    const absolute = try std.fs.path.resolve(arena, &.{ root, literal });
+    _ = projectRelative(arena, root_uri, absolute) catch return null;
+    const file = openRootFile(io, root, literal) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.BadPathName => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return null;
+    return absolute;
+}
+
+fn projectRelative(arena: Allocator, root_uri: []const u8, absolute: []const u8) ![]const u8 {
+    const normalized = try arena.dupe(u8, absolute);
+    for (normalized) |*byte| if (byte.* == '\\') {
+        byte.* = '/';
+    };
+    const root = std.mem.trimEnd(u8, try filePath(arena, root_uri), "/");
+    if (normalized.len <= root.len + 1 or normalized[root.len] != '/') return error.InvalidUri;
+    const prefix = normalized[0..root.len];
+    const inside = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(prefix, root) else std.mem.eql(u8, prefix, root);
+    if (!inside) return error.InvalidUri;
+    return normalized[root.len + 1 ..];
+}
+
 pub fn existingResourceUri(io: std.Io, arena: Allocator, root_uri: []const u8, uri: []const u8) ![]const u8 {
     const relative = try relativeIndexedFile(arena, root_uri, uri, "");
     const root = try filePath(arena, root_uri);
@@ -363,4 +408,48 @@ test "project metadata notifications only match the configured root file" {
     for ([_][]const u8{ "/nested/project.godot", "-other/project.godot", "/project.godot.bak" }) |suffix| {
         try std.testing.expect(!try isProjectFile(allocator, root, try allocator.print("{s}{s}", .{ root, suffix })));
     }
+}
+
+test "document links match each generation's relative path lookup" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scripts");
+    try tmp.dir.createDirPath(io, "art");
+    try tmp.dir.createDirPath(io, "shared");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root_only.png", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/local.png", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "art/sprite.png", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/both.png", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/both.png", .data = "" });
+    const absolute = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(absolute);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try fileUri(allocator, absolute);
+    const document = try allocator.print("{s}/scripts/actor.gd", .{root});
+
+    // Both generations resolve `res://` against the project root.
+    const resource = try allocator.print("{s}/art/sprite.png", .{root});
+    try std.testing.expectEqualStrings(resource, try linkedResourceUri(io, allocator, root, document, "res://art/sprite.png", true));
+    try std.testing.expectEqualStrings(resource, try linkedResourceUri(io, allocator, root, document, "res://art/sprite.png", false));
+
+    // Godot 3 prefers a root-relative match, then falls back to the script directory.
+    const root_only = try allocator.print("{s}/root_only.png", .{root});
+    try std.testing.expectEqualStrings(root_only, try linkedResourceUri(io, allocator, root, document, "root_only.png", true));
+    const local = try allocator.print("{s}/scripts/local.png", .{root});
+    try std.testing.expectEqualStrings(local, try linkedResourceUri(io, allocator, root, document, "local.png", true));
+    const script_both = try allocator.print("{s}/scripts/both.png", .{root});
+    try std.testing.expectEqualStrings(script_both, try linkedResourceUri(io, allocator, root, document, "both.png", true));
+
+    // Godot 4 joins the directory first, so the script-local file wins and `..` is simplified.
+    try std.testing.expectEqualStrings(script_both, try linkedResourceUri(io, allocator, root, document, "both.png", false));
+    try std.testing.expectEqualStrings(resource, try linkedResourceUri(io, allocator, root, document, "../art/sprite.png", false));
+    try std.testing.expectEqualStrings(resource, try linkedResourceUri(io, allocator, root, document, "./../art/./sprite.png", false));
+
+    // Missing files and paths escaping the project produce no link.
+    try std.testing.expectError(error.FileNotFound, linkedResourceUri(io, allocator, root, document, "missing.png", true));
+    try std.testing.expectError(error.FileNotFound, linkedResourceUri(io, allocator, root, document, "missing.png", false));
+    try std.testing.expectError(error.InvalidUri, linkedResourceUri(io, allocator, root, document, "../../escape.png", false));
 }

@@ -1054,7 +1054,7 @@ fn documentLinks(json: *std.json.Stringify, io: std.Io, arena: Allocator, root: 
                     };
                     break :target workspace_io.existingResourceUri(io, arena, root_uri, resolved);
                 }
-                break :target workspace_io.resourceUri(io, arena, root_uri, uri, value);
+                break :target workspace_io.linkedResourceUri(io, arena, root_uri, uri, value, godot3);
             } catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 continue;
