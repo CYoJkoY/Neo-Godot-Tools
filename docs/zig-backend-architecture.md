@@ -1847,7 +1847,11 @@ no valid path and therefore produces no link in either profile. The reported ran
 generation's server: Godot 3 spans the decoded value's length, Godot 4 spans the whole string token
 (including a raw `r` prefix), covering both lines of a continued token. A lone escaped carriage
 return is not a continuation; Godot 3 rejects the escape and Godot 4's tokenizer keeps a degenerate
-value, so neither profile links it. The
+value, so neither profile links it. `res://` literals resolve against the project root in both
+profiles. A relative literal follows each official `update_document_links`: Godot 3 first looks it up
+as written from the project root and otherwise joins it to the script's directory, while Godot 4
+joins it to that directory and simplifies `.` and `..` first, so a name that exists in both places
+links to the script-local file in the Godot 4 profile and to the root file in the Godot 3 profile. The
 scanner excludes hidden directories and `node_modules` from semantic indexing;
 directories that contain a `.gdignore` file are skipped too, matching the official servers' project scan;
 resource links may still target existing files there. Signature help falls back from script bindings to
