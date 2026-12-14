@@ -1335,6 +1335,15 @@ Both profiles resolve a `%UniqueName` segment inside a NodePath string (`get_nod
 matching Godot 3.6's unique-name lookup in `Node.get_node_or_null` as well as Godot 4's.
 Both profiles resolve quoted `/root/Name` paths for configured singleton autoloads, even when the
 calling script has no direct scene attachment.
+Chained receivers are followed too: `$Panel.get_node("Marker")`,
+`get_node("Panel").get_node("Child")` and `self.get_node("Panel").get_node_or_null("Child")`
+collect the leading atom (`$Path`, `%Unique`, a NodePath literal or `self`) and every following
+`get_node`/`get_node_or_null` call with `receiver_expression.SceneChain`, then follow each segment
+against the merged static/dynamic scene graph. A path argument uses the same static path folding as a
+direct `get_node` call, a call with no atom starts at the querying script's own node, and a segment
+that names a script member overriding `get_node` (or a local shadowing it) stays unproven. The
+completion candidate list is filtered against every attachment with each attachment's graph built
+once.
 The result supplies the node's native type and indexed external script members to completion, hover,
 signature help and cross-file definition, reference and rename queries. Local or script declarations with
 the same name as a lookup method suppress the special inference. Node paths and resource literals of any
@@ -1469,7 +1478,9 @@ project file (`0` none, `1` space, `2` `_`, `3` `-`). Without `true` a colliding
 engine's global `@Name@N` counter, which is not statically known, so the attachment stays unproven.
 `call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>[, <literal
 internal mode>])` attach the same way, including through a literal parent such as
-`$Panel.call_deferred(...)`. A `get_node` or
+`$Panel.call_deferred(...)`. A chained parent such as `$Panel.get_node("Marker")` or
+`get_node("Panel").get_node("Marker")` resolves to the same path before the child is joined, so
+`$Panel.get_node("Marker").add_child(child)` attaches under `Panel/Marker`. A `get_node` or
 `get_node_or_null` argument formed by adding plain string literals and
 `const NAME = <string expression>` constants is folded to its static path. String formatting is
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
@@ -1970,7 +1981,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 | Code lens / color presentation | Official handlers return empty arrays | Official handlers return empty arrays | Explicit requests return empty arrays. Provider capabilities are omitted. |
 | Workspace changes | Custom delete notification | Custom delete notification | Delete and watched-file changes update the index; conditional dynamic watchers cover project config, scripts and scenes; Godot 4 also watches UID sidecars; open buffers take precedence |
 | Autoload globals | `autoload/` project settings; `*` enables a singleton global | `AutoloadInfo.is_singleton`; completion and lookup use project metadata | Root `project.godot` globals, indexed script members and bounded text/embedded-binary scene root script/inheritance |
-| Scene node receivers | Editor resolves against its scene owner and accepts `@"…"` NodePath literals | Editor `GetNodeNode` plus unique names and `^"…"` NodePath literals | `$Path`, `%Unique` and literal `get_node` receivers from direct text or binary scene attachments, intersected across multiple attachments, with `..`, instance/inheritance subtrees and the selected NodePath prefix |
+| Scene node receivers | Editor resolves against its scene owner and accepts `@"…"` NodePath literals | Editor `GetNodeNode` plus unique names and `^"…"` NodePath literals | `$Path`, `%Unique`, literal `get_node` and chained `get_node`/`get_node_or_null` receivers from direct text or binary scene attachments, intersected across multiple attachments, with `..`, instance/inheritance subtrees and the selected NodePath prefix |
 
 The remaining compiler-level work is a full expression AST and generation-aware semantic analysis
 beyond the bounded Pratt/postfix tree, including complete script/resource types, return inference beyond
