@@ -2056,17 +2056,15 @@ pub const Store = struct {
         if (literal.script) |script| {
             const catalog = api orelse self.catalog_cache.?.value;
             if (self.nativeBase(script, catalog, depth + 1)) |base| {
-                var ancestor = literal.type_name;
                 var matches_base = false;
                 var is_resource = false;
-                for (0..32) |_| {
-                    const class = engine_api.findClass(catalog, ancestor) orelse break;
+                var walk = engine_api.ancestors(catalog, literal.type_name);
+                while (walk.next()) |class| {
                     matches_base = matches_base or std.mem.eql(u8, class.name, base);
                     is_resource = is_resource or std.mem.eql(u8, class.name, "Resource");
                     if (matches_base and is_resource) {
                         return .{ .script = script, .native = literal.type_name };
                     }
-                    ancestor = class.inherits;
                 }
             }
         }
@@ -2237,17 +2235,14 @@ pub const Store = struct {
         if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
         if (base.script) |script| if (self.member(script, name, 0)) |target| return try self.scriptMemberValue(target, called, api, recursion + 1);
         const catalog = api orelse return null;
-        var current = base.native orelse return null;
-        var depth: usize = 0;
-        while (depth < 128) : (depth += 1) {
-            const class = engine_api.findClass(catalog, current) orelse return null;
+        var walk = engine_api.ancestors(catalog, base.native orelse return null);
+        while (walk.next()) |class| {
             for (class.members) |entry| {
                 if (!equalName(name, entry.name)) continue;
                 if (called != std.mem.eql(u8, entry.kind, "function")) return null;
                 const result = (if (called) entry.returnType else entry.type) orelse return null;
                 return catalogValue(result, catalog);
             }
-            current = class.inherits;
         }
         return null;
     }
@@ -2328,11 +2323,10 @@ pub const Store = struct {
         if (value.script != null) return "Object";
         const name = value.native orelse return null;
         if (engine_api.builtinType(api, name) != null) return name;
-        var base = name;
-        for (0..128) |_| {
-            if (std.mem.eql(u8, base, "Object")) return "Object";
-            base = (engine_api.findClass(api, base) orelse break).inherits;
-            if (base.len == 0) break;
+        var walk = engine_api.ancestors(api, name);
+        while (walk.next()) |class| {
+            if (std.mem.eql(u8, class.name, "Object")) return "Object";
+            if (class.inherits.len == 0) break;
         }
         return null;
     }
