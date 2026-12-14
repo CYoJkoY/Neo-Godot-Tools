@@ -182,25 +182,29 @@ pub fn unary(context: Context, operation: Unary) ?[]const u8 {
 }
 
 pub const Binary = struct { index: usize, left: []const u8, right: []const u8, godot3: bool };
-const Kind = enum { logical, equality, comparison, arithmetic, integer, power, addition, modulo };
+const Kind = enum { logical, membership, equality, comparison, arithmetic, integer, power, addition, modulo };
 const Rule = struct { text: []const u8, kind: Kind };
 const rules = [_]Rule{
-    .{ .text = "or", .kind = .logical },   .{ .text = "||", .kind = .logical },
-    .{ .text = "and", .kind = .logical },  .{ .text = "&&", .kind = .logical },
-    .{ .text = "==", .kind = .equality },  .{ .text = "!=", .kind = .equality },
-    .{ .text = "<", .kind = .comparison }, .{ .text = "<=", .kind = .comparison },
-    .{ .text = ">", .kind = .comparison }, .{ .text = ">=", .kind = .comparison },
-    .{ .text = "+", .kind = .addition },   .{ .text = "-", .kind = .arithmetic },
-    .{ .text = "*", .kind = .arithmetic }, .{ .text = "/", .kind = .arithmetic },
-    .{ .text = "**", .kind = .power },     .{ .text = "%", .kind = .modulo },
-    .{ .text = "&", .kind = .integer },    .{ .text = "|", .kind = .integer },
-    .{ .text = "^", .kind = .integer },    .{ .text = "<<", .kind = .integer },
-    .{ .text = ">>", .kind = .integer },   .{ .text = "is", .kind = .logical },
-    .{ .text = "in", .kind = .logical },
+    .{ .text = "or", .kind = .logical },    .{ .text = "||", .kind = .logical },
+    .{ .text = "and", .kind = .logical },   .{ .text = "&&", .kind = .logical },
+    .{ .text = "==", .kind = .equality },   .{ .text = "!=", .kind = .equality },
+    .{ .text = "<", .kind = .comparison },  .{ .text = "<=", .kind = .comparison },
+    .{ .text = ">", .kind = .comparison },  .{ .text = ">=", .kind = .comparison },
+    .{ .text = "+", .kind = .addition },    .{ .text = "-", .kind = .arithmetic },
+    .{ .text = "*", .kind = .arithmetic },  .{ .text = "/", .kind = .arithmetic },
+    .{ .text = "**", .kind = .power },      .{ .text = "%", .kind = .modulo },
+    .{ .text = "&", .kind = .integer },     .{ .text = "|", .kind = .integer },
+    .{ .text = "^", .kind = .integer },     .{ .text = "<<", .kind = .integer },
+    .{ .text = ">>", .kind = .integer },    .{ .text = "is", .kind = .logical },
+    .{ .text = "in", .kind = .membership },
 };
 
 pub fn isEquality(context: Context, index: usize) bool {
     return context.is(index, "==") or context.is(index, "!=");
+}
+
+pub fn isMembership(context: Context, index: usize) bool {
+    return context.is(index, "in");
 }
 
 fn equalityType(name: []const u8, godot3: bool) bool {
@@ -293,12 +297,63 @@ fn stringModulo(operation: Binary) bool {
     return isStringFamily(operation.left, operation.godot3);
 }
 
+fn stringContains(operation: Binary) bool {
+    // Godot 4 registers String/StringName in String/StringName through
+    // register_string_op. Godot 3's Variant::in only accepts String in String.
+    if (operation.godot3) {
+        return std.mem.eql(u8, operation.left, "String") and std.mem.eql(u8, operation.right, "String");
+    }
+    return isStringFamily(operation.left, false) and isStringFamily(operation.right, false);
+}
+
+fn packedArrayContains(operation: Binary) bool {
+    const left = operation.left;
+    const right = operation.right;
+    if (operation.godot3) {
+        if (std.mem.eql(u8, right, "PoolByteArray") or std.mem.eql(u8, right, "PoolIntArray") or std.mem.eql(u8, right, "PoolRealArray")) return numeric(left);
+        if (std.mem.eql(u8, right, "PoolStringArray")) return std.mem.eql(u8, left, "String");
+        if (std.mem.eql(u8, right, "PoolVector2Array")) return std.mem.eql(u8, left, "Vector2");
+        if (std.mem.eql(u8, right, "PoolVector3Array")) return std.mem.eql(u8, left, "Vector3");
+        if (std.mem.eql(u8, right, "PoolColorArray")) return std.mem.eql(u8, left, "Color");
+        return false;
+    }
+    if (std.mem.eql(u8, right, "PackedByteArray") or std.mem.eql(u8, right, "PackedInt32Array") or std.mem.eql(u8, right, "PackedInt64Array") or std.mem.eql(u8, right, "PackedFloat32Array") or std.mem.eql(u8, right, "PackedFloat64Array")) return numeric(left);
+    if (std.mem.eql(u8, right, "PackedStringArray")) return isStringFamily(left, false);
+    if (std.mem.eql(u8, right, "PackedVector2Array")) return std.mem.eql(u8, left, "Vector2");
+    if (std.mem.eql(u8, right, "PackedVector3Array")) return std.mem.eql(u8, left, "Vector3");
+    if (std.mem.eql(u8, right, "PackedColorArray")) return std.mem.eql(u8, left, "Color");
+    if (std.mem.eql(u8, right, "PackedVector4Array")) return std.mem.eql(u8, left, "Vector4");
+    return false;
+}
+
+fn objectLike(name: []const u8, godot3: bool) bool {
+    // Engine class names (Node, Resource, ...) are Objects; the remaining
+    // names are Variant builtin types. Script classes never reach the scalar
+    // rules because the caller only passes native types.
+    return std.mem.eql(u8, name, "Object") or !equalityType(name, godot3);
+}
+
+fn contains(operation: Binary) bool {
+    const right = operation.right;
+    // Both generations register every Variant type against Dictionary and
+    // Array, so those containers accept any key or element type.
+    if (std.mem.eql(u8, right, "Dictionary") or std.mem.eql(u8, right, "Array")) return true;
+    if (objectLike(right, operation.godot3)) {
+        // Godot 3 calls Object::getvar/get with any index type; Godot 4 only
+        // registers ObjectHasProperty for String and StringName.
+        return operation.godot3 or isStringFamily(operation.left, false);
+    }
+    if (stringContains(operation)) return true;
+    return packedArrayContains(operation);
+}
+
 fn result(context: Context, kind: Kind, operation: Binary) ?[]const u8 {
     const same = std.mem.eql(u8, operation.left, operation.right);
     const numbers = numeric(operation.left) and numeric(operation.right);
     const integers = same and std.mem.eql(u8, operation.left, "int");
     switch (kind) {
         .logical => return "bool",
+        .membership => return if (contains(operation)) "bool" else null,
         .equality => return if (equality(operation)) "bool" else null,
         .comparison => return if (comparison(context, operation)) "bool" else null,
         .integer => return if (integers) "int" else null,
@@ -471,6 +526,58 @@ test "equality rules follow each generation's registered Variant operators" {
         .{ .operator = "==", .left = "bool", .right = "Nil", .godot3 = false, .expected = "bool" },
         .{ .operator = "==", .left = "PoolIntArray", .right = "PackedInt32Array", .godot3 = true, .expected = null },
         .{ .operator = "==", .left = "int", .right = "String", .godot3 = false, .expected = null },
+    };
+    for (cases) |case| {
+        const source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case.operator);
+        defer std.testing.allocator.free(source);
+        const tokens = try lexer.lex(std.testing.allocator, source);
+        defer std.testing.allocator.free(tokens);
+        const actual = binary(.{ .source = source, .tokens = tokens }, .{ .index = 0, .left = case.left, .right = case.right, .godot3 = case.godot3 });
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, actual orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(actual == null);
+        }
+    }
+}
+
+test "membership rules follow each generation's registered Variant operators" {
+    // Godot 4.5 register_string_op(InStringFind, OP_IN) plus the
+    // InDictionaryHas/InArrayFind/InArrayFind<Packed*> and
+    // ObjectHasPropertyString(StringName) registrations; Godot 3.6 dispatches
+    // OP_IN through Variant::in, which only accepts these combinations.
+    const Case = struct { operator: []const u8, left: []const u8, right: []const u8, godot3: bool, expected: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .operator = "in", .left = "String", .right = "String", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "String", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "StringName", .right = "String", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "StringName", .right = "String", .godot3 = true, .expected = null },
+        .{ .operator = "in", .left = "String", .right = "StringName", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "NodePath", .godot3 = true, .expected = null },
+        .{ .operator = "in", .left = "int", .right = "String", .godot3 = true, .expected = null },
+        .{ .operator = "in", .left = "int", .right = "Dictionary", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "Node", .right = "Dictionary", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "Vector2", .right = "Array", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "Dictionary", .right = "Array", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "Object", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "int", .right = "Object", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "Object", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "StringName", .right = "Node", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "int", .right = "Object", .godot3 = false, .expected = null },
+        .{ .operator = "in", .left = "int", .right = "PackedByteArray", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "float", .right = "PackedFloat64Array", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "PackedStringArray", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "StringName", .right = "PackedStringArray", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "Vector2", .right = "PackedVector2Array", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "Vector3", .right = "PackedVector2Array", .godot3 = false, .expected = null },
+        .{ .operator = "in", .left = "Vector4", .right = "PackedVector4Array", .godot3 = false, .expected = "bool" },
+        .{ .operator = "in", .left = "int", .right = "PoolIntArray", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "float", .right = "PoolRealArray", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "String", .right = "PoolStringArray", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "StringName", .right = "PoolStringArray", .godot3 = true, .expected = null },
+        .{ .operator = "in", .left = "Vector2", .right = "PoolVector2Array", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "Color", .right = "PoolColorArray", .godot3 = true, .expected = "bool" },
+        .{ .operator = "in", .left = "int", .right = "PoolIntArray", .godot3 = false, .expected = null },
     };
     for (cases) |case| {
         const source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case.operator);

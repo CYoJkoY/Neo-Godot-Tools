@@ -2466,12 +2466,15 @@ pub const Store = struct {
             .binary => |operation| {
                 const catalog = api orelse return null;
                 const context: scalar_expression.Context = .{ .source = file.document.source, .tokens = file.snapshot.tokens };
-                const equal = scalar_expression.isEquality(context, operation.operator);
-                const left = if (equal)
+                // Equality and membership both dispatch on Variant types, so
+                // they resolve operands the same way (script instances count
+                // as Object, null as Nil).
+                const typed = scalar_expression.isEquality(context, operation.operator) or scalar_expression.isMembership(context, operation.operator);
+                const left = if (typed)
                     try self.equalityOperand(file, tree, operation.left, catalog, depth + 1)
                 else
                     nativeOperand(try self.expressionValue(file, tree, operation.left, catalog, depth + 1));
-                const right = if (equal)
+                const right = if (typed)
                     try self.equalityOperand(file, tree, operation.right, catalog, depth + 1)
                 else
                     nativeOperand(try self.expressionValue(file, tree, operation.right, catalog, depth + 1));
@@ -3120,6 +3123,41 @@ test "workspace receivers infer booleans only for supported Variant equality pai
             .{ "(PackedInt32Array() == PackedInt32Array()).probe", !godot3 },
             .{ "(1 == 'text').probe", false },
             .{ "(unknown != null).probe", false },
+        };
+        inline for (cases) |case| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (case[1]) "bool" else null, true);
+        }
+    }
+}
+
+test "workspace receivers resolve membership operands like equality and reject unregistered pairs" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const uri = "file:///membership.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(unknown, items: Array, names: Dictionary, text: String):\n" ++
+                "    ('child' in 'parent/child').probe\n    (1 in items).probe\n" ++
+                "    (unknown in names).probe\n    (self in names).probe\n" ++
+                "    ('visible' in self).probe\n    (1 in self).probe\n" ++
+                "    (1 in text).probe\n    (Vector2(1, 2) in PackedVector2Array()).probe\n",
+        );
+        try store.put(1, uri, source);
+        const cases = .{
+            .{ "('child' in 'parent/child').probe", true },
+            .{ "(1 in items).probe", true },
+            .{ "(unknown in names).probe", false },
+            .{ "(self in names).probe", true },
+            // Godot 4 only registers String/StringName property names for
+            // Object; Godot 3 accepts any index type through Variant::in.
+            .{ "('visible' in self).probe", true },
+            .{ "(1 in self).probe", godot3 },
+            .{ "(1 in text).probe", false },
+            .{ "(Vector2(1, 2) in PackedVector2Array()).probe", !godot3 },
         };
         inline for (cases) |case| {
             try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (case[1]) "bool" else null, true);
