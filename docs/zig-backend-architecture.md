@@ -1271,8 +1271,9 @@ return coverage when an unguarded `_` branch makes them exhaustive and all branc
 (`_: if flag: return Node.new()`), and `;` separates statements of the same suite. Inline
 `elif`/`else` branches continue the same chain, and an inline suite may open a further suite. Binding
 `var` patterns stay unsupported; Godot 3 match-level `continue` conservatively prevents a complete
-result. Mixed or unresolved returns, bare returns and implicit fallthrough remain unknown. The walk stops
-conservatively at 65,536 statements, exposed as `max_statements` in `control_flow.zig`. Suite
+result. Mixed or unresolved returns, bare returns and implicit fallthrough remain unknown. The walk's
+statement budget grows with the token count of the analyzed body (`min_statement_budget`, a 65,536
+floor, in `control_flow.zig`), so a long function is not truncated at a fixed ceiling. Suite
 nesting runs on an allocator-backed frame stack, so it grows with the source and available memory
 instead of a fixed depth. Return positions, statement delimiter stacks and suite frames grow with
 the allocator rather than stopping at 128 returns or 32 delimiter pairs; allocation
