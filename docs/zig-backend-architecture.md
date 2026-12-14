@@ -1800,6 +1800,12 @@ packed arrays: numbers in every numeric packed array, `String`/`StringName` in
 Godot 3's `Variant::in` accepts only `String` in `String`, any index type in `Object`, numbers in
 `PoolByteArray`/`PoolIntArray`/`PoolRealArray`, `String` in `PoolStringArray`, and
 `Vector2`/`Vector3`/`Color` in their matching pool arrays. Other pairs stay unresolved.
+Godot 4's content-test form `x not in y` parses as `not (x in y)`: the `not` token shares `in`'s
+`PREC_CONTENT_TEST` precedence, so a preceding higher-precedence operator (for example the sum in
+`1 + 2 not in items`) is grouped first, and the membership rules above apply unchanged before the
+logical negation. The receiver tree keeps the `not` unary wrapping the `in` binary, spanning the
+whole content test from the left operand. Godot 3's parser rejects the form (`Expected ')'
+in expression`), so it only ever occurs in Godot 4 sources.
 A conditional resolves only
 when both branches resolve to the same value. Dynamic or `Variant` results, mixed-branch
 conditionals, unresolved operators and malformed groups stay unresolved. This receiver model

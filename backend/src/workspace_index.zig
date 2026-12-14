@@ -3165,6 +3165,33 @@ test "workspace receivers resolve membership operands like equality and reject u
     }
 }
 
+test "content test infers bool for registered membership pairs and stays unresolved otherwise" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const uri = "file:///content_test.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run(items: Array, text: String, unknown):\n" ++
+                "    (1 not in items).probe\n    (unknown not in items).probe\n" ++
+                "    (1 not in text).probe\n    (1 + 1 not in items).probe\n",
+        );
+        try store.put(1, uri, source);
+        const cases = .{
+            .{ "(1 not in items).probe", true },
+            .{ "(unknown not in items).probe", false },
+            .{ "(1 not in text).probe", false },
+            .{ "(1 + 1 not in items).probe", true },
+        };
+        inline for (cases) |case| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(case[0]), catalog.value, if (case[1]) "bool" else null, true);
+        }
+    }
+}
+
 test "await evaluates to its operand type while signals and Godot 3 yield stay unknown" {
     @setEvalBranchQuota(30000);
     inline for (.{ true, false }) |godot3| {
