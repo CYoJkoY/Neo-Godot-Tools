@@ -26,6 +26,28 @@ pub fn findClass(api: Api, name: []const u8) ?Class {
     return null;
 }
 
+/// Walks `name` and its base classes, yielding each class once. The walk is
+/// bounded by the catalog size rather than a fixed step count, so a deep but
+/// real inheritance chain is never truncated, while a cyclic one still
+/// terminates after every class has been visited.
+pub const Ancestors = struct {
+    api: Api,
+    current: []const u8,
+    visited: usize = 0,
+
+    pub fn next(self: *Ancestors) ?Class {
+        if (self.current.len == 0 or self.visited >= self.api.classes.len) return null;
+        const class = findClass(self.api, self.current) orelse return null;
+        self.visited += 1;
+        self.current = class.inherits;
+        return class;
+    }
+};
+
+pub fn ancestors(api: Api, name: []const u8) Ancestors {
+    return .{ .api = api, .current = name };
+}
+
 pub fn builtinType(api: Api, name: []const u8) ?Class {
     inline for (.{ "bool", "int", "float", "String", "Vector2", "Vector2i", "Rect2", "Rect2i", "Vector3", "Vector3i", "Vector4", "Vector4i", "Transform2D", "Plane", "Quat", "Quaternion", "AABB", "Basis", "Transform", "Transform3D", "Projection", "Color", "NodePath", "StringName", "RID", "Callable", "Signal", "Dictionary", "Array", "PoolByteArray", "PoolIntArray", "PoolRealArray", "PoolStringArray", "PoolVector2Array", "PoolVector3Array", "PoolColorArray", "PackedByteArray", "PackedInt32Array", "PackedInt64Array", "PackedFloat32Array", "PackedFloat64Array", "PackedStringArray", "PackedVector2Array", "PackedVector3Array", "PackedColorArray", "PackedVector4Array" }) |builtin_name| {
         if (std.mem.eql(u8, name, builtin_name)) return findClass(api, name);
@@ -79,12 +101,9 @@ pub fn subscriptElement(api: Api, name: []const u8) ?[]const u8 {
 }
 
 pub fn findMember(api: Api, owner: []const u8, name: []const u8) ?Member {
-    var current = owner;
-    var depth: usize = 0;
-    while (depth < 128) : (depth += 1) {
-        const class = findClass(api, current) orelse return null;
+    var walk = ancestors(api, owner);
+    while (walk.next()) |class| {
         for (class.members) |member| if (std.mem.eql(u8, member.name, name)) return member;
-        current = class.inherits;
     }
     return null;
 }
@@ -204,13 +223,10 @@ fn conversionBase(api: Api, from: []const u8, to: []const u8) bool {
         }
         return conversionList(&strict_conversions, source, target);
     }
-    var current = from;
-    var depth: usize = 0;
-    while (depth < 128) : (depth += 1) {
-        if (std.mem.eql(u8, current, to)) return true;
-        const class = findClass(api, current) orelse return true;
+    var walk = ancestors(api, from);
+    while (walk.next()) |class| {
+        if (std.mem.eql(u8, class.name, to)) return true;
         if (class.inherits.len == 0) return false;
-        current = class.inherits;
     }
     return true;
 }
@@ -289,4 +305,23 @@ test "builtin subscript result tables match supported Godot generations" {
     try std.testing.expect(subscriptElement(godot3.value, "Vector2i") == null);
     try std.testing.expect(subscriptElement(godot4.value, "Color") == null);
     try std.testing.expect(subscriptElement(godot4.value, "Transform3D") == null);
+}
+
+test "ancestor walks follow chains longer than the former 128 steps and stop on cycles" {
+    var classes: [200]Class = undefined;
+    var names: [200][12]u8 = undefined;
+    var labels: [200][]const u8 = undefined;
+    for (0..classes.len) |index| labels[index] = try std.fmt.bufPrint(&names[index], "Chain{d}", .{index});
+    for (0..classes.len) |index| classes[index] = .{ .name = labels[index], .inherits = if (index + 1 < classes.len) labels[index + 1] else "", .documentation = "", .members = &.{} };
+    const api = Api{ .version = "4.5", .classes = &classes };
+    var walk = ancestors(api, "Chain0");
+    var visited: usize = 0;
+    while (walk.next()) |_| visited += 1;
+    try std.testing.expectEqual(classes.len, visited);
+    // A cycle is bounded by the catalog size rather than looping forever.
+    classes[classes.len - 1].inherits = labels[0];
+    var cyclic = ancestors(api, "Chain0");
+    var steps: usize = 0;
+    while (cyclic.next()) |_| steps += 1;
+    try std.testing.expectEqual(classes.len, steps);
 }

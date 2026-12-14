@@ -1652,7 +1652,9 @@ graphs) still consume the same shared budget. Native base results are cached per
 lifetime of an index generation: found bases and settled misses are reused, while a walk that stopped
 only because the budget ran out is not cached. Indexed edits, removals and profile changes clear the
 cache with the rest of the lookup state, so a long inheritance chain is walked once per owner instead
-of once per query.
+of once per query. Walks over the bundled engine catalog (member lookup, assignments, completions and
+annotation bases) share `engine_api.ancestors`, which is bounded by the catalog size instead of a
+fixed link count, so a deep native chain is not truncated while a cyclic one still terminates.
 In the Godot 4.5 profile, single-line `Array[T]` and
 `Dictionary[K, V]` annotations retain an element reference separately from the container type.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value

@@ -1225,16 +1225,13 @@ const EngineCompletions = struct {
 };
 
 fn engineCompletions(json: *std.json.Stringify, options: EngineCompletions) Error!void {
-    var current = options.owner;
-    var depth: usize = 0;
-    while (depth < 128) : (depth += 1) {
-        const class = engine_api.findClass(options.api, current) orelse return;
+    var walk = engine_api.ancestors(options.api, options.owner);
+    while (walk.next()) |class| {
         for (class.members) |member| {
             if (!std.mem.startsWith(u8, member.name, options.prefix) or options.seen.contains(member.name)) continue;
             try options.seen.put(member.name, {});
             try json.write(.{ .label = member.name, .kind = completion_items.kind(member.kind), .detail = member.documentation, .data = .{ .native_class = options.owner, .symbol_name = member.name, .context = options.trigger } });
         }
-        current = class.inherits;
     }
 }
 

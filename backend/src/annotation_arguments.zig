@@ -213,12 +213,9 @@ const Candidates = struct {
 };
 
 fn inherits(api: engine.Api, name: []const u8, base: []const u8) bool {
-    var current = name;
-    var depth: usize = 0;
-    while (depth < 128) : (depth += 1) {
-        if (std.mem.eql(u8, current, base)) return true;
-        const class = engine.findClass(api, current) orelse return false;
-        current = class.inherits;
+    var walk = engine.ancestors(api, name);
+    while (walk.next()) |class| {
+        if (std.mem.eql(u8, class.name, base)) return true;
     }
     return false;
 }
