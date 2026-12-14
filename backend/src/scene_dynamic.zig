@@ -8,6 +8,11 @@ const format_expression = @import("format_expression.zig");
 /// script than the queried one, so token indexes alone are not unique.
 pub const Origin = struct { file: u32 = 0, index: usize = 0 };
 
+/// Maximum number of redundant parenthesis layers stripped from one
+/// expression. Every layer is a token pair, so a real source never reaches it;
+/// the cap keeps the strip loop bounded on hostile input.
+const max_parenthesis_folds = 4096;
+
 pub const FileData = struct { source: []const u16, tokens: []const lexer.Token };
 
 pub const FileSet = struct {
@@ -1090,6 +1095,19 @@ const Walk = struct {
     /// the result can point at a different file than the caller.
     fn construction(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?Expression {
         const input = self.input;
+        // A fully parenthesized expression constructs like its content, the
+        // same folding rule `staticPathExpression` applies to path arguments.
+        // Stripping is iterative and capped so a pathological run of
+        // parentheses cannot exhaust the native stack or the walk's time.
+        var start = begin;
+        var stop = end;
+        var strips: usize = 0;
+        while (strips < max_parenthesis_folds and stop > start + 1 and input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+            start += 1;
+            stop -= 1;
+            strips += 1;
+        }
+        if (start != begin) return self.construction(start, stop, depth);
         if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
             var index = self.parameters.items.len;
             while (index > 0) {
