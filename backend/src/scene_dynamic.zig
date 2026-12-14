@@ -900,9 +900,11 @@ const Walk = struct {
 
     /// The provable truth value of a literal condition, or null when it is not
     /// decidable statically. Only literals are evaluated: `true`, `false`,
-    /// `not <literal condition>` and equal/unequal comparisons of two string or
-    /// number literals. Numbers only prove equality when their text matches,
-    /// since different spellings can still compare equal at runtime.
+    /// `null`, the truthiness of a string or number literal, `not <literal
+    /// condition>` and comparisons of two string or number literals. Strings
+    /// are compared after escape decoding, so `"a"` equals `"\u0061"`, and
+    /// numbers are compared by value, so `1` equals `1.0` and `0x10` equals
+    /// `16`.
     fn conditionTruth(self: *const Walk, begin: usize, end: usize) ?bool {
         const input = self.input;
         if (begin >= end) return null;
@@ -928,24 +930,188 @@ const Walk = struct {
         }
         if (input.is(begin, "true")) return if (end == begin + 1) true else null;
         if (input.is(begin, "false")) return if (end == begin + 1) false else null;
-        if (input.is(begin, "not")) {
+        // Godot 4 spells logical negation `!`; Godot 3 has no such operator.
+        if (input.is(begin, "!") and input.files.godot3) return null;
+        if (input.is(begin, "not") or input.is(begin, "!")) {
             if (end == begin + 1) return null;
             const value = self.conditionTruth(begin + 1, end) orelse return null;
             return !value;
         }
-        if (input.is(begin, "(") and input.is(end - 1, ")")) return self.conditionTruth(begin + 1, end - 1);
-        if (end != begin + 3) return null;
-        const equal = input.is(begin + 1, "==");
-        const unequal = input.is(begin + 1, "!=");
-        if (!equal and !unequal) return null;
-        const left_token = input.tokens[begin];
-        const right_token = input.tokens[begin + 2];
-        if (right_token.kind != left_token.kind) return null;
-        const same = std.mem.eql(u16, input.text(begin), input.text(begin + 2));
-        return switch (left_token.kind) {
-            .string => if (equal) same else !same,
-            .number => if (same) equal else null,
-            else => null,
+        if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) return self.conditionTruth(begin + 1, end - 1);
+        if (self.literalTruth(begin, end)) |truth| return truth;
+        return self.literalComparison(begin, end);
+    }
+
+    const Numeric = union(enum) {
+        integer: i64,
+        float: f64,
+    };
+
+    const Comparison = enum {
+        equal,
+        unequal,
+        less,
+        less_equal,
+        greater,
+        greater_equal,
+
+        fn holds(self: Comparison, left: anytype, right: @TypeOf(left)) bool {
+            return switch (self) {
+                .equal => left == right,
+                .unequal => left != right,
+                .less => left < right,
+                .less_equal => left <= right,
+                .greater => left > right,
+                .greater_equal => left >= right,
+            };
+        }
+    };
+
+    fn comparisonOperator(self: *const Walk, index: usize) ?Comparison {
+        const input = self.input;
+        if (input.is(index, "==")) return .equal;
+        if (input.is(index, "!=")) return .unequal;
+        if (input.is(index, "<=")) return .less_equal;
+        if (input.is(index, ">=")) return .greater_equal;
+        if (input.is(index, "<")) return .less;
+        if (input.is(index, ">")) return .greater;
+        return null;
+    }
+
+    /// A signed integer or float literal, after stripping fully enclosing
+    /// parentheses. The sign is folded into the value, so `-0` still counts as
+    /// zero and `0x10` carries the value 16.
+    fn numericOperand(self: *const Walk, begin: usize, end: usize) ?Numeric {
+        const input = self.input;
+        var start = begin;
+        var stop = end;
+        while (stop > start + 2 and input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+            start += 1;
+            stop -= 1;
+        }
+        var signed = false;
+        var negative = false;
+        if (stop > start + 1 and (input.is(start, "-") or input.is(start, "+"))) {
+            signed = true;
+            negative = input.is(start, "-");
+            start += 1;
+        }
+        if (stop != start + 1 or input.tokens[start].kind != .number) return null;
+        const spelling = input.text(start);
+        if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| {
+            if (!signed or !negative) return .{ .integer = value };
+            if (value == std.math.minInt(i64)) return null;
+            return .{ .integer = -value };
+        }
+        const value = container_literal.floatLiteral(spelling, input.files.godot3) orelse return null;
+        return .{ .float = if (negative) -value else value };
+    }
+
+    /// Token index of a plain string literal, after stripping fully enclosing
+    /// parentheses. Prefixed literals (`r`, `&`, `^`, `@`) span several tokens
+    /// and stay undecided here.
+    fn stringOperand(self: *const Walk, begin: usize, end: usize) ?usize {
+        const input = self.input;
+        var start = begin;
+        var stop = end;
+        while (stop > start + 2 and input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+            start += 1;
+            stop -= 1;
+        }
+        if (stop != start + 1 or input.tokens[start].kind != .string) return null;
+        return start;
+    }
+
+    fn decodedString(self: *const Walk, index: usize) std.mem.Allocator.Error!?container_literal.Decoded {
+        return container_literal.decodeString(self.allocator, self.input.source, self.input.tokens[index], self.input.files.godot3);
+    }
+
+    /// Truthiness of a lone literal, matching the engine's `booleanize`:
+    /// `null` and an empty string are false, a zero integer or float is false,
+    /// and every other literal is true. Containers are not decided here, since
+    /// the engine treats even empty ones as true.
+    fn literalTruth(self: *const Walk, begin: usize, end: usize) ?bool {
+        const input = self.input;
+        if (end == begin + 1 and input.is(begin, "null")) return false;
+        if (self.numericOperand(begin, end)) |value| return switch (value) {
+            .integer => |number| number != 0,
+            .float => |number| number != 0,
+        };
+        const token = self.stringOperand(begin, end) orelse return null;
+        const decoded = (self.decodedString(token) catch return null) orelse return null;
+        defer self.allocator.free(decoded.text);
+        return decoded.length != 0;
+    }
+
+    /// Exact comparison of two numeric literals. Int/float pairs convert the
+    /// integer to `f64` for the difference, which is always provable; equality
+    /// is only claimed when the integer is exactly representable, since a
+    /// rounded conversion could hide a difference. Strings compare after
+    /// escape decoding and only for equality.
+    fn literalComparison(self: *const Walk, begin: usize, end: usize) ?bool {
+        const input = self.input;
+        var operator: ?usize = null;
+        var nesting: usize = 0;
+        var index = begin;
+        while (index < end) : (index += 1) {
+            if (input.is(index, "(") or input.is(index, "[") or input.is(index, "{")) {
+                nesting += 1;
+                continue;
+            }
+            if (input.is(index, ")") or input.is(index, "]") or input.is(index, "}")) {
+                if (nesting == 0) return null;
+                nesting -= 1;
+                continue;
+            }
+            if (nesting != 0 or self.comparisonOperator(index) == null) continue;
+            if (operator != null) return null;
+            operator = index;
+        }
+        const at = operator orelse return null;
+        if (at == begin or at + 1 >= end) return null;
+        const kind = self.comparisonOperator(at).?;
+        if (kind == .equal or kind == .unequal) {
+            // `null` only compares equal to another `null` literal here; a
+            // comparison with another type stays undecided.
+            const left_null = at == begin + 1 and input.is(begin, "null");
+            const right_null = at + 2 == end and input.is(at + 1, "null");
+            if (left_null and right_null) return kind == .equal;
+        }
+        if (self.numericOperand(begin, at)) |left| {
+            const right = self.numericOperand(at + 1, end) orelse return null;
+            return compareNumbers(left, right, kind);
+        }
+        if (kind != .equal and kind != .unequal) return null;
+        const left_token = self.stringOperand(begin, at) orelse return null;
+        const right_token = self.stringOperand(at + 1, end) orelse return null;
+        const left = (self.decodedString(left_token) catch return null) orelse return null;
+        defer self.allocator.free(left.text);
+        const right = (self.decodedString(right_token) catch return null) orelse return null;
+        defer self.allocator.free(right.text);
+        const same = std.mem.eql(u16, left.slice(), right.slice());
+        return if (kind == .equal) same else !same;
+    }
+
+    fn compareNumbers(left: Numeric, right: Numeric, operator: Comparison) ?bool {
+        // 2^53 is the largest magnitude an integer keeps exactly as an f64.
+        const exact: i64 = 1 << 53;
+        return switch (left) {
+            .integer => |l| switch (right) {
+                .integer => |r| operator.holds(l, r),
+                .float => |r| {
+                    const converted: f64 = @floatFromInt(l);
+                    if (converted != r or (l >= -exact and l <= exact)) return operator.holds(converted, r);
+                    return null;
+                },
+            },
+            .float => |l| switch (right) {
+                .integer => |r| {
+                    const converted: f64 = @floatFromInt(r);
+                    if (l != converted or (r >= -exact and r <= exact)) return operator.holds(l, converted);
+                    return null;
+                },
+                .float => |r| operator.holds(l, r),
+            },
         };
     }
 

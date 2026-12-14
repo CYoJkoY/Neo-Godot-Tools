@@ -4793,6 +4793,35 @@ test "provably false branches do not contribute dynamic scene nodes" {
             .{ "flag and false", @as(?[]const u8, null) },
             .{ "true or false and false", "Label" },
             .{ "(true or false) and false", @as(?[]const u8, null) },
+            // Literals follow the engine's truthiness: zero numbers, an empty
+            // string and `null` are false; other numbers and strings are true.
+            .{ "0", @as(?[]const u8, null) },
+            .{ "0.0", @as(?[]const u8, null) },
+            .{ "0x0", @as(?[]const u8, null) },
+            .{ "-0", @as(?[]const u8, null) },
+            .{ "1", "Label" },
+            .{ "0.5", "Label" },
+            .{ "\"\"", @as(?[]const u8, null) },
+            .{ "\"x\"", "Label" },
+            .{ "null", @as(?[]const u8, null) },
+            // Numeric comparisons use the value, not the spelling.
+            .{ "1 == 1", "Label" },
+            .{ "1 == 1.0", "Label" },
+            .{ "1 != 1.0", @as(?[]const u8, null) },
+            .{ "0x10 == 16", "Label" },
+            .{ "0b101 == 5", "Label" },
+            .{ "1 < 2", "Label" },
+            .{ "2 <= 1", @as(?[]const u8, null) },
+            .{ "1.5 > 1", "Label" },
+            .{ "-1 < 0", "Label" },
+            // An integer an f64 cannot represent exactly is not compared.
+            .{ "9007199254740993 == 9007199254740992.0", "Label" },
+            // String comparisons decode escapes before comparing.
+            .{ "\"a\" == \"\\u0061\"", "Label" },
+            .{ "\"a\" != \"\\u0062\"", "Label" },
+            .{ "\"a\" < \"b\"", "Label" },
+            .{ "null == null", "Label" },
+            .{ "1 == \"1\"", "Label" },
             // An undecided condition never proves the branch ran afterwards,
             // but the query inside it still sees the attachment made there.
             .{ "flag and flag", "Label" },
