@@ -640,6 +640,10 @@ const Walk = struct {
             defer self.allocator.free(base);
             return self.formatExpression(base, op + 1, end, depth + 1);
         }
+        if (input.is(begin, "NodePath") and input.is(begin + 1, "(")) {
+            const close = self.matching(begin + 1, end) orelse return null;
+            if (close == end - 1) return self.staticPathExpression(begin + 2, close, depth + 1);
+        }
         // A prefixed NodePath literal such as `^"Panel"` (Godot 4) or
         // `@"Panel"` (Godot 3) is one value built from two tokens, so the
         // whole expression is that string.
