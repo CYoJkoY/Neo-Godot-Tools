@@ -1352,22 +1352,19 @@ pub const Store = struct {
                 if (expected.script != null and !std.meta.eql(expected.script, value.script)) return null;
             }
             const expected_native = if (annotation) |expected| expected.native orelse return null else "Node";
-            var class = engine_api.findClass(catalog, value.native orelse return null) orelse return null;
-            var depth: usize = 0;
-            var matches_annotation = std.mem.eql(u8, expected_native, "Node");
-            while (!std.mem.eql(u8, class.name, "Node")) {
-                matches_annotation = matches_annotation or std.mem.eql(u8, class.name, expected_native);
-                depth += 1;
-                if (depth >= self.resolutionDepth()) return null;
-                class = engine_api.findClass(catalog, class.inherits) orelse return null;
+            // The annotation matches when it names the node's type or any of
+            // its ancestors, including ancestors above `Node` such as
+            // `Object`. `add_child` still requires the constructed value to be
+            // a Node, so a Resource annotated as its own type stays unproven.
+            // The catalog walk is cycle-safe and bounded by the catalog size.
+            var matches_annotation = false;
+            var is_node = false;
+            var walk = engine_api.ancestors(catalog, value.native orelse return null);
+            while (walk.next()) |class| {
+                if (std.mem.eql(u8, class.name, expected_native)) matches_annotation = true;
+                if (std.mem.eql(u8, class.name, "Node")) is_node = true;
             }
-            while (!matches_annotation and class.inherits.len != 0) {
-                depth += 1;
-                if (depth >= self.resolutionDepth()) return null;
-                class = engine_api.findClass(catalog, class.inherits) orelse return null;
-                matches_annotation = std.mem.eql(u8, class.name, expected_native);
-            }
-            if (!matches_annotation) return null;
+            if (!is_node or !matches_annotation) return null;
             try graph.put(allocator, absolute, .{
                 .script_uri = if (value.script) |script| (self.fileFor(script.file) orelse return null).uri else null,
                 .script_uid = null,
@@ -4256,6 +4253,40 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             if (comptime (godot3 and std.mem.indexOf(u8, case.helper, "...") != null)) continue;
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statement ++
                 "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++ case.helper);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.marker")).? +
+                std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.").len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case.expected, result.resolved);
+        }
+    }
+}
+
+test "dynamic attachment annotations accept the constructed type and its native ancestors" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/data.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Resource\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for ([_]struct { script: []const u8, annotation: []const u8, expected: bool }{
+            .{ .script = "widget", .annotation = "Label", .expected = true },
+            .{ .script = "widget", .annotation = "CanvasItem", .expected = true },
+            .{ .script = "widget", .annotation = "Object", .expected = true },
+            .{ .script = "widget", .annotation = "Button", .expected = false },
+            // The annotation matches the value, but `add_child` still needs a
+            // Node, so a constructed Resource stays unproven.
+            .{ .script = "data", .annotation = "Resource", .expected = false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\tvar child: " ++ case.annotation ++
+                " = preload(\"res://" ++ case.script ++ ".gd\").new()\n\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n");
             try store.put(store.revision + 1, root ++ "/caller.gd", source);
             const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.marker")).? +
                 std.unicode.utf8ToUtf16LeStringLiteral("$Wrapped.").len;
