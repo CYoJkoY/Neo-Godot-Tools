@@ -4,11 +4,13 @@ const parser = @import("parser.zig");
 
 pub const Generation = enum { godot3, godot4 };
 
-/// Budget for one function-body walk. Return positions, delimiter stacks and
-/// suite frames grow with the allocator; this only bounds the number of
-/// statements visited. Expression inference keeps its own separate budget in
-/// `receiver_expression.zig`.
-pub const max_statements = 65_536;
+/// Floor for one function-body walk's statement budget. The budget itself
+/// grows with the token count of the analyzed body, so a long but real
+/// function is never truncated at a fixed ceiling; it only keeps a
+/// pathological input from spinning forever. Return positions, delimiter
+/// stacks and suite frames grow with the allocator too. Expression inference
+/// keeps its own separate budget in `receiver_expression.zig`.
+pub const min_statement_budget = 65_536;
 
 pub const Input = struct {
     source: []const u16,
@@ -109,7 +111,7 @@ const Walker = struct {
     }
 
     fn statement(self: *Walker) std.mem.Allocator.Error!?Statement {
-        if (self.statements >= max_statements) return null;
+        if (self.statements >= self.statementBudget()) return null;
         self.statements += 1;
         const start = self.index;
         var expected: std.ArrayList(u8) = .empty;
@@ -133,6 +135,13 @@ const Walker = struct {
         if (self.available()) self.index += 1;
         self.skipNewlines();
         return .{ .start = start, .end = end, .colon = self.is(end - 1, ":"), .nested_function = nested_function };
+    }
+
+    /// Every visited statement consumes at least one token, so the token count
+    /// is a non-truncating bound for this walk; the floor keeps small sources
+    /// on the historical allowance.
+    fn statementBudget(self: *const Walker) usize {
+        return @max(self.input.tokens.len + 1, min_statement_budget);
     }
 
     fn recordReturn(self: *Walker, header: Statement) std.mem.Allocator.Error!Flow {
@@ -453,6 +462,20 @@ fn check(comptime source: []const u8, expected: struct { count: usize, always_re
     try std.testing.expectEqual(expected.count, result.returns.items.len);
 }
 
+fn checkGenerated(generator: anytype, expected: struct { count: usize, always_returns: bool, complete: bool = true }) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var source: std.ArrayList(u16) = .empty;
+    try generator(allocator, &source);
+    const tokens = try lexer.lex(allocator, source.items);
+    var result = try analyze(allocator, .{ .source = source.items, .tokens = tokens, .body = .{ .start = .{ .offset = 0, .line = 0, .character = 0 }, .end = .{ .offset = source.items.len, .line = 0, .character = 0 } } });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(expected.complete, result.complete);
+    try std.testing.expectEqual(expected.always_returns, result.always_returns);
+    try std.testing.expectEqual(expected.count, result.returns.items.len);
+}
+
 test "return flow requires a complete conditional or a later unconditional return" {
     try check("if flag:\n    return Node.new()\n", .{ .count = 1, .always_returns = false });
     try check("if flag:\n    return Node.new()\nelse:\n    return Node.new()\n", .{ .count = 2, .always_returns = true });
@@ -595,6 +618,19 @@ test "return flow grows delimiter stacks and rejects deep mismatches" {
     try check(grouped, .{ .count = 1, .always_returns = true });
     try check(grouped ++ "]", .{ .count = 0, .always_returns = false, .complete = false });
     try check(grouped[0 .. grouped.len - 1], .{ .count = 0, .always_returns = false, .complete = false });
+}
+
+test "return flow analyzes more statements than the former fixed budget" {
+    const generator = struct {
+        fn call(allocator: std.mem.Allocator, source: *std.ArrayList(u16)) !void {
+            const line = std.unicode.utf8ToUtf16LeStringLiteral("if flag:\n    return Node.new()\n");
+            // 66,000 sequential branches exceed the historical 65,536-statement
+            // ceiling; the budget now grows with the token count.
+            for (0..66_000) |_| try source.appendSlice(allocator, line);
+            try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("return Node.new()\n"));
+        }
+    };
+    try checkGenerated(generator.call, .{ .count = 66_001, .always_returns = true });
 }
 
 fn exerciseFlowAllocations(allocator: std.mem.Allocator, input: Input) !void {
