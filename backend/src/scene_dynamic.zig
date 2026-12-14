@@ -831,44 +831,50 @@ const Walk = struct {
         const input = self.input;
         const tokens = input.tokens;
         if (begin >= end) return null;
-        if ((input.is(begin, "get_node") or input.is(begin, "get_node_or_null")) and end >= begin + 4 and
-            input.is(begin + 1, "(") and input.is(end - 1, ")"))
-        {
-            const first = begin + 2;
-            const limit = end - 1;
-            if (first >= limit) return null;
-            return self.staticPathExpression(first, limit, 0);
-        }
-        if (input.is(begin, "self") and input.is(begin + 1, ".")) return self.nodePath(begin + 2, end);
         var tree = (try receiver.between(self.allocator, input.source, tokens, .{ .start = begin, .end = end })) orelse return null;
         defer tree.deinit();
-        const root = tree.nodes.items[tree.root].value;
-        if (root == .node_path) {
-            const bounds = root.node_path;
-            if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
-            const raw = input.source[bounds.start..bounds.end];
-            if (raw[0] == '%') {
-                if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
-                if (!input.bareUniqueAllowed()) return null;
-                return raw;
+        if (try receiver.SceneChain.collect(self.allocator, input.source, tokens, &tree, tree.root)) |collected| {
+            var chain = collected;
+            defer chain.deinit(self.allocator);
+            var path: std.ArrayList(u16) = .empty;
+            defer path.deinit(self.allocator);
+            if (chain.atom) |bounds| {
+                const atom = (try self.nodePathAtom(bounds)) orelse return null;
+                if (chain.calls.items.len == 0) return atom;
+                if (!try receiver.SceneChain.append(self.allocator, &path, atom)) return null;
             }
-            // `$^"Panel"` and `$@"Panel"` are prefixed NodePath literals; the
-            // prefix is the token directly before the recorded string.
-            if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
-                const index = tokenAt(tokens, bounds.start) orelse return null;
-                if (!input.prefixedPathLiteral(index) or tokens[index + 1].start != bounds.start + 1) return null;
-                return self.quotedPath(raw[1..]);
+            while (chain.calls.pop()) |index| {
+                const node = tree.nodes.items[index];
+                const target = tree.nodes.items[node.value.call];
+                const argument = (try self.staticPathExpression(target.end + 1, node.end - 1, 0)) orelse return null;
+                defer self.allocator.free(argument);
+                if (!try receiver.SceneChain.append(self.allocator, &path, argument)) return null;
             }
-            if (raw[0] == '"' or raw[0] == '\'') return try self.quotedPath(raw);
+            return try path.toOwnedSlice(self.allocator);
+        }
+        if (self.topLevel(begin, end, "%") != null) return self.staticPathExpression(begin, end, 0);
+        return null;
+    }
+
+    fn nodePathAtom(self: *Walk, bounds: receiver.Bounds) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        const tokens = input.tokens;
+        if (bounds.end > input.source.len or bounds.start >= bounds.end) return null;
+        const raw = input.source[bounds.start..bounds.end];
+        if (raw[0] == '%') {
+            if (raw.len > 1 and (raw[1] == '"' or raw[1] == '\'')) return null;
+            if (!input.bareUniqueAllowed()) return null;
             return raw;
         }
-        // A formatted path such as `"Panel/%s" % NAME` only becomes a path
-        // when the format proves every placeholder; a plain string assignment
-        // is not a path alias, so only a top-level `%` enters this fold.
-        if (self.topLevel(begin, end, "%") != null) {
-            if (try self.staticPathExpression(begin, end, 0)) |path| return path;
+        // `$^"Panel"` and `$@"Panel"` are prefixed NodePath literals; the
+        // prefix is the token directly before the recorded string.
+        if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
+            const index = tokenAt(tokens, bounds.start) orelse return null;
+            if (!input.prefixedPathLiteral(index) or tokens[index + 1].start != bounds.start + 1) return null;
+            return self.quotedPath(raw[1..]);
         }
-        return null;
+        if (raw[0] == '"' or raw[0] == '\'') return try self.quotedPath(raw);
+        return raw;
     }
 
     fn enter(self: *Walk, start: Origin, depth: usize) std.mem.Allocator.Error!bool {
