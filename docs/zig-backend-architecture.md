@@ -1361,7 +1361,9 @@ node rename while the constructed script does not intercept the property: a scri
 `GDScriptInstance::set` in both engine generations, so the node stays unproven instead of being
 attached under a guessed path. The same check applies to `set_name(...)` when the script declares its
 own `set_name`. An explicit local type must match the constructed script type or an indexed native
-ancestor. Within a directly enclosing `if` suite, the walk can follow
+ancestor; the ancestor walk is cycle-safe and bounded by the catalog size, accepts ancestors above
+`Node` (such as `Object`), and still requires the constructed value itself to be a `Node` because
+`add_child` does. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true`.
 Godot 4's `child.reparent(new_parent)` and `child.reparent(new_parent, <literal bool>)` move an
 already attached, explicitly named child: the child keeps its name and only its parent path
