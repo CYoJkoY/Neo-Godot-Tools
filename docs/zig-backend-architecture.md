@@ -1386,8 +1386,15 @@ An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
 tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
-side is a runtime value, while a chain with no deciding literal stays undecided. Number literals are only decided when their text matches, since different spellings can
-compare equal at runtime. An `elif` is evaluated only when every earlier branch is provably false, and
+side is a runtime value, while a chain with no deciding literal stays undecided. A lone literal is
+decided by the engine's truthiness: `null`, an empty string and a zero integer or float are false,
+while every other number or string is true. Comparisons of two literals use their values, not their
+spelling: integers fold through the selected generation's literal rules (`0x10` is `16`, `0b101` is
+`5`), an int/float pair compares by numeric value (`1 == 1.0`), and strings compare after escape
+decoding (`"a" == "\u0061"`). Equality across an int/float pair is only claimed when the integer is
+exactly representable as an `f64`, and a number compared with a string stays undecided, since the
+engine's cross-type ordering is not modeled. Godot 4's `!` negation is accepted; Godot 3 has no such
+operator and leaves the condition undecided. An `elif` is evaluated only when every earlier branch is provably false, and
 an `else` is followed only in that case too; when an earlier branch is provably taken, later `elif`
 and `else` suites are dead and their attachments are discarded. Nested suites are tracked with one
 indent-managed frame per open `if`/`elif`/`else` chain, so a provably true branch can contain further
