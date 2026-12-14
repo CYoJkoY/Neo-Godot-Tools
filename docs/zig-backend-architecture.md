@@ -1789,6 +1789,14 @@ only `<` and `>` in Godot 3; `RID` supports all four in both; and `Object` compa
 Godot 3. Godot 3 dispatches ordered comparison on the left operand, so only `String < NodePath` and
 `String <= NodePath` are registered; the corresponding `>` and `>=` crash Godot 3.6.2, so they stay
 unresolved instead of being marked valid, and a `NodePath` left operand never orders.
+Membership (`in`) also infers `bool` only for registered combinations. Both generations accept any
+key or element type against `Dictionary` and `Array`. Godot 4 registers `String`/`StringName` in
+`String`/`StringName`, property names (`String`/`StringName`) in `Object`, and element lookups in
+packed arrays: numbers in every numeric packed array, `String`/`StringName` in
+`PackedStringArray`, and `Vector2`/`Vector3`/`Color`/`Vector4` in their matching packed arrays.
+Godot 3's `Variant::in` accepts only `String` in `String`, any index type in `Object`, numbers in
+`PoolByteArray`/`PoolIntArray`/`PoolRealArray`, `String` in `PoolStringArray`, and
+`Vector2`/`Vector3`/`Color` in their matching pool arrays. Other pairs stay unresolved.
 A conditional resolves only
 when both branches resolve to the same value. Dynamic or `Variant` results, mixed-branch
 conditionals, unresolved operators and malformed groups stay unresolved. This receiver model
