@@ -2480,7 +2480,19 @@ pub const Store = struct {
             .conditional => |operation| {
                 const left = (try self.expressionValue(file, tree, operation.when_true, api, depth + 1)) orelse return null;
                 const right = (try self.expressionValue(file, tree, operation.when_false, api, depth + 1)) orelse return null;
-                return if (std.meta.eql(left, right)) left else null;
+                if (std.meta.eql(left, right)) return left;
+                // Both generations keep the wider branch type when one branch's
+                // type is compatible with the other's: the ternary narrows to
+                // the common ancestor instead of falling back to Variant.
+                // Only plain native results participate, because script
+                // branches with unrelated scripts are Variant in the engine.
+                if (left.script != null or right.script != null) return null;
+                const catalog = api orelse return null;
+                const left_name = left.native orelse return null;
+                const right_name = right.native orelse return null;
+                if (engine_api.isSubclass(catalog, left_name, right_name)) return catalogValue(right_name, catalog);
+                if (engine_api.isSubclass(catalog, right_name, left_name)) return catalogValue(left_name, catalog);
+                return null;
             },
             .cast => |cast| {
                 const annotation = typeAnnotation(file, cast.target) orelse return null;
@@ -3060,8 +3072,11 @@ test "operator and conditional expressions carry only established result types i
             "func make(flag):\n    return Control.new() if flag else Control.new()\n" ++
                 "func run(flag):\n" ++
                 "    (Control.new() if flag else Control.new()).show()\n" ++
-                "    (Control.new() if flag else Node.new()).show()\n" ++
+                "    (Button.new() if flag else Control.new()).show()\n" ++
+                "    (Control.new() if flag else Node.new()).get_parent()\n" ++
+                "    (Node.new() if flag else Resource.new()).get_parent()\n" ++
                 "    var choice := Control.new() if flag else Control.new()\n    choice.show()\n" ++
+                "    var widened := Button.new() if flag else Control.new()\n    widened.show()\n" ++
                 "    var message := 'hello' + ' world'\n    message.length()\n" ++
                 "    (1 + 2 * 3).probe\n    (1 + 2.5).probe\n    (-3).probe\n" ++
                 "    (2 / 3).probe\n    (2.0 / 3).probe\n    (2 ** 3).probe\n" ++
@@ -3070,9 +3085,10 @@ test "operator and conditional expressions carry only established result types i
                 "    make(flag).show()\n",
         );
         try store.put(1, uri, source);
-        inline for (.{ "(Control.new() if flag else Control.new()).show", "choice.show", "make(flag).show" }) |expression| {
+        inline for (.{ "(Control.new() if flag else Control.new()).show", "(Button.new() if flag else Control.new()).show", "choice.show", "widened.show", "make(flag).show" }) |expression| {
             try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
         }
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(Control.new() if flag else Node.new()).get_parent"), catalog.value, "Node", true);
         inline for (.{ "message.length", "('value %s' % 1).length" }) |expression| {
             try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "String", true);
         }
@@ -3084,7 +3100,7 @@ test "operator and conditional expressions carry only established result types i
         }
         try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(1 < 2 and not false).probe"), catalog.value, "bool", true);
         try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(2 ** 3).probe"), catalog.value, if (godot3) null else "int", true);
-        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(Control.new() if flag else Node.new()).show"), catalog.value, null, true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(Node.new() if flag else Resource.new()).get_parent"), catalog.value, null, true);
         try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("(1 + 'text').probe"), catalog.value, null, true);
     }
 }
