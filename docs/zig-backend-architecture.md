@@ -1525,9 +1525,13 @@ construction invalidates the factory. An `if`/`elif`/`else` chain is followed to
 that can run must return a value, and every returned value must be the same provable construction
 (shared across the whole factory body, so a non-exhaustive chain can still be completed by a later
 `return` of the same construction). A literal condition decides its branch, so the other branch is
-dead and skipped; an exhaustive chain whose branches all return ends the body. A branch that can
-fall through, returns a different construction, or contains an unprovable statement keeps the
-factory unproven. Any other
+dead and skipped; an exhaustive chain whose branches all return ends the body. A condition over a
+local the chain may have rebound is not decided, so every branch stays reachable. Bindings after a
+chain are merged across the paths that continue past it: a name keeps its construction only when
+every continuing path (including the implicit path where no branch ran) agrees, and otherwise becomes
+unknown. An inline suite (`if flag: result = node`) follows the same merge. A branch that can
+fall through with a different construction, returns a different construction, or contains an
+unprovable statement keeps the factory unproven. Any other
 reachable statement in the factory body, including a method call or an assignment to an
 unknown name, keeps the factory unproven. An unconditional `return` in a helper body ends the walk at that level, so statements after it never invalidate the graph established before it. Deferred, non-dominating conditional, multiply assigned,
 owner-relative or otherwise unprovable graph changes do not produce concrete dynamic nodes. A lookup affected by

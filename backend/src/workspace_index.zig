@@ -4248,7 +4248,66 @@ test "dynamic scene attachment accepts the readable-name argument only as a lite
     }
 }
 
-test "dynamic scene factories forward plain parameters and null defaults but not other defaults or side effects" {
+test "dynamic scene factories merge only continuing paths and isolate each call" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    for ([_]bool{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const widget = root ++ "/widget.gd";
+        const caller = root ++ "/caller.gd";
+        try store.put(1, widget, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        for ([_]struct { []const u8, bool }{
+            .{ "\tif flag:\n\t\tresult = other\n\treturn result", false },
+            .{ "\tif flag: result = other\n\treturn result", false },
+            .{ "\tif flag: result = other\n\telse: return result\n\treturn node", true },
+            .{ "\tif flag: var local = node\n\treturn local", false },
+            .{ "\tif flag:\n\t\tresult = other\n\telse:\n\t\tresult = node\n\treturn result", false },
+            .{ "\tresult = other\n\tif flag:\n\t\tresult = node\n\telse:\n\t\tresult = node\n\treturn result", true },
+            .{ "\tresult = other\n\tif flag:\n\t\tresult = node\n\telif other_flag:\n\t\tresult = node\n\telse:\n\t\tresult = node\n\treturn result", true },
+            .{ "\tresult = other\n\tif flag:\n\t\tresult = node\n\telif other_flag:\n\t\tresult = node\n\treturn result", false },
+            .{ "\tresult = other\n\tif true: result = node\n\telse: return null\n\treturn result", true },
+            .{ "\tif flag:\n\t\tif flag: result = other\n\treturn result", false },
+            .{ "\tif flag:\n\t\tresult = other\n\t\treturn node\n\treturn result", true },
+            .{ "\tif flag: result = other\n\tresult = node\n\treturn result", true },
+            .{ "\tif flag: result = other\n\treturn node", true },
+            .{ "\tif flag: result = null\n\treturn result", false },
+            // A condition over a local the earlier chain may have rebound is
+            // not decided: the conservative answer is an unproven factory.
+            .{ "\tif flag: flag = false\n\tif flag: return other\n\treturn node", false },
+            .{ "\tif true: flag = false\n\tif flag: return other\n\treturn node", false },
+            // The condition is not decidable, but both paths return the same
+            // construction, so the factory result is still provable.
+            .{ "\tif check(node): return node\n\treturn node", true },
+            .{ "\treturn capture()\nfunc capture():\n\treturn node", false },
+            // More arguments than declared parameters (and no rest parameter)
+            // and a missing argument both leave the factory unproven.
+            .{ "\treturn forward(node, other)\nfunc forward(value):\n\treturn value", false },
+            .{ "\treturn forward(node)\nfunc forward(value, missing):\n\treturn value", false },
+        }) |case| {
+            const script = try std.fmt.allocPrint(allocator, "extends Control\nvar flag: bool\nfunc run():\n" ++
+                "\tvar child = wrapper(preload(\"res://widget.gd\").new(), Node.new())\n" ++
+                "\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\n" ++
+                "func wrapper(node, other):\n\tvar result = node\n{s}\n", .{case[0]});
+            defer allocator.free(script);
+            const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, script);
+            defer allocator.free(source);
+            try store.put(store.revision + 1, caller, source);
+            const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, caller, offset, true, true);
+            errdefer std.debug.print("factory body {s}\n", .{case[0]});
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) try std.testing.expectEqualStrings(widget, result.locations[0].uri);
+        }
+    }
+}
+
+test "dynamic scene factories forward parameters and require matching return origins" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
@@ -4319,6 +4378,11 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             // A branch that mutates bindings must not leak them into the
             // following branch or the code after the chain.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\tvar result = node\n\t\treturn result\n\telse:\n\t\treturn result\n", .expected = false },
+            // A callee does not inherit the caller's locals: only its own
+            // parameters are visible, so an unbound name inside the helper
+            // cannot resolve even though the caller binds it.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\treturn forward(node)\nfunc forward(value):\n\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar local = node\n\treturn forward(node)\nfunc forward(value):\n\treturn local\n", .expected = false },
         }) |case| {
             // Godot 3 has no rest parameter in user functions.
             if (comptime (godot3 and std.mem.indexOf(u8, case.helper, "...") != null)) continue;

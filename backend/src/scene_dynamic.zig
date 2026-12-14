@@ -1356,8 +1356,15 @@ const Walk = struct {
         const parameter_total = if (params.rest != null) declared - 1 else declared;
         const argument_total = arguments.count() orelse return null;
         if (argument_total > parameter_total and params.rest == null) return null;
-        const saved = self.parameters.items.len;
-        defer self.parameters.shrinkRetainingCapacity(saved);
+        // A callee never sees the caller's locals: argument expressions are
+        // evaluated in the caller, then the bindings are replaced by the
+        // callee's parameters and restored when the factory returns.
+        const saved = try self.allocator.dupe(Parameter, self.parameters.items);
+        defer {
+            self.parameters.clearRetainingCapacity();
+            self.parameters.appendSliceAssumeCapacity(saved);
+            self.allocator.free(saved);
+        }
         try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total + 1);
         const values = try self.allocator.alloc(?Expression, parameter_total);
         defer self.allocator.free(values);
@@ -1367,19 +1374,25 @@ const Walk = struct {
         for (0..parameter_total) |index| {
             const declaration = expected.get(index) orelse return null;
             if (index >= argument_total) {
+                // GDScript rejects a call that omits a parameter without a
+                // default, so such a call is not a valid construction.
+                if (defaultExpression(target_input, declaration) == null) return null;
                 values[index] = try self.defaultValue(target_input, declaration, depth);
                 continue;
             }
             const argument = arguments.get(index) orelse return null;
             values[index] = if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) null else (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
         }
-        if (params.rest) |rest| {
+        if (params.rest != null) {
             // The rest parameter is an array of the extra arguments: it only
             // stays provable when every collected argument is a provable
             // construction (or a literal null).
             for (parameter_total..argument_total) |index| {
                 if (!try self.restArgument(caller, arguments, index, depth)) return null;
             }
+        }
+        self.parameters.clearRetainingCapacity();
+        if (params.rest) |rest| {
             try self.parameters.append(self.allocator, .{ .name = target_input.text(rest + 1), .value = null });
         }
         for (values, 0..) |value, index| {
@@ -1454,6 +1467,46 @@ const Walk = struct {
         return true;
     }
 
+    /// The value a name has on the current path: its latest binding, or null
+    /// when the path does not bind it to a constructor.
+    fn effective(self: *const Walk, name: []const u16) ?Expression {
+        var index = self.parameters.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (std.mem.eql(u16, self.parameters.items[index].name, name)) return self.parameters.items[index].value;
+        }
+        return null;
+    }
+
+    /// Merges the bindings of one path that continues past a chain. The first
+    /// path seeds one entry per name visible before the chain; every later
+    /// path keeps a value only when it matches, and clears it to unknown
+    /// otherwise. Names declared inside the chain are dropped: they are out of
+    /// scope after it.
+    fn mergePath(self: *Walk, merged: *std.ArrayList(Parameter), ready: *bool, base: usize) std.mem.Allocator.Error!void {
+        if (!ready.*) {
+            var index: usize = 0;
+            while (index < base) : (index += 1) {
+                const name = self.parameters.items[index].name;
+                var shadowed = false;
+                for (self.parameters.items[index + 1 .. base]) |later| {
+                    if (std.mem.eql(u16, later.name, name)) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if (shadowed) continue;
+                try merged.append(self.allocator, .{ .name = name, .value = self.effective(name) });
+            }
+            ready.* = true;
+            return;
+        }
+        for (merged.items) |*entry| {
+            const value = self.effective(entry.name);
+            if (!std.meta.eql(entry.value, value)) entry.value = null;
+        }
+    }
+
     /// Walks one suite of a factory body at `indent`. Every returned value is
     /// merged into `agreed`, which is shared by the whole factory walk: a
     /// construction returned by some branch but not all of them stays valid
@@ -1498,6 +1551,16 @@ const Walk = struct {
         defer self.factory_nesting -= 1;
         const input = self.input;
         const tokens = input.tokens;
+        // Each branch starts from the same bindings. When the chain falls
+        // through, the bindings of every path that continues are merged, so a
+        // name keeps a value only when all of them agree; a name bound
+        // differently (or not at all) on one path becomes unknown.
+        const base = self.parameters.items.len;
+        const parameters = try self.allocator.dupe(Parameter, self.parameters.items);
+        defer self.allocator.free(parameters);
+        var merged: std.ArrayList(Parameter) = .empty;
+        defer merged.deinit(self.allocator);
+        var ready = false;
         var exhaustive = false;
         var taken = false;
         var falls_through = false;
@@ -1519,6 +1582,9 @@ const Walk = struct {
                 exhaustive = true;
             } else {
                 truth = self.headerTruth(header, colon);
+                // A condition over a local the factory may have rebound is
+                // not decidable, so the branch stays open.
+                if (truth != null and self.conditionTouches(header + 1, colon, parameters)) truth = null;
             }
             const dead = taken or (truth != null and !truth.?);
             const settles = otherwise or (truth != null and truth.?);
@@ -1531,9 +1597,17 @@ const Walk = struct {
                     const step = try self.factoryStep(colon + 1, end, depth) orelse return .unproven;
                     if (step.returned) {
                         if (!agree(agreed, step.value)) return .unproven;
+                        // A returning path does not continue past the chain, so
+                        // its bindings are never merged with the others.
                         if (settles) taken = true;
-                    } else falls_through = true;
+                    } else {
+                        falls_through = true;
+                        try self.mergePath(&merged, &ready, base);
+                        if (settles) taken = true;
+                    }
                 }
+                self.parameters.shrinkRetainingCapacity(base);
+                try self.parameters.appendSlice(self.allocator, parameters);
                 continue;
             }
             self.skipNewlines(cursor);
@@ -1543,18 +1617,29 @@ const Walk = struct {
                 self.skipSuite(cursor, indent);
                 continue;
             }
-            const saved = self.parameters.items.len;
+            self.parameters.shrinkRetainingCapacity(base);
+            try self.parameters.appendSlice(self.allocator, parameters);
             const outcome = try self.factorySuite(cursor, suite_indent, depth + 1, agreed);
-            self.parameters.shrinkRetainingCapacity(saved);
             self.skipSuite(cursor, indent);
             switch (outcome) {
                 .unproven => return .unproven,
                 .returned => {
                     if (settles) taken = true;
                 },
-                .fell_through => falls_through = true,
+                .fell_through => {
+                    falls_through = true;
+                    try self.mergePath(&merged, &ready, base);
+                    if (settles) taken = true;
+                },
             }
         }
+        self.parameters.shrinkRetainingCapacity(base);
+        // A chain without an `else` and without a provably true branch can
+        // also be skipped entirely; that path keeps the bindings from before
+        // the chain. Merging it is what makes a branch-local reassignment
+        // unknown after the chain instead of silently reusing the old value.
+        if (!exhaustive) try self.mergePath(&merged, &ready, base);
+        if (ready) try self.parameters.appendSlice(self.allocator, merged.items);
         if (exhaustive and !falls_through) return .terminates;
         return .continues;
     }
@@ -1610,6 +1695,20 @@ const Walk = struct {
         const input = self.input;
         if ((!input.is(begin, "if") and !input.is(begin, "elif")) or colon <= begin + 1) return null;
         return self.conditionTruth(begin + 1, colon);
+    }
+
+    /// Whether a condition names one of `bindings`, whose value a branch may
+    /// have changed: a literal is decidable on its own, but `flag` after
+    /// `flag = false` is not.
+    fn conditionTouches(self: *const Walk, begin: usize, end: usize, bindings: []const Parameter) bool {
+        const input = self.input;
+        for (begin..end) |index| {
+            if (input.tokens[index].kind != .identifier) continue;
+            for (bindings) |binding| {
+                if (std.mem.eql(u16, binding.name, input.text(index))) return true;
+            }
+        }
+        return false;
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
