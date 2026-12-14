@@ -1781,12 +1781,17 @@ pub const Store = struct {
             start += 1;
         }
         if (end == start + 1 and file.snapshot.tokens[start].kind == .number) {
-            const value = container_literal.integerLiteral(text(file, start), self.godot3) orelse return null;
-            if (sign == null) return .{ .integer = value };
-            if (value == 0) return .{ .integer = 0 };
-            // A signed literal must not wrap around i64.
-            if (sign.? and value == std.math.minInt(i64)) return null;
-            return .{ .integer = if (sign.?) -value else value };
+            const spelling = text(file, start);
+            if (container_literal.integerLiteral(spelling, self.godot3)) |value| {
+                if (sign == null) return .{ .integer = value };
+                if (value == 0) return .{ .integer = 0 };
+                // A signed literal must not wrap around i64.
+                if (sign.? and value == std.math.minInt(i64)) return null;
+                return .{ .integer = if (sign.?) -value else value };
+            }
+            const value = container_literal.floatLiteral(spelling, self.godot3) orelse return null;
+            if (sign == null) return .{ .float = value };
+            return .{ .float = if (sign.?) -value else value };
         }
         if (sign != null) return null;
         if (end == begin + 1) {
@@ -1844,7 +1849,7 @@ pub const Store = struct {
         defer {
             for (arguments.items) |argument| switch (argument) {
                 .string => |value| self.allocator.free(value),
-                .integer => {},
+                .integer, .float => {},
             };
             arguments.deinit(self.allocator);
         }
@@ -1861,7 +1866,7 @@ pub const Store = struct {
             const value = (try self.formatArgument(file, begin, end, depth + 1)) orelse return null;
             try arguments.append(self.allocator, value);
         }
-        return format_expression.format(self.allocator, base, arguments.items);
+        return format_expression.format(self.allocator, base, arguments.items, self.godot3);
     }
 
     /// Resolves an identifier used as a path segment to a same-file
@@ -4605,6 +4610,7 @@ test "provable format expressions fold into static scene paths" {
             "[node name=\"Item1000\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Item7\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Item-7\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"Item00001\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n" ++
             "[node name=\"Sub2\" type=\"Control\" parent=\"Panel/Marker\"]\n" ++
             "[node name=\"Unique\" type=\"Control\" parent=\".\"]\nunique_name_in_owner = true\n");
@@ -4655,10 +4661,13 @@ test "provable format expressions fold into static scene paths" {
             // An array literal supplies one argument per placeholder, mixing
             // strings and integers.
             .{ "", "\tget_node(\"Panel/%s/Sub%d\" % [\"Marker\", 2]).add_child(child)\n\tget_node(\"Panel/Marker/Sub2/Made\").marker\n", true },
-            // Flags, width and precision change the output and stay unproven,
-            // as do the directive spellings Godot rejects.
-            .{ "", "\tget_node(\"Panel/%05d\" % 1).add_child(child)\n\t$Panel/00001/Made.marker\n", false },
-            .{ "", "\tget_node(\"Panel/%.3d\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
+            // Flags and width are applied exactly as the engine applies them.
+            .{ "", "\tget_node(\"Panel/Item%05d\" % 1).add_child(child)\n\tget_node(\"Panel/Item00001/Made\").marker\n", true },
+            // Precision only affects floating-point directives.
+            .{ "", "\tget_node(\"Panel/Item%.3d\" % 1).add_child(child)\n\tget_node(\"Panel/Item1/Made\").marker\n", true },
+            // A float whose expansion would need rounding stays unproven.
+            .{ "", "\tget_node(\"Panel/Item%.2f\" % 0.125).add_child(child)\n\t$Panel/Item0.12/Made.marker\n", false },
+            // The directive spellings Godot rejects stay unproven.
             .{ "", "\tget_node(\"Panel/%i\" % 1).add_child(child)\n\t$Panel/1/Made.marker\n", false },
             // A string is not a number for an integer directive.
             .{ "", "\tget_node(\"Panel/%d\" % \"1\").add_child(child)\n\t$Panel/1/Made.marker\n", false },
