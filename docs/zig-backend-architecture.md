@@ -1473,6 +1473,9 @@ construction; a computed method name, a computed argument or any other deferred 
 unproven. An inline construction (`add_child(preload("res://widget.gd").new())`) is proven like a
 `var` initializer, but it has no name of its own: unless the script named it first, the attachment
 does not produce a path and the call stays unproven.
+A fully parenthesized construction folds like its content
+(`attach((preload("res://widget.gd").new()))`), the same rule path arguments already follow; a
+partial wrap such as `(a) + (b)` is not a single construction and stays unproven.
 Godot 4's `add_child.call_deferred(child)` and
 `$Panel.add_child.call_deferred(child, <literal bool>)` method forms are equivalent and follow the
 same conservative argument rules; computed flags and non-`add_child` methods remain unproven.
