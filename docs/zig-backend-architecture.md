@@ -1360,7 +1360,12 @@ node rename while the constructed script does not intercept the property: a scri
 (including its setter) or a `_set` override handles the assignment itself, matching
 `GDScriptInstance::set` in both engine generations, so the node stays unproven instead of being
 attached under a guessed path. The same check applies to `set_name(...)` when the script declares its
-own `set_name`. An explicit local type must match the constructed script type or an indexed native
+own `set_name`. Godot 4's `&"..."` StringName prefix is accepted before the argument; Godot 3 has no
+StringName literal (`&` is the bitwise operator there), so the prefix is only recognized in Godot 4.
+The name argument folds like a path argument: plain string literals, class constants, in-scope
+unreassigned locals joined by `+`, and `%` formatting with provable string or integer arguments all
+name the node. A folded name that is empty or contains a path separator or another character the
+engine rejects as a node name stays unproven. An explicit local type must match the constructed script type or an indexed native
 ancestor; the ancestor walk is cycle-safe and bounded by the catalog size, accepts ancestors above
 `Node` (such as `Object`), and still requires the constructed value itself to be a `Node` because
 `add_child` does. Within a directly enclosing `if` suite, the walk can follow
@@ -1543,7 +1548,11 @@ each supplied argument must be a plain local node, a provable inline constructio
 caller, it is bound to the parameter as a local of the helper body, and the helper's `add_child` then
 attaches it. An inline construction is read in the caller and becomes a fresh dynamic node, so a
 helper that names it (`child.name = "Widget"`) still attaches it; an argument that is neither a local
-nor a provable construction stays unproven. Omitted trailing parameters use their declared defaults exactly like factories: a
+nor a provable construction stays unproven. An argument that folds to a string or integer scalar is
+bound as a value too, so `func attach(child, label): child.name = label` called as
+`attach(made, NAME + "Node")` names the node with the caller's `NAME`, and a `%` placeholder in the
+helper body can reuse an integer argument. A parameter shadows a class constant of the same name,
+and the argument expression is folded in the caller's file, not the helper's. Omitted trailing parameters use their declared defaults exactly like factories: a
 provable construction default is bound as a new local, a literal `null` or an unprovable default
 binds nothing, and a parameter without a default leaves the helper unproven. A default evaluated
 while an enclosing factory is active restores that factory's parameter bindings afterwards. A helper
