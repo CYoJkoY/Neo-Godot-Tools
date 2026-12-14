@@ -1688,6 +1688,9 @@ Literal-origin selection currently applies to inferred values; an explicit untyp
 64-bit values with decimal, hexadecimal or binary digits and valid separators. Constant integer keys
 also fold `+`, `-`, `*`, `/`, `%`, `&`, `|` and `^`, and unary `~`, over those literals and signed
 operands, so `[10, 20][0 + 1]`, `[10, 20][~(-2)]` and `{3 & 1: value}[0 | 1]` select their entries.
+`<<` and `>>` fold only where both engine generations define the Variant operation: a
+non-negative left operand and a shift count in `0..63`. A negative operand or count, or a count of
+64 or more, stays unresolved rather than guessing at undefined native behavior.
 Overflow, division by zero and the minimum signed integer divided or reduced modulo `-1` stay
 unresolved instead of crashing the sidecar. These keys preserve cross-file definitions and completion
 ownership, with links invalidated on edits or removal. Quoted string keys are
