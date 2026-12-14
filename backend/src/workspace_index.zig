@@ -1743,6 +1743,11 @@ pub const Store = struct {
             defer self.allocator.free(base);
             return self.formatPathExpression(file, base, op + 1, end, depth + 1);
         }
+        if (is(file, start, "NodePath") and start + 1 < end and is(file, start + 1, "(") and
+            wrappedExpression(file, start + 1, end))
+        {
+            return self.staticPathExpression(file, start + 2, end - 1, depth + 1);
+        }
         var path: std.ArrayList(u16) = .empty;
         // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
         // on success and still releases the buffer on every `null` return.
@@ -4686,6 +4691,7 @@ test "provable format expressions fold into static scene paths" {
         inline for (.{
             // A single `%s` and a literal `%%` fold to a concrete path.
             .{ "", "\tget_node(\"Panel/%s\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tget_node(NodePath(\"Panel/Marker\")).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "", "\tget_node(\"%%Unique\" % []).add_child(child)\n\t$Unique/Made.marker\n", true },
             // A constant argument folds like a literal.
             .{ "const NAME = \"Marker\"\n", "\tget_node(\"Panel/%s\" % NAME).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
@@ -4801,6 +4807,8 @@ test "direct get_node queries fold constants with the same scope rules" {
         inline for (.{
             // A literal path resolves in both generations.
             .{ "", "\tget_node(\"Panel/Marker\").marker\n", true },
+            .{ "", "\tget_node(NodePath(\"Panel/Marker\")).marker\n", true },
+            .{ "", "\tget_node(NodePath((\"Panel\" + \"/Marker\"))).marker\n", true },
             // A class-level constant folds into a direct `get_node` argument.
             .{ "const BASE = \"Panel/Marker\"\n", "\tget_node(BASE).marker\n", true },
             // A function-local constant declared before the use folds too.

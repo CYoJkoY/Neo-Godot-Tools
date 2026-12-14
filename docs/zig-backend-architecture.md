@@ -1444,6 +1444,7 @@ Member initializers are walked as if they ran before every method, so a member i
 initializer that cannot be modeled is rolled back without leaving calls or attachments behind.
 The parent of `add_child` may also be a literal expression written directly in the statement:
 `$Panel.add_child(child)`, `get_node("Panel").add_child(child)`,
+`get_node(NodePath("Panel")).add_child(child)` (including a wrapped static expression),
 `get_node("Panel/" + "Nested").add_child(child)`, `self.get_node("Panel").add_child(child)`
 and Godot 4's `%Unique.add_child(child)` attach to that path when the whole statement is the call.
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
