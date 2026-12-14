@@ -230,6 +230,39 @@ const Input = struct {
         return null;
     }
 
+    /// String value bound to a helper parameter, if the argument at the call
+    /// site folded to a provable string. Parameters shadow class constants of
+    /// the same name, so the innermost binding wins.
+    fn bindingString(self: Input, index: usize) ?[]const u16 {
+        var cursor = self.bindings.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const binding = self.bindings[cursor];
+            if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
+            return switch (binding.value orelse return null) {
+                .string => |value| value,
+                .integer => null,
+            };
+        }
+        return null;
+    }
+
+    /// Integer value bound to a helper parameter, if the argument at the call
+    /// site folded to a provable integer.
+    fn bindingInteger(self: Input, index: usize) ?i64 {
+        var cursor = self.bindings.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const binding = self.bindings[cursor];
+            if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
+            return switch (binding.value orelse return null) {
+                .integer => |value| value,
+                .string => null,
+            };
+        }
+        return null;
+    }
+
     /// Godot 4's third `add_child` argument: `INTERNAL_MODE_DISABLED` (0),
     /// `INTERNAL_MODE_FRONT` (1) or `INTERNAL_MODE_BACK` (2), as a literal
     /// number or the enum name, optionally qualified as `Node.INTERNAL_MODE_*`.
@@ -255,6 +288,14 @@ const Binding = struct {
     depth: usize,
     node: ?usize = null,
     path: ?[]const u16 = null,
+    /// A scalar argument folded at the call site. The helper body can use it
+    /// as a string segment or a `%` argument, but it never stands for a node.
+    value: ?Value = null,
+};
+
+const Value = union(enum) {
+    string: []const u16,
+    integer: i64,
 };
 
 pub const ResolveHelper = struct {
@@ -622,6 +663,11 @@ const Walk = struct {
         const input = self.input;
         if (depth >= self.token_budget) return null;
         if (begin >= end) return null;
+        // A helper parameter bound at the call site shadows a class constant
+        // of the same name, so the binding is checked before the declaration.
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
+            if (input.bindingString(begin)) |bound| return try self.allocator.dupe(u16, bound);
+        }
         // A fully parenthesized expression folds like its content.
         if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) {
             return self.staticPathExpression(begin + 1, end - 1, depth + 1);
@@ -718,6 +764,7 @@ const Walk = struct {
     fn constantIntegerValue(self: *Walk, index: usize) std.mem.Allocator.Error!?i64 {
         const input = self.input;
         if (index >= input.tokens.len or input.tokens[index].kind != .identifier) return null;
+        if (input.bindingInteger(index)) |bound| return bound;
         const name = input.text(index);
         const found = self.nearestDeclaration(name, index) orelse return null;
         if (!found.constant or !self.visibleConstant(found.index, index)) return null;
@@ -1270,6 +1317,21 @@ const Walk = struct {
         const argument = arguments.get(index) orelse return false;
         if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) return true;
         return (try self.construction(argument.start, argument.end, depth + 1)) != null;
+    }
+
+    /// Folds a helper argument to a scalar the body can reuse: an integer
+    /// literal or constant, or a provable string expression. The string is
+    /// owned by the walk allocator and lives as long as the binding.
+    fn scalarArgument(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?Value {
+        const input = self.input;
+        if (end == begin + 1 and input.tokens[begin].kind == .number) {
+            if (container_literal.integerLiteral(input.text(begin), input.files.godot3)) |value| return .{ .integer = value };
+        }
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
+            if (try self.constantIntegerValue(begin)) |value| return .{ .integer = value };
+        }
+        if (try self.staticPathExpression(begin, end, depth + 1)) |value| return .{ .string = value };
+        return null;
     }
 
     /// Returns a provable constructor expression together with the file that
@@ -2164,18 +2226,33 @@ const Walk = struct {
                 node.path_alias = false;
                 return true;
             }
-            // The name argument is a plain string, or Godot 4's `&"..."`
-            // StringName literal, which the lexer splits into `&` and a string.
-            const string_name = begin + 5 < end and input.is(begin + 4, "&");
-            const literal_index = begin + 4 + @intFromBool(string_name);
-            const name_assignment = end == literal_index + 1 and input.is(begin + 2, "name") and input.is(begin + 3, "=");
-            const name_call = input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and
-                end == literal_index + 2 and input.is(end - 1, ")");
-            if ((name_assignment or name_call) and input.is(begin + 1, ".") and tokens[literal_index].kind == .string) {
-                const literal = input.text(literal_index);
+            // `child.name = <string expression>` or `child.set_name(<string
+            // expression>)`. Godot 4's `&"..."` StringName prefix is one
+            // extra token before the argument; the expression itself folds
+            // like a path argument, so constant concatenation and `%`
+            // formatting are provable too.
+            const string_name = begin + 4 < end and input.is(begin + 4, "&") and !input.files.godot3;
+            const name_assignment = input.is(begin + 2, "name") and input.is(begin + 3, "=");
+            const name_call = input.is(begin + 2, "set_name") and input.is(begin + 3, "(") and input.is(end - 1, ")");
+            var name_begin = begin + 4;
+            var name_end = end;
+            if (string_name) name_begin += 1;
+            if (name_call) {
+                name_end -= 1;
+                if (name_end <= name_begin) return false;
+            }
+            if ((name_assignment or name_call) and input.is(begin + 1, ".")) {
+                const folded = (try self.staticPathExpression(name_begin, name_end, depth + 1)) orelse return false;
                 const node = &result.nodes.items[binding.alias_of orelse node_index];
-                if (literal.len < 3 or literal[0] != literal[literal.len - 1] or std.mem.indexOfAny(u16, literal[1 .. literal.len - 1], &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null or node.initializer == null) return false;
-                node.name = literal[1 .. literal.len - 1];
+                if (node.initializer == null) {
+                    self.allocator.free(folded);
+                    return false;
+                }
+                if (folded.len == 0 or std.mem.indexOfAny(u16, folded, &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null) {
+                    self.allocator.free(folded);
+                    return false;
+                }
+                node.name = folded;
                 node.calls_set_name = node.calls_set_name or name_call;
                 node.name_intercepted = node.name_intercepted or name_assignment;
                 // Renaming an attached node after `add_child` is still
@@ -2277,6 +2354,7 @@ const Walk = struct {
         const data = caller.files.get(caller.files.context, target.file) orelse return false;
         self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files };
         defer self.input = caller;
+        const target_input = self.input;
         if (!self.plainHeader(target.index, self.lineEnd(target.index))) return false;
         const parameters = self.factoryParameters(target.index) orelse return false;
         const expected = Segments{ .input = self.input, .begin = parameters.bounds.start, .end = parameters.bounds.end };
@@ -2311,6 +2389,11 @@ const Walk = struct {
                 continue;
             }
             const argument = arguments.get(index) orelse return false;
+            // A supplied argument is an expression of the caller, so its
+            // constants, locals and formatting fold in the caller's file. The
+            // helper body below runs in the declaring file again.
+            self.input = caller;
+            defer self.input = target_input;
             if (argument.end == argument.start + 1 and caller.tokens[argument.start].kind == .identifier) {
                 if (caller.local(result, first, depth, argument.start)) |binding| {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
@@ -2337,16 +2420,27 @@ const Walk = struct {
             // `attach_to($Panel, child)` binds `parent` to the existing scene
             // node at that path. It is not a new node, so it never enters the
             // dynamic graph; only `parent.add_child(...)` can use it.
-            const path = (try self.nodePath(argument.start, argument.end)) orelse return false;
-            bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
+            if (try self.nodePath(argument.start, argument.end)) |path| {
+                bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
+                continue;
+            }
+            // A scalar argument keeps its folded value so the body can use it
+            // in a name or format. Anything else stays unproven.
+            if (try self.scalarArgument(argument.start, argument.end, depth + 1)) |value| {
+                bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .value = value };
+                continue;
+            }
+            return false;
         }
         if (parameters.rest != null) {
             // The rest array never stands for a single attachable node, so the
             // helper stays provable only when the collected arguments are
             // themselves provable; the parameter itself binds nothing.
+            self.input = caller;
             for (total..supplied) |index| {
                 if (!try self.restArgument(caller, arguments, index, depth)) return false;
             }
+            self.input = target_input;
         }
         self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = bindings };
         try self.helper_stack.append(self.allocator, target);

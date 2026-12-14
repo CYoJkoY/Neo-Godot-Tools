@@ -5638,25 +5638,39 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
             "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
             "[node name=\"Taken\" type=\"Control\" parent=\".\"]\n");
-        inline for ([_]struct { statements: []const u8, expression: []const u8, expected: bool }{
+        inline for ([_]struct { statements: []const u8, expression: []const u8, expected: bool, godot4_only: bool = false }{
             // A rename after attachment only changes the last path segment.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$Second.marker", .expected = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
             // Godot 4's StringName literal names the node like a plain string.
-            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = &\"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(&\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            // Godot 3 has no StringName literal: `&` is the bitwise operator,
+            // so this case only applies to Godot 4.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = &\"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(&\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true, .godot4_only = true },
             // The old path no longer exists after the rename.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$First.marker", .expected = false },
             // Renaming onto an existing node is a collision.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Taken\"\n", .expression = "$Taken.marker", .expected = false },
             // A descendant of the old path would go stale.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Nested\"\n\t$First.add_child(nested)\n\tchild.name = \"Second\"\n", .expression = "$First/Nested.marker", .expected = false },
+            // A name built from provable strings folds like a path argument.
+            .{ .statements = "\tconst BASE = \"Gener\"\n\tvar suffix = \"ated\"\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = BASE + suffix\n\tadd_child(child)\n", .expression = "$Generated.marker", .expected = true },
+            .{ .statements = "\tconst INDEX = 42\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Node%d\" % INDEX\n\tadd_child(child)\n", .expression = "$Node42.marker", .expected = true },
+            // `set_name` takes the same expression after its parentheses. The
+            // node needs a name before it is attached, so it is named first.
+            .{ .statements = "\tconst NAME = \"Called\"\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.set_name(NAME)\n", .expression = "$Called.marker", .expected = true },
+            // A reassigned local is not a provable name.
+            .{ .statements = "\tvar suffix = \"ated\"\n\tsuffix = other\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Gener\" + suffix\n\tadd_child(child)\n", .expression = "$Generated.marker", .expected = false },
+            // A path separator in a folded name is not a valid node name.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Parent\" + \"/Child\"\n\tadd_child(child)\n", .expression = "$Parent/Child.marker", .expected = false },
         }) |case| {
+            if (comptime (godot3 and case.godot4_only)) continue;
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++ case.statements ++ "\t" ++ case.expression ++ "\n");
             try store.put(store.revision + 1, root ++ "/caller.gd", source);
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case.expected, result.resolved);
             if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+            if (godot3) break;
         }
     }
 }
@@ -5711,6 +5725,58 @@ test "dynamic scene reparent moves an attached child under a provable parent" {
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(expected, result.resolved);
             if (expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "helper arguments fold caller constants instead of same named helper constants" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/helpers.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Control\n" ++
+                "const NAME = \"Shadowed\"\n" ++
+                "func attach(child, label):\n" ++
+                "\tchild.name = label\n" ++
+                "\tadd_child(child)\n" ++
+                "func attach_path(child, parent):\n" ++
+                "\tparent.add_child(child)\n",
+        ));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends \"res://helpers.gd\"\n" ++
+                "const NAME = \"Caller\"\n" ++
+                "func run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tattach(made, NAME + \"Node\")\n" ++
+                "\t$CallerNode.marker\n" ++
+                "\t$ShadowedNode.marker\n" ++
+                "func run_path():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tmade.name = \"Nested\"\n" ++
+                "\tattach_path(made, $Panel)\n" ++
+                "\t$Panel/Nested.marker\n",
+        );
+        try store.put(3, root ++ "/caller.gd", source);
+        inline for (.{
+            .{ "$CallerNode.marker", true },
+            .{ "$ShadowedNode.marker", false },
+            .{ "$Panel/Nested.marker", true },
+        }) |case| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(case[0]);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[1], result.resolved);
+            if (case[1]) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
         }
     }
 }
