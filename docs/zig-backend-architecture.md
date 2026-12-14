@@ -1825,8 +1825,12 @@ Godot 4's content-test form `x not in y` parses as `not (x in y)`: the `not` tok
 logical negation. The receiver tree keeps the `not` unary wrapping the `in` binary, spanning the
 whole content test from the left operand. Godot 3's parser rejects the form (`Expected ')'
 in expression`), so it only ever occurs in Godot 4 sources.
-A conditional resolves only
-when both branches resolve to the same value. Dynamic or `Variant` results, mixed-branch
+A conditional resolves when both branches resolve to the same value, and otherwise keeps the
+wider branch type when one branch's plain native type is an ancestor of the other's, matching the
+engine's ternary reduction in both generations (`Button.new() if flag else Control.new()` is
+`Control`, while unrelated types such as `Node` and `Resource` stay `Variant`). Branches carrying
+script types do not widen this way, since two unrelated scripts are `Variant` in the engine.
+Dynamic or `Variant` results, mixed-branch
 conditionals, unresolved operators and malformed groups stay unresolved. This receiver model
 evaluates no calls or arguments. Its only script-body return
 inference is the bounded, same-result explicit-return rule described above; it does not infer the

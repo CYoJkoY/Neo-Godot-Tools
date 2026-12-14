@@ -48,6 +48,15 @@ pub fn ancestors(api: Api, name: []const u8) Ancestors {
     return .{ .api = api, .current = name };
 }
 
+/// True when `name` is `ancestor` itself or derives from it in the catalog.
+pub fn isSubclass(api: Api, name: []const u8, ancestor: []const u8) bool {
+    var walk = ancestors(api, name);
+    while (walk.next()) |class| {
+        if (std.mem.eql(u8, class.name, ancestor)) return true;
+    }
+    return false;
+}
+
 pub fn builtinType(api: Api, name: []const u8) ?Class {
     inline for (.{ "bool", "int", "float", "String", "Vector2", "Vector2i", "Rect2", "Rect2i", "Vector3", "Vector3i", "Vector4", "Vector4i", "Transform2D", "Plane", "Quat", "Quaternion", "AABB", "Basis", "Transform", "Transform3D", "Projection", "Color", "NodePath", "StringName", "RID", "Callable", "Signal", "Dictionary", "Array", "PoolByteArray", "PoolIntArray", "PoolRealArray", "PoolStringArray", "PoolVector2Array", "PoolVector3Array", "PoolColorArray", "PackedByteArray", "PackedInt32Array", "PackedInt64Array", "PackedFloat32Array", "PackedFloat64Array", "PackedStringArray", "PackedVector2Array", "PackedVector3Array", "PackedColorArray", "PackedVector4Array" }) |builtin_name| {
         if (std.mem.eql(u8, name, builtin_name)) return findClass(api, name);
