@@ -416,20 +416,41 @@ pub fn integerLiteral(value: []const u16, godot3: bool) ?i64 {
 /// Value of a float literal, or null for an integer, a malformed token or a
 /// value that is not finite. The engine parses the spelling with `strtod`
 /// (Godot 3 skips `_` first), so the token is validated here and then handed
-/// to the standard library's parser.
-pub fn floatLiteral(value: []const u16, godot3: bool) ?f64 {
+/// to the standard library's parser. The cleaned spelling is built in a small
+/// stack buffer and grows through `allocator` when a valid token is longer.
+pub fn floatLiteral(allocator: std.mem.Allocator, value: []const u16, godot3: bool) ?f64 {
     if (numberKind(value, godot3) != .float) return null;
-    var cleaned: [128]u8 = undefined;
+    var buffer: [128]u8 = undefined;
+    var buffer_first = std.heap.BufferFirstAllocator.init(&buffer, allocator);
+    const cleaned = buffer_first.allocator();
+    const digits = cleaned.alloc(u8, value.len) catch return null;
+    defer cleaned.free(digits);
     var length: usize = 0;
     for (value) |unit| {
         if (unit == '_') continue;
         // A validated number literal is ASCII.
-        if (unit > 0x7f or length == cleaned.len) return null;
-        cleaned[length] = @intCast(unit);
+        if (unit > 0x7f) return null;
+        digits[length] = @intCast(unit);
         length += 1;
     }
-    const parsed = std.fmt.parseFloat(f64, cleaned[0..length]) catch return null;
+    const parsed = std.fmt.parseFloat(f64, digits[0..length]) catch return null;
     return if (std.math.isFinite(parsed)) parsed else null;
+}
+
+test "float literals parse long valid spellings and reject non finite values" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(?f64, 1.5), floatLiteral(allocator, std.unicode.utf8ToUtf16LeStringLiteral("1.5"), false));
+    try std.testing.expectEqual(@as(?f64, 150.0), floatLiteral(allocator, std.unicode.utf8ToUtf16LeStringLiteral("1_5_0.0"), false));
+    try std.testing.expectEqual(@as(?f64, 0.5), floatLiteral(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".5"), true));
+    // Longer than the stack buffer, so the allocator fallback is exercised.
+    const long = try std.fmt.allocPrint(allocator, "0.{0:0>200}1", .{@as(u8, 0)});
+    defer allocator.free(long);
+    const expected = try std.fmt.parseFloat(f64, long);
+    const wide = try std.unicode.utf8ToUtf16LeAlloc(allocator, long);
+    defer allocator.free(wide);
+    try std.testing.expectEqual(@as(?f64, expected), floatLiteral(allocator, wide, false));
+    try std.testing.expect(floatLiteral(allocator, std.unicode.utf8ToUtf16LeStringLiteral("1e999"), false) == null);
+    try std.testing.expect(floatLiteral(allocator, std.unicode.utf8ToUtf16LeStringLiteral("1"), false) == null);
 }
 
 fn equal(left: Key, right: Key) bool {

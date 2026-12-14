@@ -1771,6 +1771,9 @@ skips `_` anywhere, accepts only lowercase `x`/`b` prefixes and requires the fin
 digit, while Godot 4 rejects adjacent underscores, underscores after a prefix or decimal point and
 valueless exponents but allows a trailing underscore and uppercase prefixes. The same function
 decides integer versus float, so a spelling is never accepted with the wrong scalar kind.
+`floatLiteral` then strips `_` into a 128-byte stack buffer backed by the caller's allocator
+(`std.heap.BufferFirstAllocator`), so a valid token of any length parses while short ones never
+allocate.
 The shared lexer tokenizes signed exponents, leading decimal points and (Godot 4) trailing decimal
 points, decimal exponents accept either `e` or `E` (including a signed exponent such as `1E+3`),
 and the scalar rules accept the spellings each generation's engine accepts (`10.` is a Godot 4
