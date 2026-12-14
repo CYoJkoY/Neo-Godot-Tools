@@ -13,6 +13,11 @@ pub const Origin = struct { file: u32 = 0, index: usize = 0 };
 /// the cap keeps the strip loop bounded on hostile input.
 const max_parenthesis_folds = 4096;
 
+/// Maximum nesting of factory branches followed in one walk. The walk is
+/// recursive, so a pathological input stops being proven here instead of
+/// exhausting the native stack; real code nests far less.
+const max_factory_nesting = 256;
+
 pub const FileData = struct { source: []const u16, tokens: []const lexer.Token };
 
 pub const FileSet = struct {
@@ -299,6 +304,8 @@ const Walk = struct {
     /// terminates a walk; this keeps a pathological chain from exhausting the
     /// native stack.
     token_budget: usize = 1,
+    /// Current nesting of `factorySuite`/`factoryChain` calls.
+    factory_nesting: usize = 0,
 
     const Parameter = struct {
         name: []const u16,
@@ -1380,47 +1387,229 @@ const Walk = struct {
             self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value });
         }
         self.input = target_input;
-        while (statement_start < tokens.len and tokens[statement_start].kind != .eof) {
-            if (tokens[statement_start].indent != body_indent) return null;
-            const statement_end = self.lineEnd(statement_start);
-            if (target_input.is(statement_start, "return")) {
-                if (statement_start + 1 >= statement_end) return null;
-                return self.construction(statement_start + 1, statement_end, depth + 1);
+        var cursor = statement_start;
+        var agreed: ?Expression = null;
+        return switch (try self.factorySuite(&cursor, body_indent, depth, &agreed)) {
+            .returned => agreed,
+            .fell_through, .unproven => null,
+        };
+    }
+
+    /// The outcome of one factory statement: `returned` marks a `return`,
+    /// whose `value` is null when the returned expression is not a provable
+    /// construction. A `var` initializer or a reassignment of a known local
+    /// updates the parameter bindings and continues the suite.
+    const Step = struct {
+        returned: bool,
+        value: ?Expression = null,
+    };
+
+    fn skipNewlines(self: *const Walk, cursor: *usize) void {
+        const tokens = self.input.tokens;
+        while (cursor.* < tokens.len and tokens[cursor.*].kind == .newline) cursor.* += 1;
+    }
+
+    /// Skips the lines of a block suite opened by a header at
+    /// `header_indent`. Used for branches that provably cannot run and for the
+    /// rest of a suite after a `return`, so the chain can resume at the next
+    /// header of the same indent.
+    fn skipSuite(self: *const Walk, cursor: *usize, header_indent: usize) void {
+        const tokens = self.input.tokens;
+        while (cursor.* < tokens.len and tokens[cursor.*].kind != .eof) {
+            if (tokens[cursor.*].kind == .newline) {
+                cursor.* += 1;
+                continue;
             }
-            if (target_input.is(statement_start, "var") and statement_start + 1 < statement_end and tokens[statement_start + 1].kind == .identifier) {
-                var value_start = statement_start + 2;
-                // An explicit type annotation does not change the value; only
-                // the initializer after `=` or `:=` is followed.
-                if (value_start < statement_end and target_input.is(value_start, ":")) {
-                    value_start += 1;
-                    if (value_start >= statement_end or tokens[value_start].kind != .identifier) return null;
-                    value_start += 1;
-                    while (value_start + 1 < statement_end and target_input.is(value_start, ".")) : (value_start += 2) {
-                        if (tokens[value_start + 1].kind != .identifier) return null;
-                    }
+            if (tokens[cursor.*].indent <= header_indent) return;
+            cursor.* = self.lineEnd(cursor.*);
+        }
+    }
+
+    /// The outcome of walking one factory suite.
+    const SuiteOutcome = enum {
+        /// The suite certainly returns.
+        returned,
+        /// The suite may reach its end without returning.
+        fell_through,
+        /// A reachable statement could not be modeled.
+        unproven,
+    };
+
+    /// How an `if`/`elif`/`else` chain ends.
+    const ChainOutcome = enum {
+        /// The chain may fall through; branch returns are merged into the
+        /// agreed construction.
+        continues,
+        /// Every path through the chain returns the agreed construction.
+        terminates,
+        unproven,
+    };
+
+    /// Records `value` as the construction every returning path agrees on. An
+    /// unprovable return value or a different construction fails.
+    fn agree(agreed: *?Expression, value: ?Expression) bool {
+        const expression = value orelse return false;
+        if (agreed.*) |previous| return std.meta.eql(previous, expression);
+        agreed.* = expression;
+        return true;
+    }
+
+    /// Walks one suite of a factory body at `indent`. Every returned value is
+    /// merged into `agreed`, which is shared by the whole factory walk: a
+    /// construction returned by some branch but not all of them stays valid
+    /// only when the paths that continue return the same construction later.
+    fn factorySuite(self: *Walk, cursor: *usize, indent: usize, depth: usize, agreed: *?Expression) std.mem.Allocator.Error!SuiteOutcome {
+        if (depth >= self.token_budget) return .unproven;
+        const input = self.input;
+        const tokens = input.tokens;
+        while (true) {
+            self.skipNewlines(cursor);
+            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof) return .fell_through;
+            const line = cursor.*;
+            if (tokens[line].indent != indent) return .fell_through;
+            const end = self.lineEnd(line);
+            if (input.is(line, "if")) {
+                switch (try self.factoryChain(cursor, indent, depth + 1, agreed)) {
+                    .unproven => return .unproven,
+                    .terminates => return .returned,
+                    .continues => {},
                 }
-                if (value_start + 1 >= statement_end or !(target_input.is(value_start, "=") or target_input.is(value_start, ":="))) return null;
-                const value = try self.construction(value_start + 1, statement_end, depth + 1);
-                try self.parameters.append(self.allocator, .{ .name = target_input.text(statement_start + 1), .value = value });
-            } else if (tokens[statement_start].kind == .identifier and target_input.is(statement_start + 1, "=") and statement_start + 2 < statement_end) {
-                // Reassigning a known local keeps its new value for the return;
-                // an assignment to anything else (a member, a property) is not
-                // a provable construction.
-                var known = false;
-                for (self.parameters.items) |parameter| {
-                    if (std.mem.eql(u16, parameter.name, target_input.text(statement_start))) {
-                        known = true;
-                        break;
-                    }
+                continue;
+            }
+            const step = try self.factoryStep(line, end, depth) orelse return .unproven;
+            if (step.returned) {
+                if (!agree(agreed, step.value)) return .unproven;
+                return .returned;
+            }
+            cursor.* = end;
+        }
+    }
+
+    /// Follows an `if`/`elif`/`else` chain in a factory body. Every branch that
+    /// can run must return the construction agreed so far (kept in `agreed`).
+    /// The chain terminates the suite only when it is exhaustive (an `else`,
+    /// or a branch whose literal condition is true) and every reachable branch
+    /// returned. A dead branch is skipped; an undecidable condition without a
+    /// final `else` makes the chain fall through.
+    fn factoryChain(self: *Walk, cursor: *usize, indent: usize, depth: usize, agreed: *?Expression) std.mem.Allocator.Error!ChainOutcome {
+        if (depth >= self.token_budget) return .unproven;
+        if (self.factory_nesting >= max_factory_nesting) return .unproven;
+        self.factory_nesting += 1;
+        defer self.factory_nesting -= 1;
+        const input = self.input;
+        const tokens = input.tokens;
+        var exhaustive = false;
+        var taken = false;
+        var falls_through = false;
+        var first = true;
+        while (true) {
+            self.skipNewlines(cursor);
+            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof) break;
+            const header = cursor.*;
+            if (tokens[header].indent != indent) break;
+            if (first) {
+                if (!input.is(header, "if")) break;
+            } else if (!input.is(header, "elif") and !input.is(header, "else")) break;
+            const end = self.lineEnd(header);
+            const colon = self.topLevel(header, end, ":") orelse return .unproven;
+            var truth: ?bool = null;
+            const otherwise = input.is(header, "else");
+            if (otherwise) {
+                if (colon != header + 1) return .unproven;
+                exhaustive = true;
+            } else {
+                truth = self.headerTruth(header, colon);
+            }
+            const dead = taken or (truth != null and !truth.?);
+            const settles = otherwise or (truth != null and truth.?);
+            if (settles) exhaustive = true;
+            first = false;
+            cursor.* = end;
+            if (colon + 1 < end) {
+                // Godot 4 inline suite: the rest of the line is the branch.
+                if (!dead) {
+                    const step = try self.factoryStep(colon + 1, end, depth) orelse return .unproven;
+                    if (step.returned) {
+                        if (!agree(agreed, step.value)) return .unproven;
+                        if (settles) taken = true;
+                    } else falls_through = true;
                 }
-                if (!known) return null;
-                const value = try self.construction(statement_start + 2, statement_end, depth + 1);
-                try self.parameters.append(self.allocator, .{ .name = target_input.text(statement_start), .value = value });
-            } else return null;
-            statement_start = statement_end;
-            while (statement_start < tokens.len and tokens[statement_start].kind == .newline) : (statement_start += 1) {}
+                continue;
+            }
+            self.skipNewlines(cursor);
+            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof or tokens[cursor.*].indent <= indent) return .unproven;
+            const suite_indent = tokens[cursor.*].indent;
+            if (dead) {
+                self.skipSuite(cursor, indent);
+                continue;
+            }
+            const saved = self.parameters.items.len;
+            const outcome = try self.factorySuite(cursor, suite_indent, depth + 1, agreed);
+            self.parameters.shrinkRetainingCapacity(saved);
+            self.skipSuite(cursor, indent);
+            switch (outcome) {
+                .unproven => return .unproven,
+                .returned => {
+                    if (settles) taken = true;
+                },
+                .fell_through => falls_through = true,
+            }
+        }
+        if (exhaustive and !falls_through) return .terminates;
+        return .continues;
+    }
+
+    /// Reads one factory statement. See `Step` for the outcome.
+    fn factoryStep(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?Step {
+        const input = self.input;
+        const tokens = input.tokens;
+        if (begin >= end) return null;
+        if (input.is(begin, "return")) {
+            if (begin + 1 >= end) return null;
+            return .{ .returned = true, .value = try self.construction(begin + 1, end, depth + 1) };
+        }
+        if (input.is(begin, "var") and begin + 1 < end and tokens[begin + 1].kind == .identifier) {
+            var value_start = begin + 2;
+            // An explicit type annotation does not change the value; only the
+            // initializer after `=` or `:=` is followed.
+            if (value_start < end and input.is(value_start, ":")) {
+                value_start += 1;
+                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
+                value_start += 1;
+                while (value_start + 1 < end and input.is(value_start, ".")) : (value_start += 2) {
+                    if (tokens[value_start + 1].kind != .identifier) return null;
+                }
+            }
+            if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
+            const value = try self.construction(value_start + 1, end, depth + 1);
+            try self.parameters.append(self.allocator, .{ .name = input.text(begin + 1), .value = value });
+            return .{ .returned = false };
+        }
+        if (tokens[begin].kind == .identifier and input.is(begin + 1, "=") and begin + 2 < end) {
+            // Reassigning a known local keeps its new value for the return; an
+            // assignment to anything else (a member, a property) is not a
+            // provable construction.
+            var known = false;
+            for (self.parameters.items) |parameter| {
+                if (std.mem.eql(u16, parameter.name, input.text(begin))) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) return null;
+            const value = try self.construction(begin + 2, end, depth + 1);
+            try self.parameters.append(self.allocator, .{ .name = input.text(begin), .value = value });
+            return .{ .returned = false };
         }
         return null;
+    }
+
+    /// The provable truth value of an `if`/`elif` header condition, or null
+    /// when it is not decidable statically.
+    fn headerTruth(self: *const Walk, begin: usize, colon: usize) ?bool {
+        const input = self.input;
+        if ((!input.is(begin, "if") and !input.is(begin, "elif")) or colon <= begin + 1) return null;
+        return self.conditionTruth(begin + 1, colon);
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {

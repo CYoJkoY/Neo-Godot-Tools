@@ -4276,7 +4276,9 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\treturn result\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result: Node = node\n\tresult = node\n\treturn result\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tvar alias := result\n\treturn alias\n", .expected = true },
-            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tif result:\n\t\treturn result\n\treturn node\n", .expected = false },
+            // A non-exhaustive `if` may fall through; the following return
+            // still agrees with the branch, so both paths construct the same.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tif result:\n\t\treturn result\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tresult.queue_free()\n\treturn result\n", .expected = false },
             .{ .statement = "\tvar child = wrapper()\n", .helper = "func wrapper(node: Node = marker):\n\treturn node\n", .expected = false },
             // A default that calls another factory must not discard the
@@ -4297,6 +4299,26 @@ test "dynamic scene factories forward plain parameters and null defaults but not
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), preload(\"res://widget.gd\").new(), null)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), marker)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(...rest, node) -> Node:\n\treturn node\n", .expected = false },
+            // An exhaustive if/elif/else chain whose reachable branches all
+            // return the same construction keeps the factory provable.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif node:\n\t\treturn node\n\telse:\n\t\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\telif other:\n\t\treturn node\n\telse:\n\t\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar result = node\n\tif flag:\n\t\tresult = node\n\telse:\n\t\tresult = node\n\treturn result\n", .expected = true },
+            // A literal condition decides which branch runs; the other one is
+            // dead and skipped.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif true:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif false:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // A chain that may fall through, is not exhaustive, or returns
+            // different constructions stays unproven.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\telse:\n\t\tpass\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\telse:\n\t\treturn null\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\telif other:\n\t\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\telse:\n\t\treturn preload(\"res://widget.gd\").new()\n", .expected = false },
+            // A branch that mutates bindings must not leak them into the
+            // following branch or the code after the chain.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\tvar result = node\n\t\treturn result\n\telse:\n\t\treturn result\n", .expected = false },
         }) |case| {
             // Godot 3 has no rest parameter in user functions.
             if (comptime (godot3 and std.mem.indexOf(u8, case.helper, "...") != null)) continue;
