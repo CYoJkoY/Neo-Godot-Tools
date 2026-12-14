@@ -58,6 +58,61 @@ pub const Tree = struct {
     }
 };
 
+pub const SceneChain = struct {
+    atom: ?Bounds = null,
+    calls: std.ArrayList(usize) = .empty,
+
+    pub fn deinit(self: *SceneChain, allocator: std.mem.Allocator) void {
+        self.calls.deinit(allocator);
+    }
+
+    pub fn collect(allocator: std.mem.Allocator, source: []const u16, tokens: []const lexer.Token, tree: *const Tree, root: usize) std.mem.Allocator.Error!?SceneChain {
+        const parser = Parser{ .source = source, .tokens = tokens, .allocator = allocator, .tree = tree.* };
+        var chain = SceneChain{};
+        defer chain.deinit(allocator);
+        var current = root;
+        while (true) {
+            const node = tree.nodes.items[current];
+            switch (node.value) {
+                .group => |inner| current = inner,
+                .node_path => |bounds| {
+                    chain.atom = bounds;
+                    break;
+                },
+                .name => |index| {
+                    if (!parser.is(index, "self")) return null;
+                    break;
+                },
+                .call => |callee| {
+                    const target = tree.nodes.items[callee];
+                    const name = switch (target.value) {
+                        .member => |access| access.name,
+                        .name => |index| index,
+                        else => return null,
+                    };
+                    if (!parser.is(name, "get_node") and !parser.is(name, "get_node_or_null")) return null;
+                    if (target.end + 2 >= node.end or !parser.is(target.end, "(") or !parser.is(node.end - 1, ")")) return null;
+                    try chain.calls.append(allocator, current);
+                    if (target.value == .name) break;
+                    current = target.value.member.base;
+                },
+                else => return null,
+            }
+        }
+        if (chain.atom == null and chain.calls.items.len == 0) return null;
+        const result = chain;
+        chain.calls = .empty;
+        return result;
+    }
+
+    pub fn append(allocator: std.mem.Allocator, path: *std.ArrayList(u16), argument: []const u16) std.mem.Allocator.Error!bool {
+        if (argument.len == 0 or (path.items.len != 0 and argument[0] == '/')) return false;
+        if (path.items.len != 0) try path.append(allocator, '/');
+        try path.appendSlice(allocator, argument);
+        return true;
+    }
+};
+
 const Parser = struct {
     source: []const u16,
     tokens: []const lexer.Token,

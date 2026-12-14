@@ -1473,7 +1473,13 @@ pub const Store = struct {
         items: []const PathItem,
     };
 
-    const PathContext = struct { start: usize, end: usize, unique: bool = false, quote: ?u16 = null };
+    const PathContext = struct {
+        start: usize,
+        end: usize,
+        unique: bool = false,
+        quote: ?u16 = null,
+        receiver_end: ?usize = null,
+    };
 
     fn pathContext(self: *Store, file: *const File, offset: usize) ?PathContext {
         const source = file.document.source;
@@ -1503,7 +1509,9 @@ pub const Store = struct {
             const name = before - 2;
             if (!is(file, name, "get_node") and !is(file, name, "get_node_or_null")) return null;
             if (self.resolve(file, name) != null) return null;
-            if (name > 0 and is(file, name - 1, ".") and (name < 2 or !is(file, name - 2, "self"))) return null;
+            if (name > 0 and is(file, name - 1, ".") and (name < 2 or !is(file, name - 2, "self"))) {
+                context.receiver_end = name - 1;
+            }
             return context;
         }
         var start = offset;
@@ -1565,15 +1573,31 @@ pub const Store = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return result,
         };
-        const origin = origins.items[0];
         const dynamic = try self.analyzeDynamicScene(allocator, file, offset);
-        const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return result;
-        const graph = (try self.dynamicSceneGraph(allocator, origin, base, dynamic, api)) orelse return result;
+        var receiver: ?[]const u8 = null;
+        if (context.receiver_end) |receiver_end| {
+            var tree = (try receiver_expression.endingAt(self.allocator, file.document.source, file.snapshot.tokens, receiver_end)) orelse return null;
+            defer tree.deinit();
+            const units = (try self.chainedNodePath(file, &tree, tree.root, 0)) orelse return null;
+            defer self.allocator.free(units);
+            receiver = std.unicode.utf16LeToUtf8Alloc(allocator, units) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return result,
+            };
+        }
+        const Attachment = struct { graph: SceneNodes, from: []const u8 };
+        const attachments = try allocator.alloc(Attachment, origins.items.len);
+        for (origins.items, attachments) |origin, *attachment| {
+            const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return result;
+            const graph = (try self.dynamicSceneGraph(allocator, origin, base, dynamic, api)) orelse return result;
+            const from = if (receiver) |start| (try followScenePath(allocator, graph, origin.path, start)) orelse return result else origin.path;
+            attachment.* = .{ .graph = graph, .from = from };
+        }
         var candidates = std.StringHashMap(void).init(allocator);
-        var nodes = graph.iterator();
+        var nodes = attachments[0].graph.iterator();
         while (nodes.next()) |entry| {
             const node = entry.value_ptr.* orelse continue;
-            if (!context.unique) try candidates.put(try relativeScenePath(allocator, origin.path, entry.key_ptr.*), {});
+            if (!context.unique) try candidates.put(try relativeScenePath(allocator, attachments[0].from, entry.key_ptr.*), {});
             if (node.unique_in_owner == true) {
                 const name = sceneName(entry.key_ptr.*);
                 try candidates.put(if (context.unique) name else try allocator.print("%{s}", .{name}), {});
@@ -1584,16 +1608,8 @@ pub const Store = struct {
             if (!std.mem.startsWith(u8, candidate.*, prefix)) continue;
             const path = if (context.unique) try allocator.print("%{s}", .{candidate.*}) else candidate.*;
             var valid = true;
-            for (origins.items) |attachment| {
-                const attached_base = (self.scene_graphs.get(attachment.scene) orelse null) orelse {
-                    valid = false;
-                    break;
-                };
-                const attached_graph = (try self.dynamicSceneGraph(allocator, attachment, attached_base, dynamic, api)) orelse {
-                    valid = false;
-                    break;
-                };
-                if (try followScenePath(allocator, attached_graph, attachment.path, path) == null) {
+            for (attachments) |attachment| {
+                if (try followScenePath(allocator, attachment.graph, attachment.from, path) == null) {
                     valid = false;
                     break;
                 }
@@ -1634,6 +1650,60 @@ pub const Store = struct {
 
     fn staticScenePath(self: *Store, file: *const File, start: usize, end: usize) Allocator.Error!?[]const u16 {
         return self.staticPathExpression(file, start, end, 0);
+    }
+
+    fn nodePathUnits(self: *Store, file: *const File, bounds: receiver_expression.Bounds) Allocator.Error!?[]const u16 {
+        if (bounds.start >= bounds.end or bounds.end > file.document.source.len) return null;
+        const raw = file.document.source[bounds.start..bounds.end];
+        if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
+            if (!self.pathPrefix(file, tokenAt(file, bounds.start) orelse return null)) return null;
+            const path = quotedScenePath(raw[1..]) orelse return null;
+            return try self.allocator.dupe(u16, path);
+        }
+        if (raw[0] == '%') {
+            if (self.godot3) return null;
+            if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
+                const unique = quotedScenePath(raw[1..]) orelse return null;
+                const path = try self.allocator.alloc(u16, unique.len + 1);
+                path[0] = '%';
+                @memcpy(path[1..], unique);
+                return path;
+            }
+            return try self.allocator.dupe(u16, raw);
+        }
+        if (raw[0] == '"' or raw[0] == '\'') {
+            const path = quotedScenePath(raw) orelse return null;
+            return try self.allocator.dupe(u16, path);
+        }
+        return try self.allocator.dupe(u16, raw);
+    }
+
+    fn chainedNodePath(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, depth: usize) Allocator.Error!?[]const u16 {
+        if (depth >= self.resolutionDepth()) return null;
+        var chain = (try receiver_expression.SceneChain.collect(self.allocator, file.document.source, file.snapshot.tokens, tree, node_index)) orelse return null;
+        defer chain.deinit(self.allocator);
+        var path: std.ArrayList(u16) = .empty;
+        defer path.deinit(self.allocator);
+        if (chain.atom) |bounds| {
+            const atom = (try self.nodePathUnits(file, bounds)) orelse return null;
+            defer self.allocator.free(atom);
+            if (!try receiver_expression.SceneChain.append(self.allocator, &path, atom)) return null;
+        }
+        while (chain.calls.pop()) |index| {
+            const node = tree.nodes.items[index];
+            const target = tree.nodes.items[node.value.call];
+            const name = target.end - 1;
+            if (path.items.len == 0) {
+                if (self.resolve(file, name) != null or self.member(rootClass(file), text(file, name), 0) != null) return null;
+            } else {
+                const base = (try self.scenePathValue(file, file.snapshot.tokens[node.start].start, path.items, null)) orelse return null;
+                if (base.script) |script| if (self.member(script, text(file, name), 0) != null) return null;
+            }
+            const argument = (try self.staticPathExpression(file, target.end + 1, node.end - 1, depth + 1)) orelse return null;
+            defer self.allocator.free(argument);
+            if (!try receiver_expression.SceneChain.append(self.allocator, &path, argument)) return null;
+        }
+        return try path.toOwnedSlice(self.allocator);
     }
 
     /// Rightmost operator at bracket depth zero in [begin, end), mirroring
@@ -2389,6 +2459,12 @@ pub const Store = struct {
                     if (tree.nodes.items[callee].value != .member) break :scan (try self.expressionAtomValue(file, tree, index, api, depth)) orelse return null;
                     const access = tree.nodes.items[callee].value.member;
                     const base_node = tree.nodes.items[access.base];
+                    if ((is(file, access.name, "get_node") or is(file, access.name, "get_node_or_null")) and base_node.value != .name) {
+                        if (try self.chainedNodePath(file, tree, index, depth + 1)) |path| {
+                            defer self.allocator.free(path);
+                            if (try self.scenePathValue(file, file.snapshot.tokens[base_node.start].start, path, api)) |result| break :scan result;
+                        }
+                    }
                     const scene_method = if (self.godot3) "instance" else "instantiate";
                     if (is(file, access.name, scene_method) and base_node.value == .call) {
                         if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |result| break :scan result;
@@ -2446,26 +2522,8 @@ pub const Store = struct {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
             .node_path => |bounds| {
-                if (bounds.end > file.document.source.len) return null;
-                const raw = file.document.source[bounds.start..bounds.end];
-                // `$^"Panel"` and `$@"Panel"` record the prefix token and the
-                // string; the path is the prefixed string.
-                if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
-                    if (!self.pathPrefix(file, tokenAt(file, bounds.start) orelse return null)) return null;
-                    return self.scenePathValue(file, bounds.start, quotedScenePath(raw[1..]) orelse return null, api);
-                }
-                if (raw[0] == '%') {
-                    if (self.godot3) return null;
-                    if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
-                        const unique = quotedScenePath(raw[1..]) orelse return null;
-                        const path = try self.allocator.alloc(u16, unique.len + 1);
-                        defer self.allocator.free(path);
-                        path[0] = '%';
-                        @memcpy(path[1..], unique);
-                        return self.scenePathValue(file, bounds.start, path, api);
-                    }
-                }
-                const path = if (raw[0] == '"' or raw[0] == '\'') quotedScenePath(raw) orelse return null else raw;
+                const path = (try self.nodePathUnits(file, bounds)) orelse return null;
+                defer self.allocator.free(path);
                 return self.scenePathValue(file, bounds.start, path, api);
             },
             .unary => |operation| {
@@ -4641,6 +4699,11 @@ test "literal parent expressions resolve dynamic scene attachment paths" {
             .{ "\tself.get_node(\"Panel\").add_child(child)\n\t$Panel/Made.marker\n", true },
             .{ "\t$Panel.add_child(child, true)\n\t$Panel/Made.marker\n", true },
             .{ "\t$Panel/Marker.add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\t$Panel.get_node(\"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\t$Panel.get_node(\"Marker\").add_child(child, true)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\tget_node(\"Panel\").get_node(\"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\t$Panel.get_node(\"Absent\").add_child(child)\n\t$Panel/Absent/Made.marker\n", false },
+            .{ "\tget_node(\"Panel\").get_node_or_null(\"Marker\").call_deferred(\"add_child\", child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "\t$Missing.add_child(child)\n\t$Missing/Made.marker\n", false },
             .{ "\tchild.add_child(grand)\n\t$Made/Grand.marker\n", false },
         }) |case| {
@@ -4917,6 +4980,83 @@ test "direct get_node queries fold constants with the same scope rules" {
             if (case[2] != result.resolved) std.debug.print("direct godot3={} expected={} got={} case={s}\n", .{ godot3, case[2], result.resolved, case[1] });
             try std.testing.expectEqual(case[2], result.resolved);
         }
+    }
+}
+
+test "chained get_node receivers follow the receiver path" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(2)\n" ++
+            "[node name=\"Marker\" type=\"Label\" parent=\"Panel/Child\"]\nscript = ExtResource(2)\n" ++
+            "[node name=\"Sibling\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(2)\n" ++
+            "[node name=\"Unique\" type=\"Label\" parent=\".\"]\nunique_name_in_owner = true\nscript = ExtResource(2)\n");
+        inline for (.{
+            .{ "", "\t$Panel.get_node(\"Child\").marker\n", true },
+            .{ "", "\t$Panel.get_node_or_null(\"Child\").marker\n", true },
+            .{ "", "\t$Panel.get_node(\"Child\").get_node(\"Marker\").marker\n", true },
+            .{ "", "\tget_node(\"Panel\").get_node(\"Child\").marker\n", true },
+            .{ "", "\tself.get_node(\"Panel\").get_node(\"Child\").marker\n", true },
+            .{ "", "\tget_node(\"Panel\").get_node(\"Child\").get_node(\"Marker\").marker\n", true },
+            .{ "", "\t$Panel/Child.get_node(\"../Sibling\").marker\n", true },
+            .{ "", "\t$Panel.get_node(\"%Unique\").marker\n", true },
+            .{ "const CHILD = \"Child\"\n", "\t$Panel.get_node(CHILD).marker\n", true },
+            .{ "", "\t$Panel.get_node(\"Ch\" + \"ild\").marker\n", true },
+            .{ "", "\t$Panel.get_node(\".\").marker\n", false },
+            .{ "", "\t$Panel.get_node(runtime_path()).marker\n", false },
+            .{ "func get_node(path):\n\treturn null\n", "\tget_node(\"Panel\").get_node(\"Child\").marker\n", false },
+            .{ "", "\t$Panel.get_node(\"Absent\").marker\n", false },
+            .{ "", "\tvar panel = $Panel\n\tpanel.get_node(\"Child\").marker\n", false },
+        }) |case| {
+            const expected = case[2];
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case[0] ++ "func run():\n" ++ case[1]);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(expected, result.resolved);
+            if (expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "chained get_node completions list receiver children" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\tget_node(\"Panel\").get_node_or_null(\"Ch\")\n");
+        try store.put(1, root ++ "/caller.gd", source);
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\"Panel\"]\n" ++
+            "[node name=\"Choice\" type=\"Label\" parent=\"Panel\"]\n" ++
+            "[node name=\"Other\" type=\"Control\" parent=\".\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\"Other\"]\n" ++
+            "[node name=\"Child\" type=\"Label\" parent=\"Other/Panel\"]\n" ++
+            "[node name=\"Cherry\" type=\"Label\" parent=\"Other/Panel\"]\n");
+        const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("Ch\"")).? + 2;
+        const paths = (try store.scenePathCompletions(arena.allocator(), root ++ "/caller.gd", offset, null)).?;
+        try std.testing.expectEqual(@as(usize, 1), paths.items.len);
+        try std.testing.expectEqualStrings("Child", paths.items[0].text);
     }
 }
 
