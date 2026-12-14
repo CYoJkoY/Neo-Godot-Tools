@@ -1658,9 +1658,13 @@ of once per query. Walks over the bundled engine catalog (member lookup, assignm
 annotation bases) share `engine_api.ancestors`, which is bounded by the catalog size instead of a
 fixed link count, so a deep native chain is not truncated while a cyclic one still terminates.
 In the Godot 4.5 profile, single-line `Array[T]` and
-`Dictionary[K, V]` annotations retain an element reference separately from the container type.
+`Dictionary[K, V]` annotations retain an element reference separately from the container type, and
+typed dictionaries also keep their key reference.
 `children.size()` uses `Array`, while `children[0]` uses `T`; dictionary subscripts use the value
-type `V`, not the key type `K`. This applies to parameter/variable/property annotations, explicit
+type `V`, not the key type `K`. A dictionary's attribute-style access (`dict.name`) is also an
+element lookup in the engine, so it yields `V` when `K` is `String`, `StringName` or untyped; a
+provably incompatible key type (`int`, a script class) resolves nothing, matching the engine's
+invalid-index error rather than guessing. This applies to parameter/variable/property annotations, explicit
 script return annotations and aliases initialized from these values. Supported inferred script returns
 and script element aliases resolve
 in the annotation's declaring file, so a factory's `Array[Result]` can refer to its own literal

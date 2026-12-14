@@ -2041,6 +2041,7 @@ pub const Store = struct {
     const Value = struct {
         native: ?[]const u8 = null,
         script: ?Key = null,
+        key: ?TypeReference = null,
         element: ?TypeReference = null,
         literal: ?struct { file: u32, bounds: receiver_expression.Bounds } = null,
     };
@@ -2179,11 +2180,12 @@ pub const Store = struct {
         return value;
     }
 
-    const TypeAnnotation = struct { end: usize, element: ?usize = null };
+    const TypeAnnotation = struct { end: usize, key: ?usize = null, element: ?usize = null };
 
     fn typeAnnotation(file: *const File, start: usize) ?TypeAnnotation {
         const limit = file.snapshot.tokens.len;
         var end = typeNameEnd(file, start, limit) orelse return null;
+        var key: ?usize = null;
         var element: ?usize = null;
         if (is(file, end, "[")) {
             if (end != start + 1 or (!is(file, start, "Array") and !is(file, start, "Dictionary"))) return null;
@@ -2191,6 +2193,7 @@ pub const Store = struct {
             end = typeNameEnd(file, end + 1, limit) orelse return null;
             if (is(file, start, "Dictionary")) {
                 if (!is(file, end, ",")) return null;
+                key = element;
                 element = end + 1;
                 end = typeNameEnd(file, end + 1, limit) orelse return null;
             }
@@ -2200,7 +2203,7 @@ pub const Store = struct {
         if (end >= file.snapshot.tokens.len) return null;
         const kind = file.snapshot.tokens[end].kind;
         if (kind != .newline and kind != .eof and !is(file, end, "=") and !is(file, end, ":=") and !is(file, end, ":") and !is(file, end, ",") and !is(file, end, ")") and !is(file, end, ";")) return null;
-        return .{ .end = end, .element = element };
+        return .{ .end = end, .key = key, .element = element };
     }
 
     fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
@@ -2209,7 +2212,11 @@ pub const Store = struct {
         if (annotation.element) |element| {
             const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
             if (godot3) return null;
-            return .{ .native = if (is(file, index, "Array")) "Array" else "Dictionary", .element = .{ .annotation = .{ .file = file.id, .index = element } } };
+            return .{
+                .native = if (is(file, index, "Array")) "Array" else "Dictionary",
+                .key = if (annotation.key) |key| .{ .annotation = .{ .file = file.id, .index = key } } else null,
+                .element = .{ .annotation = .{ .file = file.id, .index = element } },
+            };
         }
         return self.typeNameValue(file, index, api, depth + 1);
     }
@@ -2230,6 +2237,18 @@ pub const Store = struct {
             if (try self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
         }
         if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
+        // `dict.name` is element access for a Dictionary, so a typed entry
+        // yields the value type when its key type can hold a string. A key
+        // type that provably cannot (int, a script class) is an engine error.
+        if (!called and base.element != null and base.native != null and std.mem.eql(u8, base.native.?, "Dictionary")) {
+            if (base.key) |key| {
+                const key_value = (try self.referenceValue(key, api, recursion + 1)) orelse return null;
+                if (key_value.script != null) return null;
+                const key_name = key_value.native orelse return null;
+                if (!std.mem.eql(u8, key_name, "String") and !std.mem.eql(u8, key_name, "StringName")) return null;
+            }
+            return self.referenceValue(base.element.?, api, recursion + 1);
+        }
         if (base.script) |script| if (self.member(script, name, 0)) |target| return try self.scriptMemberValue(target, called, api, recursion + 1);
         const catalog = api orelse return null;
         var walk = engine_api.ancestors(catalog, base.native orelse return null);
@@ -2251,13 +2270,17 @@ pub const Store = struct {
         if (base.native == null or !std.mem.eql(u8, base.native.?, "Array")) return null;
         inline for (.{ "back", "front", "get", "max", "min", "pick_random", "pop_at", "pop_back", "pop_front" }) |method| {
             if (std.mem.eql(u16, name, std.unicode.utf8ToUtf16LeStringLiteral(method))) {
-                return switch (element) {
-                    .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, 0),
-                    .catalog => |type_name| catalogValue(type_name, api orelse return null),
-                };
+                return self.referenceValue(element, api, 0);
             }
         }
         return null;
+    }
+
+    fn referenceValue(self: *Store, reference: TypeReference, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        return switch (reference) {
+            .annotation => |entry| try self.typeNameValue(self.fileFor(entry.file) orelse return null, entry.index, api, depth),
+            .catalog => |name| catalogValue(name, api orelse return null),
+        };
     }
 
     fn literalValue(file: *const File, index: usize, api: engine_api.Api) ?Value {
@@ -2388,10 +2411,7 @@ pub const Store = struct {
             return self.literalMember(value, .{ .key = contents.key(index) orelse return null, .api = api, .depth = depth + 1 });
         }
         if (value.element) |element| {
-            return switch (element) {
-                .annotation => |reference| try self.typeNameValue(self.fileFor(reference.file) orelse return null, reference.index, api, depth + 1),
-                .catalog => |name| catalogValue(name, api orelse return null),
-            };
+            return self.referenceValue(element, api, depth + 1);
         }
         if (value.script != null) return null;
         const catalog = api orelse return null;
@@ -3444,8 +3464,10 @@ test "typed containers retain element types across annotations native returns an
         store.setGodot3(godot3);
         const source = std.unicode.utf8ToUtf16LeStringLiteral(
             "extends Node\nvar nodes: Array[Node]\nvar values: Dictionary[String, Control]\n" ++
+                "var named_keys: Dictionary[StringName, Control]\nvar number_keys: Dictionary[int, Node]\nvar class_keys: Dictionary[Node, Control]\n" ++
                 "func run(parameter: Array[Control]):\n" ++
                 "\tnodes.size()\n\tnodes[0].get_tree()\n\tvalues.size()\n\tvalues[\"key\"].show()\n" ++
+                "\tvalues.title.show()\n\tnamed_keys.title.show()\n\tnumber_keys.title.get_tree()\n\tclass_keys.title.show()\n" ++
                 "\tparameter[0].show()\n\tvar alias := values\n\talias[\"key\"].show()\n" ++
                 "\tget_children().size()\n\tget_children()[0].get_tree()\n" ++
                 "\tvar children := get_children()\n\tchildren[0].get_tree()\n" ++
@@ -3473,6 +3495,12 @@ test "typed containers retain element types across annotations native returns an
         }
         inline for (.{ "values[\"key\"].show", "parameter[0].show", "alias[\"key\"].show" }) |expression| {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
+        }
+        inline for (.{ "values.title.show", "named_keys.title.show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
+        }
+        inline for (.{ "number_keys.title.get_tree", "class_keys.title.show" }) |expression| {
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
         }
         inline for (.{ "parameter.front().show", "parameter.back().show", "picked.show" }) |expression| {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
