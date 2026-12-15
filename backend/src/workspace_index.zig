@@ -4739,6 +4739,55 @@ test "dynamic scene factories merge only continuing paths and isolate each call"
     }
 }
 
+test "dynamic factory branch frames grow past the former nesting limit" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    const widget = root ++ "/widget.gd";
+    const caller = root ++ "/caller.gd";
+    try store.put(1, widget, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(allocator);
+    try script.appendSlice(allocator, "extends Control\nvar flag: bool\nfunc run():\n\tvar child = wrapper(preload(\"res://widget.gd\").new())\n\tchild.name = \"Wrapped\"\n\tadd_child(child)\n\t$Wrapped.marker\nfunc wrapper(node):\n");
+    const nesting = 300;
+    for (1..nesting + 1) |indent| {
+        try script.appendNTimes(allocator, '\t', indent);
+        try script.appendSlice(allocator, "if flag:\n");
+    }
+    try script.appendNTimes(allocator, '\t', nesting + 1);
+    const deepest = script.items.len;
+    try script.appendSlice(allocator, "return node\n");
+    var level: usize = nesting;
+    while (level > 0) {
+        level -= 1;
+        try script.appendNTimes(allocator, '\t', level + 1);
+        try script.appendSlice(allocator, "else:\n");
+        try script.appendNTimes(allocator, '\t', level + 2);
+        try script.appendSlice(allocator, "return node\n");
+    }
+
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, script.items);
+    defer allocator.free(source);
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+    for ([_]bool{ true, false }) |godot3| {
+        store.setGodot3(godot3);
+        for ([_]bool{ true, false }) |matches| {
+            const statement = if (matches) std.unicode.utf8ToUtf16LeStringLiteral("return node") else std.unicode.utf8ToUtf16LeStringLiteral("return null");
+            @memcpy(source[deepest..][0..statement.len], statement);
+            try store.put(store.revision + 1, caller, source);
+            const result = try store.query(store.revision, caller, offset, true, true);
+            try std.testing.expectEqual(matches, result.resolved);
+            if (matches) try std.testing.expectEqualStrings(widget, result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic scene factories forward parameters and require matching return origins" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
