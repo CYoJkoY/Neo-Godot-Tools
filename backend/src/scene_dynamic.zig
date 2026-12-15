@@ -243,7 +243,7 @@ const Input = struct {
             if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
             return switch (binding.value orelse return null) {
                 .string => |value| value,
-                .integer => null,
+                .integer, .boolean => null,
             };
         }
         return null;
@@ -259,7 +259,7 @@ const Input = struct {
             if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
             return switch (binding.value orelse return null) {
                 .integer => |value| value,
-                .string => null,
+                .string, .boolean => null,
             };
         }
         return null;
@@ -298,6 +298,7 @@ const Binding = struct {
 const Value = union(enum) {
     string: []const u16,
     integer: i64,
+    boolean: bool,
 };
 
 pub const ResolveHelper = struct {
@@ -353,6 +354,10 @@ const Walk = struct {
     const Parameter = struct {
         name: []const u16,
         value: ?Expression,
+        /// A provable literal (or constant) value bound to the name. It is
+        /// kept apart from `value` because it never stands for a node; chains
+        /// use it to decide conditions such as `if flag:`.
+        scalar: ?Value = null,
     };
 
     const Segments = struct {
@@ -1011,8 +1016,111 @@ const Walk = struct {
             return !value;
         }
         if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) return self.conditionTruth(begin + 1, end - 1);
+        // A lone name resolves through the provable scalar bindings of the
+        // current walk: factory and chain locals, helper parameters, and
+        // same-file constants or locals with a literal initializer.
+        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
+            if (self.scalarBinding(input.text(begin), begin)) |value| return switch (value) {
+                .boolean => |flag| flag,
+                .integer => |number| number != 0,
+                .string => |text| text.len != 0,
+            };
+        }
         if (self.literalTruth(begin, end)) |truth| return truth;
         return self.literalComparison(begin, end);
+    }
+
+    /// Equality of two optional scalar values, used when several bindings of
+    /// one name must agree before a condition is decided.
+    fn sameScalar(left: ?Value, right: ?Value) bool {
+        const l = left orelse return right == null;
+        const r = right orelse return false;
+        return switch (l) {
+            .boolean => |a| std.meta.activeTag(r) == .boolean and r.boolean == a,
+            .integer => |a| std.meta.activeTag(r) == .integer and r.integer == a,
+            .string => |a| std.meta.activeTag(r) == .string and std.mem.eql(u16, a, r.string),
+        };
+    }
+
+    /// The provable scalar value of `name` at `index`. Factory and chain
+    /// parameters and helper-call bindings are consulted first, innermost
+    /// last; when both sources bind the name they must agree, otherwise the
+    /// value is unknown. A bound name shadows a same-named constant, so the
+    /// declaration is only read when no binding exists. A name without a
+    /// binding falls back to the nearest same-file `const`/`var` declaration
+    /// with a single literal initializer that is still in scope and never
+    /// reassigned.
+    fn scalarBinding(self: *const Walk, name: []const u16, index: usize) ?Value {
+        var found: ?Value = null;
+        var seen = false;
+        var cursor = self.parameters.items.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const parameter = self.parameters.items[cursor];
+            if (!std.mem.eql(u16, parameter.name, name)) continue;
+            found = parameter.scalar;
+            seen = true;
+            break;
+        }
+        cursor = self.input.bindings.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const binding = self.input.bindings[cursor];
+            if (!std.mem.eql(u16, self.input.text(binding.name), name)) continue;
+            if (seen and !sameScalar(found, binding.value)) return null;
+            found = binding.value;
+            seen = true;
+            break;
+        }
+        if (seen) return found;
+        return self.declaredScalar(index);
+    }
+
+    /// The scalar value of the nearest visible `const`/`var` declaration of
+    /// the identifier at `index`, when its initializer is one literal.
+    fn declaredScalar(self: *const Walk, index: usize) ?Value {
+        const input = self.input;
+        if (index >= input.tokens.len or input.tokens[index].kind != .identifier) return null;
+        const name = input.text(index);
+        const found = self.nearestDeclaration(name, index) orelse return null;
+        if (!self.visibleConstant(found.index, index)) return null;
+        const declaration = found.index;
+        const end = self.lineEnd(declaration);
+        var value_start = declaration + 2;
+        if (value_start < end and input.is(value_start, ":")) {
+            value_start = typeEnd(input, value_start + 1, end) orelse return null;
+        }
+        if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
+        if (self.reassigned(name, value_start + 1)) return null;
+        return literalValue(input, value_start + 1, end);
+    }
+
+    /// A single literal that is a provable scalar: a boolean, an unsigned or
+    /// signed integer. Strings fold through `staticPathExpression` instead, and
+    /// floats are not modeled here.
+    fn literalValue(input: Input, begin: usize, end: usize) ?Value {
+        if (end == begin + 1) {
+            if (input.is(begin, "true")) return .{ .boolean = true };
+            if (input.is(begin, "false")) return .{ .boolean = false };
+            if (input.tokens[begin].kind != .number) return null;
+            const value = container_literal.integerLiteral(input.text(begin), input.files.godot3) orelse return null;
+            return .{ .integer = value };
+        }
+        if (end == begin + 2 and (input.is(begin, "-") or input.is(begin, "+")) and input.tokens[begin + 1].kind == .number) {
+            const value = container_literal.integerLiteral(input.text(begin + 1), input.files.godot3) orelse return null;
+            if (!input.is(begin, "-")) return .{ .integer = value };
+            if (value == std.math.minInt(i64)) return null;
+            return .{ .integer = -value };
+        }
+        return null;
+    }
+
+    /// A single literal or a name with a provable scalar binding, used to
+    /// decide conditions and to carry values through a factory body.
+    fn scalarExpression(self: *const Walk, begin: usize, end: usize) ?Value {
+        if (literalValue(self.input, begin, end)) |value| return value;
+        if (end == begin + 1 and self.input.tokens[begin].kind == .identifier) return self.scalarBinding(self.input.text(begin), begin);
+        return null;
     }
 
     const Numeric = union(enum) {
@@ -1445,6 +1553,10 @@ const Walk = struct {
         try self.parameters.ensureUnusedCapacity(self.allocator, parameter_total + 1);
         const values = try self.allocator.alloc(?Expression, parameter_total);
         defer self.allocator.free(values);
+        // Scalar arguments are folded in the caller as well, so a `flag = false`
+        // argument can decide an `if` in the factory body.
+        const scalars = try self.allocator.alloc(?Value, parameter_total);
+        defer self.allocator.free(scalars);
         // Argument expressions belong to the caller's file, so they are
         // evaluated there; parameter names come from the factory's header.
         self.input = caller;
@@ -1453,12 +1565,21 @@ const Walk = struct {
             if (index >= argument_total) {
                 // GDScript rejects a call that omits a parameter without a
                 // default, so such a call is not a valid construction.
-                if (defaultExpression(target_input, declaration) == null) return null;
+                const default = defaultExpression(target_input, declaration) orelse return null;
                 values[index] = try self.defaultValue(target_input, declaration, depth);
+                scalars[index] = literalValue(target_input, default.start, default.end);
                 continue;
             }
             const argument = arguments.get(index) orelse return null;
-            values[index] = if (argument.end == argument.start + 1 and caller.is(argument.start, "null")) null else (try self.construction(argument.start, argument.end, depth + 1)) orelse return null;
+            const is_null = argument.end == argument.start + 1 and caller.is(argument.start, "null");
+            const built = if (is_null) null else try self.construction(argument.start, argument.end, depth + 1);
+            const scalar = self.scalarExpression(argument.start, argument.end);
+            // A parameter that stands for a node needs a construction, but a
+            // parameter only read by a condition (e.g. a `flag = false`
+            // argument) is useful with a provable scalar alone.
+            if (built == null and scalar == null and !is_null) return null;
+            values[index] = built;
+            scalars[index] = scalar;
         }
         if (params.rest != null) {
             // The rest parameter is an array of the extra arguments: it only
@@ -1474,7 +1595,7 @@ const Walk = struct {
         }
         for (values, 0..) |value, index| {
             const declaration = expected.get(index) orelse return null;
-            self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value });
+            self.parameters.appendAssumeCapacity(.{ .name = target_input.text(declaration.start), .value = value, .scalar = scalars[index] });
         }
         self.input = target_input;
         var cursor = statement_start;
@@ -1573,7 +1694,7 @@ const Walk = struct {
                     }
                 }
                 if (shadowed) continue;
-                try merged.append(self.allocator, .{ .name = name, .value = self.effective(name) });
+                try merged.append(self.allocator, .{ .name = name, .value = self.effective(name), .scalar = self.effectiveScalar(name) });
             }
             ready.* = true;
             return;
@@ -1581,7 +1702,20 @@ const Walk = struct {
         for (merged.items) |*entry| {
             const value = self.effective(entry.name);
             if (!std.meta.eql(entry.value, value)) entry.value = null;
+            const scalar = self.effectiveScalar(entry.name);
+            if (!sameScalar(entry.scalar, scalar)) entry.scalar = null;
         }
+    }
+
+    /// The scalar bound to a name on the current path, like `effective` for
+    /// constructions.
+    fn effectiveScalar(self: *const Walk, name: []const u16) ?Value {
+        var index = self.parameters.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (std.mem.eql(u16, self.parameters.items[index].name, name)) return self.parameters.items[index].scalar;
+        }
+        return null;
     }
 
     /// Walks one suite of a factory body at `indent`. Every returned value is
@@ -1658,10 +1792,9 @@ const Walk = struct {
                 if (colon != header + 1) return .unproven;
                 exhaustive = true;
             } else {
-                truth = self.headerTruth(header, colon);
                 // A condition over a local the factory may have rebound is
                 // not decidable, so the branch stays open.
-                if (truth != null and self.conditionTouches(header + 1, colon, parameters)) truth = null;
+                truth = self.stableTruth(header + 1, colon, parameters);
             }
             const dead = taken or (truth != null and !truth.?);
             const settles = otherwise or (truth != null and truth.?);
@@ -1739,7 +1872,11 @@ const Walk = struct {
             }
             if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
             const value = try self.construction(value_start + 1, end, depth + 1);
-            try self.parameters.append(self.allocator, .{ .name = input.text(begin + 1), .value = value });
+            const scalar = self.scalarExpression(value_start + 1, end);
+            // A scalar-only local is still tracked: it can decide a later
+            // condition even though it never stands for a node.
+            if (value == null and scalar == null) return null;
+            try self.parameters.append(self.allocator, .{ .name = input.text(begin + 1), .value = value, .scalar = scalar });
             return .{ .returned = false };
         }
         if (tokens[begin].kind == .identifier and input.is(begin + 1, "=") and begin + 2 < end) {
@@ -1755,7 +1892,9 @@ const Walk = struct {
             }
             if (!known) return null;
             const value = try self.construction(begin + 2, end, depth + 1);
-            try self.parameters.append(self.allocator, .{ .name = input.text(begin), .value = value });
+            const scalar = self.scalarExpression(begin + 2, end);
+            if (value == null and scalar == null) return null;
+            try self.parameters.append(self.allocator, .{ .name = input.text(begin), .value = value, .scalar = scalar });
             return .{ .returned = false };
         }
         return null;
@@ -1769,18 +1908,34 @@ const Walk = struct {
         return self.conditionTruth(begin + 1, colon);
     }
 
-    /// Whether a condition names one of `bindings`, whose value a branch may
-    /// have changed: a literal is decidable on its own, but `flag` after
-    /// `flag = false` is not.
-    fn conditionTouches(self: *const Walk, begin: usize, end: usize, bindings: []const Parameter) bool {
+    /// The provable truth of a condition when every identifier in it has the
+    /// same scalar value in `bindings` as it does now. A branch may have
+    /// rebound a name, so `flag` after `flag = false` is only decidable when
+    /// the pre-chain value still agrees with the current one.
+    fn stableTruth(self: *const Walk, begin: usize, end: usize, bindings: []const Parameter) ?bool {
         const input = self.input;
         for (begin..end) |index| {
             if (input.tokens[index].kind != .identifier) continue;
-            for (bindings) |binding| {
-                if (std.mem.eql(u16, binding.name, input.text(index))) return true;
+            const name = input.text(index);
+            const before = blk: {
+                var cursor = bindings.len;
+                while (cursor > 0) {
+                    cursor -= 1;
+                    if (std.mem.eql(u16, bindings[cursor].name, name)) break :blk bindings[cursor].scalar;
+                }
+                break :blk null;
+            };
+            var after: ?Value = null;
+            var cursor = self.parameters.items.len;
+            while (cursor > 0) {
+                cursor -= 1;
+                if (!std.mem.eql(u16, self.parameters.items[cursor].name, name)) continue;
+                after = self.parameters.items[cursor].scalar;
+                break;
             }
+            if (!sameScalar(before, after)) return null;
         }
-        return false;
+        return self.conditionTruth(begin, end);
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
@@ -2433,6 +2588,12 @@ const Walk = struct {
             // A scalar argument keeps its folded value so the body can use it
             // in a name or format. Anything else stays unproven.
             if (try self.scalarArgument(argument.start, argument.end, depth + 1)) |value| {
+                bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .value = value };
+                continue;
+            }
+            // A boolean argument never stands for a node or a path, but it can
+            // decide an `if` in the helper body, so it is bound on its own.
+            if (self.scalarExpression(argument.start, argument.end)) |value| {
                 bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .value = value };
                 continue;
             }

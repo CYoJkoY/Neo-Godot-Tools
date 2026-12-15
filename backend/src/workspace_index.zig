@@ -4759,6 +4759,23 @@ test "dynamic scene factories forward parameters and require matching return ori
             // dead and skipped.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif true:\n\t\treturn node\n\treturn null\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif false:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // A parameter that only feeds a condition is folded at the call
+            // site: `false` kills the branch, `true` settles the chain.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), false)\n", .helper = "func wrapper(node, flag):\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), true)\n", .helper = "func wrapper(node, flag):\n\tif flag:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), false)\n", .helper = "func wrapper(node, flag):\n\tif flag:\n\t\treturn node\n\treturn null\n", .expected = false },
+            // A scalar-only local or reassignment is tracked like a node
+            // binding, so it can decide a later condition.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar flag = false\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar flag = true\n\tflag = false\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // A same-file constant is a provable scalar too.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "const DEBUG = false\nfunc wrapper(node):\n\tif DEBUG:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // A settled chain proves the rebinding: `flag` was true, so it is
+            // false afterwards and the second branch is dead.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), true)\n", .helper = "func wrapper(node, flag):\n\tif flag: flag = false\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // With an unknown flag the chain may or may not have run, so the
+            // rebound value is not decided and the result stays conservative.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "var flag: bool\nfunc wrapper(node):\n\tif flag: flag = false\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = false },
             // A chain that may fall through, is not exhaustive, or returns
             // different constructions stays unproven.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\treturn node\n", .expected = true },
