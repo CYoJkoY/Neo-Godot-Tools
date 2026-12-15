@@ -495,7 +495,14 @@ pub fn request(
     var json: std.json.Stringify = .{ .writer = &output.writer };
     try envelope(&json, id);
     if (std.mem.eql(u8, method, "completionItem/resolve")) {
-        const context = completion_items.Context{ .allocator = arena, .store = store, .workspace = workspace, .api = try session.engine(store.allocator), .godot3 = session.generation == .godot3 };
+        const context = completion_items.Context{
+            .allocator = arena,
+            .store = store,
+            .workspace = workspace,
+            .api = try session.engine(store.allocator),
+            .godot3 = session.generation == .godot3,
+            .use_single_quotes = if (workspace) |index| index.project.use_single_quotes else false,
+        };
         try context.resolve(&json, params);
         try json.endObject();
         return output.toOwnedSlice();
