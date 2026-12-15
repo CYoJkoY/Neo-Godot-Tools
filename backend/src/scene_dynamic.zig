@@ -528,9 +528,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start += 1;
-            if (value_start >= end or tokens[value_start].kind != .identifier) return null;
-            value_start += 1;
+            value_start = typeEnd(input, value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -554,12 +552,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start += 1;
-            if (value_start >= end or tokens[value_start].kind != .identifier) return null;
-            value_start += 1;
-            while (value_start + 1 < end and input.is(value_start, ".")) : (value_start += 2) {
-                if (tokens[value_start + 1].kind != .identifier) return null;
-            }
+            value_start = typeEnd(input, value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -774,9 +767,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start += 1;
-            if (value_start >= end or input.tokens[value_start].kind != .identifier) return null;
-            value_start += 1;
+            value_start = typeEnd(input, value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -1325,9 +1316,7 @@ const Walk = struct {
             const end = self.lineEnd(declaration);
             var value_start = declaration + 2;
             if (value_start < end and input.is(value_start, ":")) {
-                value_start += 1;
-                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
-                value_start += 1;
+                value_start = typeEnd(input, value_start + 1, end) orelse return null;
             }
             if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
             if (self.reassigned(name, value_start + 1)) return null;
@@ -1746,12 +1735,7 @@ const Walk = struct {
             // An explicit type annotation does not change the value; only the
             // initializer after `=` or `:=` is followed.
             if (value_start < end and input.is(value_start, ":")) {
-                value_start += 1;
-                if (value_start >= end or tokens[value_start].kind != .identifier) return null;
-                value_start += 1;
-                while (value_start + 1 < end and input.is(value_start, ".")) : (value_start += 2) {
-                    if (tokens[value_start + 1].kind != .identifier) return null;
-                }
+                value_start = typeEnd(input, value_start + 1, end) orelse return null;
             }
             if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
             const value = try self.construction(value_start + 1, end, depth + 1);
@@ -2188,11 +2172,7 @@ const Walk = struct {
             if (after_name < end and input.is(after_name, ":")) {
                 after_name += 1;
                 const type_start = after_name;
-                if (after_name == end or tokens[after_name].kind != .identifier) return false;
-                after_name += 1;
-                while (after_name < end and input.is(after_name, ".")) : (after_name += 2) {
-                    if (after_name + 1 >= end or tokens[after_name + 1].kind != .identifier) return false;
-                }
+                after_name = typeEnd(input, after_name, end) orelse return false;
                 annotation = .{ .start = type_start, .end = after_name };
             }
             var alias_of: ?usize = null;
