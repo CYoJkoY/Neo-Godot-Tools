@@ -1332,6 +1332,8 @@ wins, so a local `var` shadows an outer constant. A constant from another functi
 or loop body (whose suite may not run), a constant declared later and any reassigned name stay
 unproven, as do class members and other runtime-computed paths. The common escapes (`\n`, `\t`,
 `\r`, `\\`, `\"`, `\'` and a line continuation) are decoded; an unknown escape stays unproven.
+Simple and compound assignments, including `%=` string formatting assignment, invalidate a folded
+value so later path queries do not reuse its earlier value.
 Godot 4 resolves the bare `%UniqueName` shorthand against unique nodes in the current owner scope.
 Both profiles resolve a `%UniqueName` segment inside a NodePath string (`get_node("%Unique")`, `$"%Unique"`),
 matching Godot 3.6's unique-name lookup in `Node.get_node_or_null` as well as Godot 4's.

@@ -13,6 +13,7 @@ const scene_metadata = @import("scene_metadata.zig");
 const scene_dynamic = @import("scene_dynamic.zig");
 const resource_uid = @import("resource_uid.zig");
 const engine_api = @import("engine_api.zig");
+const lexer = @import("lexer.zig");
 const Allocator = std.mem.Allocator;
 
 pub const IndexError = documents.StoreError || error{RevisionMismatch};
@@ -2020,8 +2021,7 @@ pub const Store = struct {
             if (!std.mem.eql(u16, text(file, assignment), name)) continue;
             if (assignment + 1 < tokens.len and is(file, assignment + 1, ".")) continue;
             if (assignment + 1 >= tokens.len) continue;
-            if (is(file, assignment + 1, "=") or is(file, assignment + 1, "+=") or is(file, assignment + 1, "-=") or
-                is(file, assignment + 1, "*=") or is(file, assignment + 1, "/=")) return true;
+            if (lexer.assignmentAt(file.document.source, tokens, assignment + 1)) return true;
         }
         return false;
     }
@@ -5318,6 +5318,8 @@ test "local path variables fold into static scene paths" {
         .{ "", "\tvar local: NodePath = \"Panel\"\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", true },
         // A later reassignment makes the value dynamic.
         .{ "", "\tvar local = \"Panel\"\n\tlocal = other\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", false },
+        // Compound string formatting assignment also makes the value dynamic.
+        .{ "", "\tvar local = \"Panel\"\n\tlocal %= suffix\n\tget_node(local).add_child(child)\n\t$Panel/Made.marker\n", false },
         // Another function's local does not leak into this one.
         .{ "func other():\n\tvar outer = \"Panel\"\n", "\tget_node(outer).add_child(child)\n\t$Panel/Made.marker\n", false },
         // A local declared inside a branch may not run.
@@ -6413,6 +6415,7 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             .{ .statements = "\tconst NAME = \"Called\"\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.set_name(NAME)\n", .expression = "$Called.marker", .expected = true },
             // A reassigned local is not a provable name.
             .{ .statements = "\tvar suffix = \"ated\"\n\tsuffix = other\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Gener\" + suffix\n\tadd_child(child)\n", .expression = "$Generated.marker", .expected = false },
+            .{ .statements = "\tvar suffix = \"nel\"\n\tsuffix %= other\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Pa\" + suffix\n\tadd_child(child)\n", .expression = "$Panel.marker", .expected = false },
             // A path separator in a folded name is not a valid node name.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Parent\" + \"/Child\"\n\tadd_child(child)\n", .expression = "$Parent/Child.marker", .expected = false },
         }) |case| {
