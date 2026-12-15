@@ -1677,7 +1677,10 @@ call stack; tests exercise 1000 nested groups, 600 unary operators, nested conta
 chains. Recursive cross-file lookups still share a safety budget because they recurse through
 workspace resolution: one step per indexed source unit, with the historical 64-step floor
 (`receiver_expression.max_nesting_depth`) for small workspaces, so long inheritance or nested
-initializer chains in large projects resolve while a cyclic or pathological one stops. The class
+initializer chains in large projects resolve while a cyclic or pathological one stops. Operator
+and conditional chains inside one expression also resolve on the frame stack instead of recursing:
+each pending operand is a frame, and postfix suffixes are suspended per operand so `(a + b).c`
+applies `.c` to the sum, not to `a`. A regression test resolves a 4000-term flat `+` chain. The class
 inheritance walks behind member lookup and native base lookup are iterative with cycle detection, so a
 script that extends itself (directly or through a cycle) terminates at the budget instead of
 overflowing the stack; the remaining recursive lookup sites (function inference, member values, scene

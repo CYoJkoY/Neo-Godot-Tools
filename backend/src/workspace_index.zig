@@ -18,8 +18,8 @@ const Allocator = std.mem.Allocator;
 pub const IndexError = documents.StoreError || error{RevisionMismatch};
 /// Shared recursion budget for cross-file value resolution. Each nested
 /// lookup consumes one step so cyclic inheritance, scene instances and
-/// initializers terminate instead of exhausting the stack. The budget grows
-/// with the indexed source, keeping the historical 64-step floor for small
+/// initializers terminate instead of looping. The budget grows with the
+/// indexed source, keeping the historical 64-step floor for small
 /// workspaces.
 const min_resolution_depth = receiver_expression.max_nesting_depth;
 const Key = struct { file: u32, offset: usize };
@@ -180,7 +180,10 @@ pub const Store = struct {
 
     /// One resolution step per source unit with the historical 64-step
     /// floor. Fixed budgets truncated legitimate long chains (deep
-    /// inheritance, nested initializers) in large workspaces.
+    /// inheritance, nested initializers) in large workspaces. Expression
+    /// atom resolution runs on an allocator-backed frame stack, so this
+    /// budget only bounds pathological or cyclic chains, not the native
+    /// stack.
     fn resolutionDepth(self: *const Store) usize {
         return @max(self.source_units, min_resolution_depth);
     }
@@ -2440,51 +2443,164 @@ pub const Store = struct {
     }
 
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= self.resolutionDepth()) return null;
+        const limit = self.resolutionDepth();
+        if (depth >= limit) return null;
+        var frames: std.ArrayList(ExpressionFrame) = .empty;
+        defer frames.deinit(self.allocator);
         var suffixes: std.ArrayList(usize) = .empty;
         defer suffixes.deinit(self.allocator);
+        // Every unfinished operand is one frame on an allocator-backed stack,
+        // so a long chain of atoms (aliases, initializers, returns) is bounded
+        // by memory instead of the native call stack. `floor` is the suffix
+        // count of the expression currently being resolved: postfix suffixes
+        // above it belong to that expression, while the ones below are
+        // suspended for enclosing expressions and applied once a frame result
+        // returns to them. Pushing a frame suspends the suffixes collected so
+        // far, so `(a + b).c` applies `.c` to the sum and not to `a`.
         var index = node_index;
-        var value = scan: while (true) {
-            switch (tree.nodes.items[index].value) {
-                .group => |operand| index = operand,
-                .member => |access| {
-                    try suffixes.append(self.allocator, index);
-                    index = access.base;
-                },
-                .subscript => |access| {
-                    try suffixes.append(self.allocator, index);
-                    index = access.base;
-                },
-                .call => |callee| {
-                    if (tree.nodes.items[callee].value != .member) break :scan (try self.expressionAtomValue(file, tree, index, api, depth)) orelse return null;
-                    const access = tree.nodes.items[callee].value.member;
-                    const base_node = tree.nodes.items[access.base];
-                    if ((is(file, access.name, "get_node") or is(file, access.name, "get_node_or_null")) and base_node.value != .name) {
-                        if (try self.chainedNodePath(file, tree, index, depth + 1)) |path| {
-                            defer self.allocator.free(path);
-                            if (try self.scenePathValue(file, file.snapshot.tokens[base_node.start].start, path, api)) |result| break :scan result;
-                        }
-                    }
-                    const scene_method = if (self.godot3) "instance" else "instantiate";
-                    if (is(file, access.name, scene_method) and base_node.value == .call) {
-                        if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |result| break :scan result;
-                    }
-                    try suffixes.append(self.allocator, index);
-                    index = access.base;
-                },
-                else => break :scan (try self.expressionAtomValue(file, tree, index, api, depth)) orelse return null,
+        var steps = depth;
+        var floor: usize = 0;
+        // `null` means the operand could not be established. Operators decide
+        // whether that is fatal: equality still maps a `null` literal to `Nil`,
+        // while arithmetic and member access propagate the unknown result.
+        var value: ?Value = null;
+        var have_value = false;
+        while (true) {
+            if (have_value) {
+                while (suffixes.items.len > floor) {
+                    const suffix = suffixes.pop().?;
+                    const base = value orelse continue;
+                    value = switch (tree.nodes.items[suffix].value) {
+                        .member => |access| try self.memberValue(base, text(file, access.name), false, api, steps + 1),
+                        .subscript => |access| try self.subscriptValue(file, tree, access.index, base, api, steps),
+                        .call => try self.calledMemberValue(file, tree, suffix, base, api, steps),
+                        else => unreachable,
+                    };
+                }
+                const frame = frames.pop() orelse return value;
+                switch (frame) {
+                    .binary => |pending| {
+                        try frames.append(self.allocator, .{ .binary_right = .{ .operation = pending.operation, .left = value, .floor = pending.floor } });
+                        floor = suffixes.items.len;
+                        index = pending.operation.right;
+                        steps += 1;
+                        have_value = false;
+                    },
+                    .binary_right => |pending| {
+                        const catalog = api orelse return null;
+                        value = try self.binaryValue(file, tree, pending.operation, pending.left, value, catalog);
+                        floor = pending.floor;
+                    },
+                    .conditional_true => |pending| {
+                        try frames.append(self.allocator, .{ .conditional_false = .{ .operation = pending.operation, .when_true = value, .floor = pending.floor } });
+                        floor = suffixes.items.len;
+                        index = pending.operation.when_false;
+                        steps += 1;
+                        have_value = false;
+                    },
+                    .conditional_false => |pending| {
+                        value = self.conditionalValue(pending.when_true, value, api);
+                        floor = pending.floor;
+                    },
+                    .unary => |pending| {
+                        value = if (value) |operand| self.unaryValue(file, pending.operation, operand, api) else null;
+                        floor = pending.floor;
+                    },
+                    .await => |pending| {
+                        value = if (value) |operand| self.awaitValue(pending.operation, operand) else null;
+                        floor = pending.floor;
+                    },
+                }
+                continue;
             }
-        };
-        while (suffixes.pop()) |suffix| {
-            value = switch (tree.nodes.items[suffix].value) {
-                .member => |access| (try self.memberValue(value, text(file, access.name), false, api, depth + 1)) orelse return null,
-                .subscript => |access| (try self.subscriptValue(file, tree, access.index, value, api, depth)) orelse return null,
-                .call => (try self.calledMemberValue(file, tree, suffix, value, api, depth)) orelse return null,
-                else => unreachable,
-            };
+            if (steps >= limit) return null;
+            scan: while (true) {
+                switch (tree.nodes.items[index].value) {
+                    .group => |operand| index = operand,
+                    .member => |access| {
+                        try suffixes.append(self.allocator, index);
+                        index = access.base;
+                    },
+                    .subscript => |access| {
+                        try suffixes.append(self.allocator, index);
+                        index = access.base;
+                    },
+                    .call => |callee| {
+                        if (tree.nodes.items[callee].value != .member) {
+                            value = try self.expressionAtomValue(file, tree, index, api, steps);
+                            have_value = true;
+                            break :scan;
+                        }
+                        const access = tree.nodes.items[callee].value.member;
+                        const base_node = tree.nodes.items[access.base];
+                        if ((is(file, access.name, "get_node") or is(file, access.name, "get_node_or_null")) and base_node.value != .name) {
+                            if (try self.chainedNodePath(file, tree, index, steps + 1)) |path| {
+                                defer self.allocator.free(path);
+                                if (try self.scenePathValue(file, file.snapshot.tokens[base_node.start].start, path, api)) |result| {
+                                    value = result;
+                                    have_value = true;
+                                    break :scan;
+                                }
+                            }
+                        }
+                        const scene_method = if (self.godot3) "instance" else "instantiate";
+                        if (is(file, access.name, scene_method) and base_node.value == .call) {
+                            if (self.sceneConstructorValue(file, tree, base_node, api) catch null) |result| {
+                                value = result;
+                                have_value = true;
+                                break :scan;
+                            }
+                        }
+                        try suffixes.append(self.allocator, index);
+                        index = access.base;
+                    },
+                    .unary => |operation| {
+                        try frames.append(self.allocator, .{ .unary = .{ .operation = operation, .floor = floor } });
+                        floor = suffixes.items.len;
+                        index = operation.operand;
+                        steps += 1;
+                    },
+                    .await => |operation| {
+                        try frames.append(self.allocator, .{ .await = .{ .operation = operation, .floor = floor } });
+                        floor = suffixes.items.len;
+                        index = operation.operand;
+                        steps += 1;
+                    },
+                    .binary => |operation| {
+                        try frames.append(self.allocator, .{ .binary = .{ .operation = operation, .floor = floor } });
+                        floor = suffixes.items.len;
+                        index = operation.left;
+                        steps += 1;
+                    },
+                    .conditional => |operation| {
+                        try frames.append(self.allocator, .{ .conditional_true = .{ .operation = operation, .floor = floor } });
+                        floor = suffixes.items.len;
+                        index = operation.when_true;
+                        steps += 1;
+                    },
+                    else => {
+                        value = try self.expressionAtomValue(file, tree, index, api, steps);
+                        have_value = true;
+                        break :scan;
+                    },
+                }
+            }
         }
-        return value;
     }
+
+    /// Operand of an expression whose result is still pending. Frames keep the
+    /// operators in evaluation order while their operands are resolved on the
+    /// same loop, so nested operands no longer consume the native stack.
+    /// `floor` is the suffix baseline to restore once the frame's result is
+    /// complete; suffixes above it belong to the pending operand.
+    const ExpressionFrame = union(enum) {
+        unary: struct { operation: receiver_expression.Unary, floor: usize },
+        await: struct { operation: receiver_expression.Await, floor: usize },
+        binary: struct { operation: receiver_expression.Binary, floor: usize },
+        binary_right: struct { operation: receiver_expression.Binary, left: ?Value, floor: usize },
+        conditional_true: struct { operation: receiver_expression.Conditional, floor: usize },
+        conditional_false: struct { operation: receiver_expression.Conditional, when_true: ?Value, floor: usize },
+    };
 
     fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (value.literal != null) {
@@ -2528,19 +2644,11 @@ pub const Store = struct {
             },
             .unary => |operation| {
                 const value = (try self.expressionValue(file, tree, operation.operand, api, depth + 1)) orelse return null;
-                if (value.script != null) return null;
-                const catalog = api orelse return null;
-                const name = scalar_expression.unary(.{ .source = file.document.source, .tokens = file.snapshot.tokens }, .{ .index = operation.operator, .operand = value.native orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
-                return catalogValue(name, catalog);
+                return self.unaryValue(file, operation, value, api);
             },
             .await => |operation| {
-                // Godot 4's `await` evaluates to its operand's type, except that
-                // waiting for a signal has no inferable result. Godot 3's analyzer
-                // says "yield can return anything", so `yield()` stays unknown.
-                if (self.godot3) return null;
                 const value = (try self.expressionValue(file, tree, operation.operand, api, depth + 1)) orelse return null;
-                if (value.native) |name| if (std.mem.eql(u8, name, "Signal")) return null;
-                return value;
+                return self.awaitValue(operation, value);
             },
             .binary => |operation| {
                 const catalog = api orelse return null;
@@ -2550,32 +2658,19 @@ pub const Store = struct {
                 // as Object, null as Nil).
                 const typed = scalar_expression.isEquality(context, operation.operator) or scalar_expression.isMembership(context, operation.operator);
                 const left = if (typed)
-                    try self.equalityOperand(file, tree, operation.left, catalog, depth + 1)
+                    (try self.equalityOperand(file, tree, operation.left, catalog, depth + 1)) orelse return null
                 else
-                    nativeOperand(try self.expressionValue(file, tree, operation.left, catalog, depth + 1));
+                    nativeOperand(try self.expressionValue(file, tree, operation.left, catalog, depth + 1)) orelse return null;
                 const right = if (typed)
-                    try self.equalityOperand(file, tree, operation.right, catalog, depth + 1)
+                    (try self.equalityOperand(file, tree, operation.right, catalog, depth + 1)) orelse return null
                 else
-                    nativeOperand(try self.expressionValue(file, tree, operation.right, catalog, depth + 1));
-                const name = scalar_expression.binary(context, .{ .index = operation.operator, .left = left orelse return null, .right = right orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
-                return catalogValue(name, catalog);
+                    nativeOperand(try self.expressionValue(file, tree, operation.right, catalog, depth + 1)) orelse return null;
+                return try self.binaryValue(file, tree, operation, .{ .native = left }, .{ .native = right }, catalog);
             },
             .conditional => |operation| {
                 const left = (try self.expressionValue(file, tree, operation.when_true, api, depth + 1)) orelse return null;
                 const right = (try self.expressionValue(file, tree, operation.when_false, api, depth + 1)) orelse return null;
-                if (std.meta.eql(left, right)) return left;
-                // Both generations keep the wider branch type when one branch's
-                // type is compatible with the other's: the ternary narrows to
-                // the common ancestor instead of falling back to Variant.
-                // Only plain native results participate, because script
-                // branches with unrelated scripts are Variant in the engine.
-                if (left.script != null or right.script != null) return null;
-                const catalog = api orelse return null;
-                const left_name = left.native orelse return null;
-                const right_name = right.native orelse return null;
-                if (engine_api.isSubclass(catalog, left_name, right_name)) return catalogValue(right_name, catalog);
-                if (engine_api.isSubclass(catalog, right_name, left_name)) return catalogValue(left_name, catalog);
-                return null;
+                return self.conditionalValue(left, right, api);
             },
             .cast => |cast| {
                 const annotation = typeAnnotation(file, cast.target) orelse return null;
@@ -2625,6 +2720,76 @@ pub const Store = struct {
                 else => return null,
             },
         }
+    }
+
+    fn unaryValue(self: *Store, file: *const File, operation: receiver_expression.Unary, value: Value, api: ?engine_api.Api) ?Value {
+        _ = self;
+        if (value.script != null) return null;
+        const catalog = api orelse return null;
+        const name = scalar_expression.unary(.{ .source = file.document.source, .tokens = file.snapshot.tokens }, .{ .index = operation.operator, .operand = value.native orelse return null, .godot3 = std.mem.startsWith(u8, catalog.version, "3.") }) orelse return null;
+        return catalogValue(name, catalog);
+    }
+
+    fn awaitValue(self: *Store, operation: receiver_expression.Await, value: Value) ?Value {
+        _ = operation;
+        // Godot 4's `await` evaluates to its operand's type, except that
+        // waiting for a signal has no inferable result. Godot 3's analyzer
+        // says "yield can return anything", so `yield()` stays unknown.
+        if (self.godot3) return null;
+        if (value.native) |name| if (std.mem.eql(u8, name, "Signal")) return null;
+        return value;
+    }
+
+    fn binaryValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, operation: receiver_expression.Binary, left: ?Value, right: ?Value, api: engine_api.Api) Allocator.Error!?Value {
+        const context: scalar_expression.Context = .{ .source = file.document.source, .tokens = file.snapshot.tokens };
+        // Equality and membership dispatch on Variant types; operands resolved
+        // by the frame machine already went through `equalityOperand` for those
+        // operators, so a script receiver arrives here as `Object`.
+        const typed = scalar_expression.isEquality(context, operation.operator) or scalar_expression.isMembership(context, operation.operator);
+        const left_name = if (typed) self.typedOperand(file, tree, operation.left, left, api) else nativeOperand(left);
+        const right_name = if (typed) self.typedOperand(file, tree, operation.right, right, api) else nativeOperand(right);
+        const name = scalar_expression.binary(context, .{ .index = operation.operator, .left = left_name orelse return null, .right = right_name orelse return null, .godot3 = std.mem.startsWith(u8, api.version, "3.") }) orelse return null;
+        return catalogValue(name, api);
+    }
+
+    /// Equality and membership compare Variant types, so a script instance is
+    /// `Object` and `null` is `Nil`. Values that the frame machine resolved
+    /// without the equality context are re-read here from their source node.
+    fn typedOperand(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, value: ?Value, api: engine_api.Api) ?[]const u8 {
+        _ = self;
+        var index = node_index;
+        while (tree.nodes.items[index].value == .group) index = tree.nodes.items[index].value.group;
+        const expression = tree.nodes.items[index].value;
+        if (expression == .literal and is(file, expression.literal, "null")) return "Nil";
+        const resolved = value orelse return null;
+        if (resolved.script != null) return "Object";
+        const name = resolved.native orelse return null;
+        if (engine_api.builtinType(api, name) != null) return name;
+        var walk = engine_api.ancestors(api, name);
+        while (walk.next()) |class| {
+            if (std.mem.eql(u8, class.name, "Object")) return "Object";
+            if (class.inherits.len == 0) break;
+        }
+        return null;
+    }
+
+    fn conditionalValue(self: *Store, left: ?Value, right: ?Value, api: ?engine_api.Api) ?Value {
+        _ = self;
+        const when_true = left orelse return null;
+        const when_false = right orelse return null;
+        if (std.meta.eql(when_true, when_false)) return when_true;
+        // Both generations keep the wider branch type when one branch's
+        // type is compatible with the other's: the ternary narrows to
+        // the common ancestor instead of falling back to Variant.
+        // Only plain native results participate, because script
+        // branches with unrelated scripts are Variant in the engine.
+        if (when_true.script != null or when_false.script != null) return null;
+        const catalog = api orelse return null;
+        const left_name = when_true.native orelse return null;
+        const right_name = when_false.native orelse return null;
+        if (engine_api.isSubclass(catalog, left_name, right_name)) return catalogValue(right_name, catalog);
+        if (engine_api.isSubclass(catalog, right_name, left_name)) return catalogValue(left_name, catalog);
+        return null;
     }
 
     /// Bounded, conservative constructor check. It only rejects an argument list
@@ -6226,6 +6391,29 @@ test "cyclic script inheritance terminates instead of exhausting the stack" {
     const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
     const query = try store.query(3, "caller", offset, true, true);
     try std.testing.expect(!query.resolved);
+}
+
+test "flat operator chains resolve on the frame stack without exhausting the native stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const uri = "file:///chain.gd";
+    // Thousands of left-nested `+` operations: the recursive resolver used one
+    // native frame per operator, so this source used to overflow the stack.
+    const terms = 4000;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvar total := 0"));
+    for (0..terms) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" + 1"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\n\ttotal.probe\n"));
+    try store.put(1, uri, source.items);
+    const expression = std.unicode.utf8ToUtf16LeStringLiteral("total.probe");
+    const offset = std.mem.indexOf(u16, source.items, expression).? + expression.len;
+    const context = try store.nativeContext(uri, offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("int", context.owner.?);
 }
 
 test "native base resolution caches ancestor walks until the workspace changes" {
