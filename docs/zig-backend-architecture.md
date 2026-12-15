@@ -1725,11 +1725,15 @@ Zig index follows those results for annotation- and catalog-derived elements. Sc
 also resolve in workspace queries that do not load the native API catalog, so definitions, references
 and rename share the same result. Godot 3 keeps the catalog's declared return types.
 Typed dictionaries are a Godot 4.4+ feature; the 4.x catalog/profile here targets 4.5.1, not every
-earlier 4.x minor release. Nested typed containers, complex element type expressions, untyped
-containers without a supported literal origin, unknown elements and `Variant` elements do not produce an element owner. A subscript
-on a scalar script receiver has no element owner. Declared element types propagate independently of
-index expressions, dictionary keys or container literal contents. Outside the typed-array methods
-listed above, container methods declared to return `Variant` leave the element unresolved.
+earlier 4.x minor release. Container arguments are parsed recursively, so nested annotations such as
+`Array[Array[Node]]`, `Dictionary[String, Array[Control]]` and
+`Array[Dictionary[String, Array[Control]]]` keep every level's key and element owner; annotation
+nesting stops after 32 levels. Complex element type expressions, untyped containers without a
+supported literal origin, unknown elements and `Variant` elements do not produce an element owner. A
+subscript on a scalar script receiver has no element owner. Declared element types propagate
+independently of index expressions, dictionary keys or container literal contents. Outside the
+typed-array methods listed above, container methods declared to return `Variant` leave the element
+unresolved.
 For Godot 3 `Pool*Array` and Godot 4 `Packed*Array`,
 the catalog type determines the subscript result. For example, `String.split(",")[0]` on a string
 instance yields `String` under either profile, and `PackedVector4Array` yields `Vector4` in 4.5.
@@ -2047,9 +2051,9 @@ runtime getter inspection or Godot 4's behavior-specific inference (such as `dup
 derived receiver type). The
 [`4.5-stable` `gdscript_analyzer.cpp`](https://github.com/godotengine/godot/blob/4.5-stable/modules/gdscript/gdscript_analyzer.cpp)
 tracks array element and dictionary key/value types separately and rejects nested typed containers.
-The Zig index follows those element/value relationships for the static annotations described above;
-the 3.6 profile keeps its untyped-container behavior. This does not reproduce the analyzer's type
-compatibility checks or its expression reduction.
+The Zig index instead follows nested element/value annotations for the static annotations described
+above; the 3.6 profile keeps its untyped-container behavior. This does not reproduce the analyzer's
+type compatibility checks or its expression reduction.
 Godot 3's `OP_INDEX` editor branch uses Variant lookup and its default-value fallback. The
 [3.6 Variant implementation](https://github.com/godotengine/godot/blob/3.6-stable/core/variant_op.cpp)
 defines pool-array values. Godot 4.5's `reduce_subscript` lists packed-array result types explicitly.
