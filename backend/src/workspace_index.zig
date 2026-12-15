@@ -4821,6 +4821,29 @@ test "dynamic scene factories forward parameters and require matching return ori
             // With an unknown flag the chain may or may not have run, so the
             // rebound value is not decided and the result stays conservative.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "var flag: bool\nfunc wrapper(node):\n\tif flag: flag = false\n\tif flag:\n\t\treturn null\n\treturn node\n", .expected = false },
+            // Float literals and float-valued parameters are scalars too: a
+            // zero float is false, a nonzero one is true, and an int/float
+            // pair is equal when the integer converts exactly.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 0.0)\n", .helper = "func wrapper(node, scale):\n\tif scale:\n\t\treturn null\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 0.5)\n", .helper = "func wrapper(node, scale):\n\tif scale:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 1)\n", .helper = "func wrapper(node, scale):\n\tif scale == 1.0:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 1.5)\n", .helper = "func wrapper(node, scale):\n\tif scale == 1:\n\t\treturn node\n\treturn null\n", .expected = false },
+            // A float local decides a later condition like an integer one.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar scale = -0.0\n\tif scale:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // An integer an f64 cannot represent exactly never compares equal,
+            // so the comparison stays undecided instead of picking a branch.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 9007199254740993)\n", .helper = "func wrapper(node, big):\n\tif big == 9007199254740992.0:\n\t\treturn node\n\telse:\n\t\treturn null\n", .expected = false },
+            // The mirrored branches keep the ambiguity visible: whichever
+            // branch a rounded comparison would wrongly pick, one direction
+            // fails. An exact comparison decides both.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 9007199254740993)\n", .helper = "func wrapper(node, big):\n\tif big == 9007199254740992.0:\n\t\treturn null\n\telse:\n\t\treturn node\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 9007199254740992)\n", .helper = "func wrapper(node, big):\n\tif big == 9007199254740992.0:\n\t\treturn node\n\telse:\n\t\treturn null\n", .expected = true },
+            // A factory default literal carries a float through the body.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, scale = 0.0):\n\tif scale:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // A float larger than 0.5 keeps a `>` comparison true.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 0.75)\n", .helper = "func wrapper(node, scale):\n\tif scale > 0.5:\n\t\treturn node\n\treturn null\n", .expected = true },
+            // An unknown runtime value never decides the branch.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), marker)\n", .helper = "func wrapper(node, scale):\n\tif scale:\n\t\treturn node\n\treturn null\n", .expected = false },
             // A chain that may fall through, is not exhaustive, or returns
             // different constructions stays unproven.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif flag:\n\t\treturn node\n\treturn node\n", .expected = true },

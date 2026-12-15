@@ -243,7 +243,7 @@ const Input = struct {
             if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
             return switch (binding.value orelse return null) {
                 .string => |value| value,
-                .integer, .boolean => null,
+                .integer, .float, .boolean => null,
             };
         }
         return null;
@@ -259,7 +259,7 @@ const Input = struct {
             if (!std.mem.eql(u16, self.text(binding.name), self.text(index))) continue;
             return switch (binding.value orelse return null) {
                 .integer => |value| value,
-                .string, .boolean => null,
+                .string, .float, .boolean => null,
             };
         }
         return null;
@@ -298,6 +298,7 @@ const Binding = struct {
 const Value = union(enum) {
     string: []const u16,
     integer: i64,
+    float: f64,
     boolean: bool,
 };
 
@@ -1023,6 +1024,7 @@ const Walk = struct {
             if (self.scalarBinding(input.text(begin), begin)) |value| return switch (value) {
                 .boolean => |flag| flag,
                 .integer => |number| number != 0,
+                .float => |number| number != 0,
                 .string => |text| text.len != 0,
             };
         }
@@ -1031,13 +1033,16 @@ const Walk = struct {
     }
 
     /// Equality of two optional scalar values, used when several bindings of
-    /// one name must agree before a condition is decided.
+    /// one name must agree before a condition is decided. Unlike a GDScript
+    /// `==`, an integer and a float are distinct variants here, so an
+    /// agreeing binding keeps its declared type.
     fn sameScalar(left: ?Value, right: ?Value) bool {
         const l = left orelse return right == null;
         const r = right orelse return false;
         return switch (l) {
             .boolean => |a| std.meta.activeTag(r) == .boolean and r.boolean == a,
             .integer => |a| std.meta.activeTag(r) == .integer and r.integer == a,
+            .float => |a| std.meta.activeTag(r) == .float and r.float == a,
             .string => |a| std.meta.activeTag(r) == .string and std.mem.eql(u16, a, r.string),
         };
     }
@@ -1092,25 +1097,31 @@ const Walk = struct {
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
-        return literalValue(input, value_start + 1, end);
+        return literalValue(input, value_start + 1, end, self.allocator);
     }
 
     /// A single literal that is a provable scalar: a boolean, an unsigned or
-    /// signed integer. Strings fold through `staticPathExpression` instead, and
-    /// floats are not modeled here.
-    fn literalValue(input: Input, begin: usize, end: usize) ?Value {
+    /// signed integer or float. Strings fold through `staticPathExpression`
+    /// instead.
+    fn literalValue(input: Input, begin: usize, end: usize, allocator: std.mem.Allocator) ?Value {
         if (end == begin + 1) {
             if (input.is(begin, "true")) return .{ .boolean = true };
             if (input.is(begin, "false")) return .{ .boolean = false };
             if (input.tokens[begin].kind != .number) return null;
-            const value = container_literal.integerLiteral(input.text(begin), input.files.godot3) orelse return null;
-            return .{ .integer = value };
+            const spelling = input.text(begin);
+            if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| return .{ .integer = value };
+            const value = container_literal.floatLiteral(allocator, spelling, input.files.godot3) orelse return null;
+            return .{ .float = value };
         }
         if (end == begin + 2 and (input.is(begin, "-") or input.is(begin, "+")) and input.tokens[begin + 1].kind == .number) {
-            const value = container_literal.integerLiteral(input.text(begin + 1), input.files.godot3) orelse return null;
-            if (!input.is(begin, "-")) return .{ .integer = value };
-            if (value == std.math.minInt(i64)) return null;
-            return .{ .integer = -value };
+            const spelling = input.text(begin + 1);
+            if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| {
+                if (!input.is(begin, "-")) return .{ .integer = value };
+                if (value == std.math.minInt(i64)) return null;
+                return .{ .integer = -value };
+            }
+            const value = container_literal.floatLiteral(allocator, spelling, input.files.godot3) orelse return null;
+            return .{ .float = if (input.is(begin, "-")) -value else value };
         }
         return null;
     }
@@ -1118,7 +1129,7 @@ const Walk = struct {
     /// A single literal or a name with a provable scalar binding, used to
     /// decide conditions and to carry values through a factory body.
     fn scalarExpression(self: *const Walk, begin: usize, end: usize) ?Value {
-        if (literalValue(self.input, begin, end)) |value| return value;
+        if (literalValue(self.input, begin, end, self.allocator)) |value| return value;
         if (end == begin + 1 and self.input.tokens[begin].kind == .identifier) return self.scalarBinding(self.input.text(begin), begin);
         return null;
     }
@@ -1160,9 +1171,13 @@ const Walk = struct {
     }
 
     /// A signed integer or float literal, after stripping fully enclosing
-    /// parentheses. The sign is folded into the value, so `-0` still counts as
-    /// zero and `0x10` carries the value 16.
-    fn numericOperand(self: *const Walk, begin: usize, end: usize) ?Numeric {
+    /// parentheses.
+    const NumericLiteral = union(enum) { integer: i64, float: f64 };
+
+    /// Parses one numeric literal once for both the truthiness and the
+    /// comparison paths. The sign is folded into the value, so `-0` still
+    /// counts as zero and `0x10` carries the value 16.
+    fn numberOperand(self: *const Walk, begin: usize, end: usize) ?NumericLiteral {
         const input = self.input;
         var start = begin;
         var stop = end;
@@ -1186,6 +1201,22 @@ const Walk = struct {
         }
         const value = container_literal.floatLiteral(self.allocator, spelling, input.files.godot3) orelse return null;
         return .{ .float = if (negative) -value else value };
+    }
+
+    /// A numeric operand of a comparison: a literal, or a lone name with a
+    /// provable integer or float scalar binding.
+    fn numericScalar(self: *const Walk, begin: usize, end: usize) ?Numeric {
+        if (self.numberOperand(begin, end)) |number| return switch (number) {
+            .integer => |value| .{ .integer = value },
+            .float => |value| .{ .float = value },
+        };
+        if (end != begin + 1 or self.input.tokens[begin].kind != .identifier) return null;
+        const value = self.scalarBinding(self.input.text(begin), begin) orelse return null;
+        return switch (value) {
+            .integer => |number| .{ .integer = number },
+            .float => |number| .{ .float = number },
+            .boolean, .string => null,
+        };
     }
 
     /// Token index of a plain string literal, after stripping fully enclosing
@@ -1214,7 +1245,7 @@ const Walk = struct {
     fn literalTruth(self: *const Walk, begin: usize, end: usize) ?bool {
         const input = self.input;
         if (end == begin + 1 and input.is(begin, "null")) return false;
-        if (self.numericOperand(begin, end)) |value| return switch (value) {
+        if (self.numberOperand(begin, end)) |value| return switch (value) {
             .integer => |number| number != 0,
             .float => |number| number != 0,
         };
@@ -1258,8 +1289,8 @@ const Walk = struct {
             const right_null = at + 2 == end and input.is(at + 1, "null");
             if (left_null and right_null) return kind == .equal;
         }
-        if (self.numericOperand(begin, at)) |left| {
-            const right = self.numericOperand(at + 1, end) orelse return null;
+        if (self.numericScalar(begin, at)) |left| {
+            const right = self.numericScalar(at + 1, end) orelse return null;
             return compareNumbers(left, right, kind);
         }
         if (kind != .equal and kind != .unequal) return null;
@@ -1442,13 +1473,15 @@ const Walk = struct {
         return (try self.construction(argument.start, argument.end, depth + 1)) != null;
     }
 
-    /// Folds a helper argument to a scalar the body can reuse: an integer
-    /// literal or constant, or a provable string expression. The string is
-    /// owned by the walk allocator and lives as long as the binding.
+    /// Folds a helper argument to a scalar the body can reuse: an integer or
+    /// float literal, an integer constant, or a provable string expression.
+    /// The string is owned by the walk allocator and lives as long as the
+    /// binding.
     fn scalarArgument(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?Value {
         const input = self.input;
         if (end == begin + 1 and input.tokens[begin].kind == .number) {
             if (container_literal.integerLiteral(input.text(begin), input.files.godot3)) |value| return .{ .integer = value };
+            if (container_literal.floatLiteral(self.allocator, input.text(begin), input.files.godot3)) |value| return .{ .float = value };
         }
         if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
             if (try self.constantIntegerValue(begin)) |value| return .{ .integer = value };
@@ -1567,7 +1600,7 @@ const Walk = struct {
                 // default, so such a call is not a valid construction.
                 const default = defaultExpression(target_input, declaration) orelse return null;
                 values[index] = try self.defaultValue(target_input, declaration, depth);
-                scalars[index] = literalValue(target_input, default.start, default.end);
+                scalars[index] = literalValue(target_input, default.start, default.end, self.allocator);
                 continue;
             }
             const argument = arguments.get(index) orelse return null;

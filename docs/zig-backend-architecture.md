@@ -1425,7 +1425,9 @@ spelling: integers fold through the selected generation's literal rules (`0x10` 
 `5`), an int/float pair compares by numeric value (`1 == 1.0`), and strings compare after escape
 decoding (`"a" == "\u0061"`). Equality across an int/float pair is only claimed when the integer is
 exactly representable as an `f64`, and a number compared with a string stays undecided, since the
-engine's cross-type ordering is not modeled. Godot 4's `!` negation is accepted; Godot 3 has no such
+engine's cross-type ordering is not modeled. A bound name participates on both sides: a factory
+parameter, helper binding or local holding an integer or float compares like the literal it holds.
+Godot 4's `!` negation is accepted; Godot 3 has no such
 operator and leaves the condition undecided. An `elif` is evaluated only when every earlier branch is provably false, and
 an `else` is followed only in that case too; when an earlier branch is provably taken, later `elif`
 and `else` suites are dead and their attachments are discarded. Nested suites are tracked with one
@@ -1551,7 +1553,7 @@ unproven. A factory body may bind locals from
 provable constructions before its return: `var result = node`, an annotated
 `var result: Node = node`, `var alias := result` and reassigning a known local all extend the
 parameter bindings. A `var` or reassignment whose value is only a provable scalar (a boolean,
-integer or string literal, or a name with a scalar binding) is tracked too, so it can decide a later
+integer, float or string literal, or a name with a scalar binding) is tracked too, so it can decide a later
 condition even though it never stands for a node. The first unconditional
 `return <local or construction>` ends it. Statements
 after that return are unreachable and do not invalidate the inferred construction, including in
