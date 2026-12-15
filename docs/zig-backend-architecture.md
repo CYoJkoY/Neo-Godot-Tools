@@ -1524,7 +1524,9 @@ Top-level attachment helpers and factories can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
 the same project tree, and factories are followed across inherited scripts the same way: the factory
 body is read in its owning file while its arguments are evaluated in the caller. A factory may take plain parameters (an optional
-single `: Type` annotation) and, in Godot 4, one trailing rest parameter (`...name`).
+`: Type` annotation, including a qualified name or a Godot 4 typed container such as
+`Array[Node]` or `Dictionary[String, Node]`) and, in Godot 4, one trailing rest parameter
+(`...name`, optionally annotated the same way but never with a default).
 Without a rest parameter it is called with at most one argument per parameter:
 each argument is resolved in the caller first and bound to the parameter name, so pass-through
 chains such as `wrap(node)` → `forward(node)` → `return node` keep the constructed node's type. A

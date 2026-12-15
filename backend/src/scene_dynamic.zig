@@ -898,18 +898,34 @@ const Walk = struct {
     }
 
     /// Bounds of a parameter's `= value` default, after an optional
-    /// single-name `: Type` annotation. A malformed annotation or a missing
-    /// value returns null.
+    /// `: Type` annotation. A malformed annotation or a missing value returns
+    /// null.
     fn defaultExpression(input: Input, bounds: receiver.Bounds) ?receiver.Bounds {
         if (bounds.start >= bounds.end or input.tokens[bounds.start].kind != .identifier) return null;
         var after = bounds.start + 1;
         if (after < bounds.end and input.is(after, ":")) {
-            after += 1;
-            if (after >= bounds.end or input.tokens[after].kind != .identifier) return null;
-            after += 1;
+            after = typeEnd(input, after + 1, bounds.end) orelse return null;
         }
         if (after >= bounds.end or !input.is(after, "=") or after + 1 >= bounds.end) return null;
         return .{ .start = after + 1, .end = bounds.end };
+    }
+
+    /// End of a type annotation starting at `start`: a (possibly qualified)
+    /// type name with optional container arguments, such as `Node`,
+    /// `Base.Inner`, `Array[Node]` or `Dictionary[String, Node]`. Godot 3 has
+    /// no typed containers, so brackets are only read in Godot 4.
+    fn typeEnd(input: Input, start: usize, end: usize) ?usize {
+        if (start >= end or input.tokens[start].kind != .identifier) return null;
+        var after = start + 1;
+        while (after < end and input.is(after, ".")) : (after += 2) {
+            if (after + 1 >= end or input.tokens[after + 1].kind != .identifier) return null;
+        }
+        if (input.files.godot3 or after >= end or !input.is(after, "[")) return after;
+        after += 1;
+        after = typeEnd(input, after, end) orelse return null;
+        if (after < end and input.is(after, ",")) after = typeEnd(input, after + 1, end) orelse return null;
+        if (after >= end or !input.is(after, "]")) return null;
+        return after + 1;
     }
 
     const Outcome = enum { proven_true, proven_false };
@@ -1209,8 +1225,8 @@ const Walk = struct {
     }
 
     /// A factory header is `func name(<params>)` with an optional return
-    /// annotation. Parameters accept a single type name and trailing null
-    /// defaults. Other defaults stay unproven. A trailing rest parameter
+    /// annotation. Parameters accept a type annotation and trailing defaults.
+    /// Other defaults stay unproven. A trailing rest parameter
     /// (`...name`) is legal when the language supports it; the returned
     /// bounds mark it so callers can bind the remaining arguments.
     fn factoryParameters(self: *const Walk, start: usize) ?Parameters {
@@ -1231,8 +1247,12 @@ const Walk = struct {
         while (cursor < close) {
             const bounds = params.next(cursor) orelse return null;
             if (input.is(bounds.start, "...")) {
-                if (!input.files.rest_parameter or rest != null or bounds.end != bounds.start + 2) return null;
+                if (!input.files.rest_parameter or rest != null or bounds.start + 1 >= bounds.end) return null;
                 if (input.tokens[bounds.start + 1].kind != .identifier) return null;
+                // The rest parameter may be annotated but cannot have a
+                // default; anything after the annotation stays unproven.
+                if (bounds.start + 2 < bounds.end and
+                    (!input.is(bounds.start + 2, ":") or typeEnd(input, bounds.start + 3, bounds.end) != bounds.end)) return null;
                 rest = bounds.start;
                 cursor = bounds.end;
                 if (cursor < close) cursor += 1;
@@ -1242,9 +1262,7 @@ const Walk = struct {
             if (input.tokens[bounds.start].kind != .identifier) return null;
             var after = bounds.start + 1;
             if (after < bounds.end and input.is(after, ":")) {
-                after += 1;
-                if (after >= bounds.end or input.tokens[after].kind != .identifier) return null;
-                after += 1;
+                after = typeEnd(input, after + 1, bounds.end) orelse return null;
             }
             const has_default = after < bounds.end;
             if (has_default and (!input.is(after, "=") or after + 1 >= bounds.end)) return null;
