@@ -11,6 +11,8 @@ pub const Options = struct {
     tab_size: usize = 0,
     /// LSP `insertSpaces`: indent with spaces instead of one tab per level.
     insert_spaces: bool = false,
+    max_line_length: usize = 100,
+    continuation_indent_level: usize = 1,
 };
 
 const Token = struct { text: []const u8, kind: enum { identifier, number, string, symbol, comment } };
@@ -262,6 +264,120 @@ fn isConflictMarker(content: []const u8) bool {
     return std.mem.startsWith(u8, content, "<<<<<<<") or std.mem.startsWith(u8, content, "=======") or std.mem.startsWith(u8, content, ">>>>>>>");
 }
 
+fn lineWidth(line: []const u8, tab_size: usize) usize {
+    var width: usize = 0;
+    var cursor: usize = 0;
+    while (cursor < line.len) {
+        const byte = line[cursor];
+        if (byte == '\t') {
+            width += tab_size - width % tab_size;
+            cursor += 1;
+        } else {
+            const length = std.unicode.utf8ByteSequenceLength(byte) catch 1;
+            width += if (length == 4) @as(usize, 2) else 1;
+            cursor += @min(length, line.len - cursor);
+        }
+    }
+    return width;
+}
+
+fn tokenOffset(line: []const u8, token: Token) usize {
+    return @intFromPtr(token.text.ptr) - @intFromPtr(line.ptr);
+}
+
+fn wrapCall(allocator: Allocator, line: []const u8, options: Options, eol: []const u8) !?[]u8 {
+    if (options.tab_size == 0) return null;
+    const limit = std.math.clamp(options.max_line_length, 40, 240);
+    if (lineWidth(line, options.tab_size) <= limit) return null;
+    var state: LiteralState = .{};
+    var scanned = try lexLine(allocator, line, &state);
+    defer scanned.deinit(allocator);
+    const tokens = scanned.items;
+    if (state.quote != 0 or tokens.len == 0) return null;
+    const excluded = [_][]const u8{ "@", "if", "elif", "while", "for", "match", "signal", "enum", "class", "class_name", "extends" };
+    for (excluded) |keyword| if (is(tokens[0].text, keyword)) return null;
+    var stack: std.ArrayList(usize) = .empty;
+    defer stack.deinit(allocator);
+    const closers = try allocator.alloc(?usize, tokens.len);
+    defer allocator.free(closers);
+    @memset(closers, null);
+    for (tokens, 0..) |token, index| {
+        if (token.kind == .comment) return null;
+        if (token.kind != .symbol and token.kind != .identifier) continue;
+        if (is(token.text, "func") or is(token.text, ";") or is(token.text, "\\")) return null;
+        if (is(token.text, "(") or is(token.text, "[") or is(token.text, "{")) {
+            try stack.append(allocator, index);
+        } else if (is(token.text, ")") or is(token.text, "]") or is(token.text, "}")) {
+            const opening = stack.pop() orelse return null;
+            const expected: []const u8 = if (is(token.text, ")")) "(" else if (is(token.text, "]")) "[" else "{";
+            if (!is(tokens[opening].text, expected)) return null;
+            closers[opening] = index;
+        }
+    }
+    if (stack.items.len != 0) return null;
+    const leading = line[0 .. line.len - std.mem.trimStart(u8, line, " \t").len];
+    var continuation: std.ArrayList(u8) = .empty;
+    defer continuation.deinit(allocator);
+    try continuation.appendSlice(allocator, leading);
+    try appendIndent(&continuation, allocator, std.math.clamp(options.continuation_indent_level, 1, 4), options);
+    var arguments: std.ArrayList(struct { start: usize, end: usize }) = .empty;
+    defer arguments.deinit(allocator);
+    for (tokens, 0..) |token, open| {
+        if (token.kind != .symbol or !is(token.text, "(") or open == 0) continue;
+        const callee = tokens[open - 1];
+        const callable = (callee.kind == .identifier and (!isKeyword(callee.text) or isCallLikeKeyword(callee.text))) or
+            (callee.kind == .symbol and (is(callee.text, ")") or is(callee.text, "]")));
+        if (!callable) continue;
+        const close = closers[open] orelse continue;
+        arguments.clearRetainingCapacity();
+        var start = open + 1;
+        var cursor = start;
+        while (cursor < close) : (cursor += 1) {
+            if (closers[cursor]) |nested| {
+                cursor = nested;
+            } else if (tokens[cursor].kind == .symbol and is(tokens[cursor].text, ",")) {
+                try arguments.append(allocator, .{ .start = start, .end = cursor });
+                start = cursor + 1;
+            }
+        }
+        if (start < close) try arguments.append(allocator, .{ .start = start, .end = close });
+        if (arguments.items.len < 2) continue;
+        const prefix = line[0 .. tokenOffset(line, token) + 1];
+        const suffix = line[tokenOffset(line, tokens[close])..];
+        if (lineWidth(prefix, options.tab_size) > limit or lineWidth(leading, options.tab_size) + lineWidth(suffix, options.tab_size) > limit) continue;
+        var output: std.ArrayList(u8) = .empty;
+        errdefer output.deinit(allocator);
+        try output.appendSlice(allocator, prefix);
+        try output.appendSlice(allocator, eol);
+        var valid = true;
+        for (arguments.items) |argument| {
+            if (argument.start == argument.end) {
+                valid = false;
+                break;
+            }
+            const first = tokenOffset(line, tokens[argument.start]);
+            const last = tokenOffset(line, tokens[argument.end - 1]) + tokens[argument.end - 1].text.len;
+            const comma = argument.end < close;
+            const line_start = output.items.len;
+            try output.appendSlice(allocator, continuation.items);
+            try output.appendSlice(allocator, line[first..last]);
+            if (comma) try output.append(allocator, ',');
+            if (lineWidth(output.items[line_start..], options.tab_size) > limit) {
+                valid = false;
+                break;
+            }
+            try output.appendSlice(allocator, eol);
+        }
+        if (valid) {
+            try output.appendSlice(allocator, leading);
+            try output.appendSlice(allocator, suffix);
+            return try output.toOwnedSlice(allocator);
+        }
+        output.deinit(allocator);
+    }
+    return null;
+}
+
 pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -311,7 +427,12 @@ pub fn format(allocator: Allocator, source: []const u8, options: Options) ![]u8 
         const level = indents.items.len - 1;
         const formatted = if (verbatim or marker) try allocator.dupe(u8, line) else try formatLine(allocator, line, tokens.items, line_options, level);
         defer allocator.free(formatted);
-        try output.appendSlice(allocator, formatted);
+        const wrapped = if (!verbatim and !marker and state.quote == 0)
+            try wrapCall(allocator, formatted, line_options, if (eol.len > 0) eol else if (std.mem.indexOf(u8, source, "\r\n") != null) "\r\n" else "\n")
+        else
+            null;
+        defer if (wrapped) |value| allocator.free(value);
+        try output.appendSlice(allocator, wrapped orelse formatted);
         try output.appendSlice(allocator, eol);
         last_content_end = output.items.len;
         emitted = true;
@@ -340,6 +461,59 @@ test "spacing formatter normalizes operators while preserving literals and comme
     const actual = try format(std.testing.allocator, source, .{});
     defer std.testing.allocator.free(actual);
     try std.testing.expectEqualStrings("var x = 1 + 2  # keep  text\nfunc f():\n\tprint(\"a+b\")\n", actual);
+}
+
+test "call wrapping honors width continuation indentation and idempotence" {
+    const source = "func f():\n\tvar result = combine(first_argument, second_argument)\n";
+    const options: Options = .{ .tab_size = 2, .insert_spaces = true, .max_line_length = 40, .continuation_indent_level = 2 };
+    const actual = try format(std.testing.allocator, source, options);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("func f():\n  var result = combine(\n      first_argument,\n      second_argument\n  )\n", actual);
+    const repeated = try format(std.testing.allocator, actual, options);
+    defer std.testing.allocator.free(repeated);
+    try std.testing.expectEqualStrings(actual, repeated);
+    const wider = try format(std.testing.allocator, source, .{ .tab_size = 4, .max_line_length = 240 });
+    defer std.testing.allocator.free(wider);
+    try std.testing.expectEqualStrings(source, wider);
+}
+
+test "call wrapping preserves nested arguments trailing commas suffixes and CRLF" {
+    const source = "\tvar result = combine(nested(1, 2), [3, 4], {\"x\": 5},).value";
+    const options: Options = .{ .tab_size = 4, .max_line_length = 40 };
+    const actual = try format(std.testing.allocator, "func f():\r\n" ++ source, options);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("func f():\r\n\tvar result = combine(\r\n\t\tnested(1, 2),\r\n\t\t[3, 4],\r\n\t\t{ \"x\": 5 },\r\n\t).value", actual);
+    const repeated = try format(std.testing.allocator, actual, options);
+    defer std.testing.allocator.free(repeated);
+    try std.testing.expectEqualStrings(actual, repeated);
+}
+
+test "call wrapping measures UTF16 columns and tab stops" {
+    try std.testing.expectEqual(@as(usize, 6), lineWidth("a\t😀", 4));
+    try std.testing.expectEqual(@as(usize, 2), lineWidth("你好", 4));
+    const source = "combine(\"😀😀😀😀😀😀😀😀😀😀\", second_argument)";
+    const actual = try format(std.testing.allocator, source, .{ .tab_size = 4, .max_line_length = 40 });
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings("combine(\n\t\"😀😀😀😀😀😀😀😀😀😀\",\n\tsecond_argument\n)", actual);
+}
+
+test "call wrapping leaves unsafe and unsplittable forms on one line" {
+    const sources = [_][]const u8{
+        "combine(first_argument, second_argument)  # keep this comment",
+        "combine(a_very_long_argument_that_cannot_fit_on_a_line, second_argument)",
+        "combine(first_argument, second_argument); next()",
+        "combine(first_argument, second_argument, \\",
+        "if true: combine(first_argument, second_argument)",
+        "func combine(first_argument, second_argument):",
+        "combine(first_argument, , second_argument)",
+        "combine([first_argument, second_argument), third_argument)",
+        "combine(single_argument_that_cannot_fit_on_a_line)",
+    };
+    for (sources) |source| {
+        const actual = try format(std.testing.allocator, source, .{ .tab_size = 4, .max_line_length = 40 });
+        defer std.testing.allocator.free(actual);
+        try std.testing.expect(std.mem.indexOfScalar(u8, actual, '\n') == null);
+    }
 }
 
 test "spacing formatter limits blank lines and trims final blank lines on request" {

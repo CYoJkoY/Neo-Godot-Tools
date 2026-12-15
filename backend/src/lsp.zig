@@ -346,7 +346,19 @@ fn formattingOptions(params: std.json.ObjectMap) Error!formatter.Options {
         .trim_trailing_whitespace = try optionalBoolean(options, "trimTrailingWhitespace"),
         .tab_size = @intCast(tab_size),
         .insert_spaces = insert_spaces,
+        .max_line_length = try formattingInteger(options, "maxLineLength", 100, 40, 240),
+        .continuation_indent_level = try formattingInteger(options, "continuationIndentLevel", 1, 1, 4),
     };
+}
+
+fn formattingInteger(options: std.json.ObjectMap, name: []const u8, fallback: usize, minimum: usize, maximum: usize) Error!usize {
+    const value = options.get(name) orelse return fallback;
+    const integer = switch (value) {
+        .integer => |number| number,
+        .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return error.InvalidParams,
+        else => return error.InvalidParams,
+    };
+    return @intCast(std.math.clamp(integer, @as(i64, @intCast(minimum)), @as(i64, @intCast(maximum))));
 }
 
 fn utf8(arena: Allocator, text: []const u16) Allocator.Error![]const u8 {
@@ -1385,6 +1397,9 @@ test "formatting options validate mandatory fields and optional newline policies
         "{\"options\":{\"tabSize\":1.5,\"insertSpaces\":true}}",
         "{\"options\":{\"tabSize\":4,\"insertSpaces\":1}}",
         "{\"options\":{\"tabSize\":4,\"insertSpaces\":true,\"insertFinalNewline\":null}}",
+        "{\"options\":{\"tabSize\":4,\"insertSpaces\":true,\"maxLineLength\":null}}",
+        "{\"options\":{\"tabSize\":4,\"insertSpaces\":true,\"maxLineLength\":40.5}}",
+        "{\"options\":{\"tabSize\":4,\"insertSpaces\":true,\"continuationIndentLevel\":true}}",
     };
     for (invalid) |source| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, source, .{});
@@ -1396,6 +1411,13 @@ test "formatting options validate mandatory fields and optional newline policies
     const options = try formattingOptions(parsed.value.object);
     try std.testing.expect(options.insert_final_newline);
     try std.testing.expect(options.trim_final_newlines);
+    try std.testing.expectEqual(@as(usize, 100), options.max_line_length);
+    try std.testing.expectEqual(@as(usize, 1), options.continuation_indent_level);
+    const custom = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"options\":{\"tabSize\":4,\"insertSpaces\":true,\"maxLineLength\":-1,\"continuationIndentLevel\":99}}", .{});
+    defer custom.deinit();
+    const clamped = try formattingOptions(custom.value.object);
+    try std.testing.expectEqual(@as(usize, 40), clamped.max_line_length);
+    try std.testing.expectEqual(@as(usize, 4), clamped.continuation_indent_level);
 }
 
 test "formatting request reindents with the client tab size and insert spaces" {

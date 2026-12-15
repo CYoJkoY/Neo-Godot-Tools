@@ -837,6 +837,22 @@ for (const version of ["3.6.2", "4.5.1"]) {
 					options: { tabSize: 0, insertSpaces: false },
 				});
 				assert.equal((invalid.error as { readonly code: number }).code, -32602);
+				client.notify("textDocument/didChange", {
+					textDocument: { ...textDocument, version: 3 },
+					contentChanges: [{ text: "func f():\r\n\tvar result = combine(first_argument, second_argument)" }],
+				});
+				const wrapping = {
+					textDocument,
+					options: { tabSize: 2, insertSpaces: true, maxLineLength: 40, continuationIndentLevel: 2 },
+				};
+				const wrapped = await client.request<readonly { readonly newText: string }[]>("textDocument/formatting", wrapping);
+				assert.equal(wrapped.error, undefined);
+				assert.equal(wrapped.result[0].newText, "func f():\r\n  var result = combine(\r\n      first_argument,\r\n      second_argument\r\n  )");
+				client.notify("textDocument/didChange", {
+					textDocument: { ...textDocument, version: 4 },
+					contentChanges: [{ text: wrapped.result[0].newText }],
+				});
+				assert.deepEqual((await client.request("textDocument/formatting", wrapping)).result, []);
 				await client.request("shutdown");
 				client.notify("exit");
 				assert.equal(await client.exited, 0);
