@@ -1513,10 +1513,12 @@ internal mode>])` attach the same way, including through a literal parent such a
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
 element of an array literal per placeholder), `%%` is a literal percent, and `+` binds looser than `%`
 (`"Panel/" + "%s" % NAME`). Supported directives are `%s` (string or integer in decimal), `%d`, `%o`,
-`%x`, `%X`, `%c` and `%f` (float only at an exactly representable precision), plus `%u` on Godot 4;
+`%x`, `%X`, `%c` (string, integer, or finite float truncated to a valid character code) and `%f`
+(float only at an exactly representable precision), plus `%u` on Godot 4;
 numeric arguments may be signed or unsigned integer literals, float literals, or visible, unchanged
 constants initialized by one integer literal accepted by the selected generation. Flags, width and
-precision follow the engine's `String::sprintf`; `%v`, a `*` width/precision, other directives,
+precision follow the engine's `String::sprintf`; `%c` truncates finite float arguments toward zero
+before applying Godot 3's byte or Godot 4's Unicode scalar range. `%v`, a `*` width/precision, other directives,
 argument count mismatches and unprovable arguments keep the path unproven instead of guessing. A class constant, or a
 function-local constant declared before the use whose enclosing suite is still open, is followed when
 it is in the same file and is never reassigned. A typed constant and Godot 4's `:=` inferred constant

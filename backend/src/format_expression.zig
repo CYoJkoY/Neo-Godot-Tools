@@ -265,7 +265,15 @@ fn formattedCharacter(allocator: std.mem.Allocator, argument: Argument, spec: Sp
             }
             break :blk value;
         },
-        .float => return null,
+        .float => |value| blk: {
+            if (!std.math.isFinite(value)) return null;
+            const truncated = @trunc(value);
+            const maximum: f64 = if (godot3) 255 else 0x10ffff;
+            if (truncated < 0 or truncated > maximum) return null;
+            const code: u21 = @intFromFloat(truncated);
+            if (!godot3 and code >= 0xd800 and code <= 0xdfff) return null;
+            break :blk encodeCodePoint(code, &buffer);
+        },
     };
     return padOwned(allocator, text, spec.min_chars, ' ', spec.left_justified);
 }
@@ -527,6 +535,15 @@ test "format expressions model %c and the unsigned flag per generation" {
     const literal = std.unicode.utf8ToUtf16LeStringLiteral;
     try expectFormat(false, "A", literal("%c"), &.{.{ .integer = 65 }});
     try expectFormat(true, "A", literal("%c"), &.{.{ .integer = 65 }});
+    // The engine truncates numeric Variants before validating the character
+    // value; the resulting value still follows each generation's range.
+    try expectFormat(false, "A", literal("%c"), &.{.{ .float = 65.9 }});
+    try expectFormat(true, "A", literal("%c"), &.{.{ .float = 65.9 }});
+    try expectFormat(false, "\u{00ff}", literal("%c"), &.{.{ .float = 255.9 }});
+    try expectFormat(false, "\u{00}", literal("%c"), &.{.{ .float = -0.5 }});
+    try expectUnproven(true, literal("%c"), &.{.{ .float = 256 }});
+    try expectUnproven(false, literal("%c"), &.{.{ .float = 0xd800 }});
+    try expectUnproven(false, literal("%c"), &.{.{ .float = std.math.nan(f64) }});
     try expectFormat(false, "x", literal("%c"), &.{.{ .string = literal("x") }});
     // Godot 3 only accepts an unsigned byte; Godot 4 accepts any Unicode
     // scalar value.
