@@ -2642,6 +2642,9 @@ const Walk = struct {
         if (close != end - 1) return false;
         const method = (try self.quotedPath(input.text(call + 2))) orelse return false;
         defer self.allocator.free(method);
+        if (std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("remove_child"))) {
+            return self.detachArguments(close, call, parent, first, depth, call + 4);
+        }
         if (!std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("add_child"))) return false;
         return self.deferredArguments(call, close, call + 4, parent, first, depth);
     }
@@ -2729,11 +2732,16 @@ const Walk = struct {
     /// descendants is cleared. A `$Path` receiver must name the current parent.
     fn detach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
-        const result = self.result;
         if (!input.is(call + 1, "(")) return false;
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
-        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        return self.detachArguments(close, call, parent, first, depth, call + 2);
+    }
+
+    fn detachArguments(self: *Walk, close: usize, call: usize, parent: []const u16, first: usize, depth: usize, args_start: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
+        const args = Segments{ .input = input, .begin = args_start, .end = close };
         if ((args.count() orelse return false) != 1) return false;
         const argument = args.get(0) orelse return false;
         const binding = input.localOnly(result, first, depth, argument.start) orelse {
