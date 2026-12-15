@@ -1061,8 +1061,10 @@ editor `enable_smart_resolve` setting or append unrelated member suggestions.
 
 Insertion text follows the two generations' editor behavior. A signal item completed after a `(`
 trigger becomes a quoted label in both generations; a method item is unquoted only in Godot 4 when a
-`'` or `"` trigger quoted it. The backend always uses double quotes and does not read the editor's
-single-quote preference. Both generations advertise `.`, `$`, `'` and `"` completion triggers, like
+`'` or `"` trigger quoted it. The signal label uses the project editor setting
+`text_editor/completion/use_single_quotes` from `project.godot` (`false` by default, so double
+quotes), and like Godot's `String::quote` it only wraps the label without escaping embedded quotes.
+Both generations advertise `.`, `$`, `'` and `"` completion triggers, like
 the official servers. A malformed `label` returns `-32602`; an item without usable `data` is returned
 unchanged.
 
@@ -2007,7 +2009,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 | Generation diagnostics | Legacy declaration keywords, `yield`, `@"..."` NodePath | Annotations, `await`, raw strings, `^"..."` NodePath, `static var` | High-confidence lexer rules: Godot 4 reports legacy modifiers, top-level `tool`, `yield` and `@"..."`; Godot 3 reports `@annotation`, `r"..."`, `await` and `static var`, with `godot3/*` and `godot4/*` codes. Not a full GDScript validator. |
 | References / prepare rename | Not bound by the official 3.6 server | Bound by the official 4.5 server | Implemented in both profiles using the native index |
 | Completion keywords / annotations | Plain keywords; no annotations | Plain and spaced keywords; `@annotation` names and argument values | Versioned editor lists from pinned commits. Godot 4 appends a space to spaced keywords and `(` to annotations with arguments; annotation arguments complete static slots, warning names, property hints/usage flags and Node-descendant script types through a quote-safe `textEdit`. Editor-theme icon arguments and a full annotation signature model are not implemented. Member completion keeps the receiver path. |
-| Completion item resolve | Registered; quoted signal labels on a `(` trigger; no quote-trigger unquoting | Registered; quoted signal labels on a `(` trigger; unquotes a method label when a quote trigger already quoted it | Both resolve revision-checked object origins and Godot's native/script/inner-class string symbol IDs from current indexed content. Client fields are preserved and signal labels are quoted. The editor's smart-resolve suggestion toggle and single-quote preference (always double quotes here) remain unsupported. |
+| Completion item resolve | Registered; quoted signal labels on a `(` trigger; no quote-trigger unquoting | Registered; quoted signal labels on a `(` trigger; unquotes a method label when a quote trigger already quoted it | Both resolve revision-checked object origins and Godot's native/script/inner-class string symbol IDs from current indexed content. Client fields are preserved and signal labels are quoted with the project's `text_editor/completion/use_single_quotes` preference. The editor's smart-resolve suggestion toggle remains unsupported. |
 | Script method results | Godot 3.6 parser validates return coverage; editor completion also uses expression/native metadata | Godot 4.5 analyzer resolves expressions and control flow with a richer semantic model | Explicit annotations take priority; bounded return-flow analysis requires all supported paths to return the same resolved value. Nested-class `self`, implicit native context and receiver inference use the innermost class base in both profiles. Mixed, unresolved, implicit fallthrough and unsupported suites remain unknown; typed missing-return diagnostics follow each generation's message. |
 | Script paths | Resource paths and relative strings | Resource paths, simplified relative strings and `uid://` | Project-contained, literal paths to indexed scripts; Godot 4 resolves registered `uid://` references (scene headers, `ext_resource` UIDs, `.gd.uid` sidecars) with text-path fallback, while Godot 3 ignores UIDs |
 | Native symbols | Custom `textDocument/nativeSymbol` | Same custom method | Catalog metadata in the official detail/children shape, plus enum anchors; no running editor side effects |

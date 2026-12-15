@@ -22,6 +22,10 @@ pub const Config = struct {
     /// readable-name suffix. Both engines register `0` (none) as the default,
     /// so an unset project keeps the plain `Name2` suffix.
     name_num_separator: []const u16 = &.{},
+    /// `text_editor/completion/use_single_quotes` from the `[editor]` section.
+    /// Both engines use it to quote signal labels completed after a `(`
+    /// trigger; the registered default is `false`, which keeps double quotes.
+    use_single_quotes: bool = false,
 
     pub fn init(allocator: Allocator) Config {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -43,6 +47,7 @@ pub const Config = struct {
         var line_number: usize = 0;
         var in_autoload = false;
         var in_naming = false;
+        var in_editor = false;
         while (lines.next()) |line| {
             defer offset += line.len + 1;
             defer line_number += 1;
@@ -57,7 +62,11 @@ pub const Config = struct {
                 in_autoload = std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("autoload")) and (tail.len == 0 or tail[0] == ';');
                 in_naming = std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("editor")) or
                     std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("node"));
+                in_editor = std.mem.eql(u16, content[1..closing], std.unicode.utf8ToUtf16LeStringLiteral("editor")) and (tail.len == 0 or tail[0] == ';');
                 continue;
+            }
+            if (in_editor) {
+                if (try singleQuotes(arena, content)) |enabled| result.use_single_quotes = enabled;
             }
             if (in_naming) {
                 if (try nameSeparator(arena, content)) |separator| result.name_num_separator = separator;
@@ -151,6 +160,25 @@ fn nameSeparator(arena: Allocator, content: []const u16) Allocator.Error!?[]cons
     };
 }
 
+/// Reads `text_editor/completion/use_single_quotes` from an `[editor]` line.
+/// Godot stores the editor setting as a boolean, so only `true`/`false` (and
+/// the numeric forms the variant serializer can produce) are accepted; any
+/// other value keeps the registered `false` default.
+fn singleQuotes(arena: Allocator, content: []const u16) Allocator.Error!?bool {
+    const equals = std.mem.indexOfScalar(u16, content, '=') orelse return null;
+    const key = std.mem.trimEnd(u16, content[0..equals], &.{ ' ', '\t' });
+    if (!std.mem.eql(u16, key, std.unicode.utf8ToUtf16LeStringLiteral("text_editor/completion/use_single_quotes"))) return null;
+    const value = std.mem.trim(u16, content[equals + 1 ..], &.{ ' ', '\t', '\r' });
+    const text = std.unicode.utf16LeToUtf8Alloc(arena, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (std.mem.eql(u8, text, "true")) return true;
+    if (std.mem.eql(u8, text, "false")) return false;
+    const number = std.fmt.parseInt(i64, text, 10) catch return null;
+    return number != 0;
+}
+
 test "project config reads the node name numeric separator" {
     inline for (.{
         .{ "[editor]\nnaming/node_name_num_separator=0\n", @as([]const u8, "") },
@@ -168,6 +196,22 @@ test "project config reads the node name numeric separator" {
         const expected = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case[1]);
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualSlices(u16, expected, config.name_num_separator);
+    }
+}
+
+test "project config reads the editor single-quote completion preference" {
+    inline for (.{
+        .{ "", false },
+        .{ "[editor]\ntext_editor/completion/use_single_quotes=true\n", true },
+        .{ "[editor]\ntext_editor/completion/use_single_quotes=false\n", false },
+        .{ "[editor]\ntext_editor/completion/use_single_quotes=1\n", true },
+        .{ "[editor]\ntext_editor/completion/use_single_quotes=maybe\n", false },
+        // The key only applies inside the `[editor]` section.
+        .{ "[node]\ntext_editor/completion/use_single_quotes=true\n", false },
+    }) |case| {
+        var config = try Config.create(std.testing.allocator, case[0], .godot4);
+        defer config.deinit();
+        try std.testing.expectEqual(case[1], config.use_single_quotes);
     }
 }
 

@@ -77,6 +77,10 @@ pub const Context = struct {
     workspace: ?*workspace_index.Store = null,
     api: engine_api.Api,
     godot3: bool = false,
+    /// `text_editor/completion/use_single_quotes` from the project's editor
+    /// settings. Both generations use it to quote signal labels completed
+    /// after a `(` trigger.
+    use_single_quotes: bool = false,
 
     fn document(self: Context, uri: []const u8) ?*const documents.Document {
         if (self.store) |store| if (store.documents.getPtr(uri)) |active| return active;
@@ -231,7 +235,8 @@ pub const Context = struct {
             else => return null,
         };
         if (item_kind == 23 and std.mem.eql(u8, trigger.triggerCharacter, "(")) {
-            return try std.json.Stringify.valueAlloc(self.allocator, text(item, "label").?, .{});
+            const quote: u8 = if (self.use_single_quotes) '\'' else '"';
+            return try self.allocator.print("{c}{s}{c}", .{ quote, text(item, "label").?, quote });
         }
         if (self.godot3 or item_kind != 2) return null;
         if (!std.mem.eql(u8, trigger.triggerCharacter, "\"") and !std.mem.eql(u8, trigger.triggerCharacter, "'")) return null;
@@ -336,6 +341,30 @@ test "signal completion without a parenthesis trigger keeps the client insertion
     defer resolved.deinit();
     try std.testing.expectEqualStrings("ready", resolved.value.object.get("insertText").?.string);
     try std.testing.expect(resolved.value.object.get("documentation") == null);
+}
+
+test "signal label quoting follows the editor single-quote preference without escaping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const cases = [_]struct { label: []const u8, single: bool, expected: []const u8 }{
+        .{ .label = "ready", .single = false, .expected = "\"ready\"" },
+        .{ .label = "ready", .single = true, .expected = "'ready'" },
+        // Godot's `String::quote` only wraps the label; an embedded quote stays as is.
+        .{ .label = "it's", .single = true, .expected = "'it's'" },
+        .{ .label = "say \"hi\"", .single = false, .expected = "\"say \"hi\"\"" },
+    };
+    for (cases) |case| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        const item = try std.fmt.allocPrint(allocator,
+            \\{{"label":{s},"kind":23,"data":{{"context":{{"triggerKind":2,"triggerCharacter":"("}}}}}}
+        , .{try std.json.Stringify.valueAlloc(allocator, case.label, .{})});
+        defer allocator.free(item);
+        const resolved = try resolveTestItem(item, .{ .allocator = allocator, .api = test_api, .use_single_quotes = case.single }, &output);
+        defer resolved.deinit();
+        try std.testing.expectEqualStrings(case.expected, resolved.value.object.get("insertText").?.string);
+    }
 }
 
 test "method quote trigger strips enclosing quotes only for Godot 4" {
