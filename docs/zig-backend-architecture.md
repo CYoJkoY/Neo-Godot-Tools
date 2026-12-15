@@ -1739,10 +1739,11 @@ Zig index follows those results for annotation- and catalog-derived elements. Sc
 also resolve in workspace queries that do not load the native API catalog, so definitions, references
 and rename share the same result. Godot 3 keeps the catalog's declared return types.
 Typed dictionaries are a Godot 4.4+ feature; the 4.x catalog/profile here targets 4.5.1, not every
-earlier 4.x minor release. Container arguments are parsed recursively, so nested annotations such as
+earlier 4.x minor release. Container arguments are annotations themselves, so nested annotations such as
 `Array[Array[Node]]`, `Dictionary[String, Array[Control]]` and
-`Array[Dictionary[String, Array[Control]]]` keep every level's key and element owner; annotation
-nesting stops after 32 levels. Complex element type expressions, untyped containers without a
+`Array[Dictionary[String, Array[Control]]]` keep every level's key and element owner. They are read
+with an explicit frame stack that grows with the source, so there is no fixed nesting cap and no
+native recursion to exhaust. Complex element type expressions, untyped containers without a
 supported literal origin, unknown elements and `Variant` elements do not produce an element owner. A
 subscript on a scalar script receiver has no element owner. Declared element types propagate
 independently of index expressions, dictionary keys or container literal contents. Outside the
