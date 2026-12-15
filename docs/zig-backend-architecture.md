@@ -1344,6 +1344,12 @@ direct `get_node` call, a call with no atom starts at the querying script's own 
 that names a script member overriding `get_node` (or a local shadowing it) stays unproven. The
 completion candidate list is filtered against every attachment with each attachment's graph built
 once.
+For a dynamic `get_children()[-1]` expression, the index also infers a script/native type when the
+merged scene graph proves exactly one direct child and the analysis contains no internal children.
+Multiple possible children, an internal child, an unknown attachment, a shadowed `get_children`, or a
+different index stays at the catalog's general `Node` element type. This does not infer child order:
+the unique-child proof makes ordering irrelevant. Godot 4's `Node[]` result carries the element type;
+Godot 3's `get_children()` returns an untyped `Array`, so the subscript there stays unresolved.
 The result supplies the node's native type and indexed external script members to completion, hover,
 signature help and cross-file definition, reference and rename queries. Local or script declarations with
 the same name as a lookup method suppress the special inference. Node paths and resource literals of any

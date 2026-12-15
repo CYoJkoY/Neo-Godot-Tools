@@ -2469,11 +2469,10 @@ pub const Store = struct {
             if (have_value) {
                 while (suffixes.items.len > floor) {
                     const suffix = suffixes.pop().?;
-                    const base = value orelse continue;
                     value = switch (tree.nodes.items[suffix].value) {
-                        .member => |access| try self.memberValue(base, text(file, access.name), false, api, steps + 1),
-                        .subscript => |access| try self.subscriptValue(file, tree, access.index, base, api, steps),
-                        .call => try self.calledMemberValue(file, tree, suffix, base, api, steps),
+                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), false, api, steps + 1) else null,
+                        .subscript => |access| (try self.dynamicChildrenSubscript(file, tree, suffix, access.index, api)) orelse if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
+                        .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps) else null,
                         else => unreachable,
                     };
                 }
@@ -2601,6 +2600,78 @@ pub const Store = struct {
         conditional_true: struct { operation: receiver_expression.Conditional, floor: usize },
         conditional_false: struct { operation: receiver_expression.Conditional, when_true: ?Value, floor: usize },
     };
+
+    fn dynamicChildrenSubscript(self: *Store, file: *const File, tree: *const receiver_expression.Tree, subscript_index: usize, index: usize, api: ?engine_api.Api) Allocator.Error!?Value {
+        // Godot 3's get_children() returns an untyped Array, so its element has
+        // no static type; only Godot 4's Node[] result carries one.
+        if (self.godot3) return null;
+        const subscript = tree.nodes.items[subscript_index];
+        const access = subscript.value.subscript;
+        const array = tree.nodes.items[access.base];
+        if (array.value != .call) return null;
+        const call = array.value.call;
+        const callee = tree.nodes.items[call];
+        if (callee.value != .member and callee.value != .name) return null;
+        const name = if (callee.value == .member) callee.value.member.name else callee.value.name;
+        if (!is(file, name, "get_children")) return null;
+        if (callee.value == .member) {
+            const receiver = tree.nodes.items[callee.value.member.base];
+            if (receiver.value != .name or !is(file, receiver.value.name, "self")) return null;
+        }
+        // A script member named get_children shadows the engine method.
+        if (file.snapshot.declarations[name] != null or self.member(rootClass(file), text(file, name), 0) != null) return null;
+        // The tree stores token indexes, not source offsets: the callee ends
+        // right before its `(` and the call must have no arguments.
+        if (!is(file, callee.end, "(") or !is(file, callee.end + 1, ")")) return null;
+        const index_node = tree.nodes.items[index];
+        // Only `-1` selects the last element; `[0]` and other indexes need the
+        // child order this graph does not model.
+        if (index_node.value != .unary) return null;
+        const operation = index_node.value.unary;
+        if (!is(file, operation.operator, "-")) return null;
+        const operand = tree.nodes.items[operation.operand];
+        if (operand.value != .literal or operand.end != operand.start + 1 or !is(file, operand.start, "1")) return null;
+        const origins = self.scene_origins.get(file.uri) orelse return null;
+        // `subscript.start` is a token index; symbol ranges use source offsets.
+        const subscript_offset = file.snapshot.tokens[subscript.start].start;
+        if (origins.items.len == 0 or !std.meta.eql(enclosingClass(file, subscript_offset), rootClass(file))) return null;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const allocator = scratch.allocator();
+        // Analyze the statements before the one holding the subscript: the
+        // subscript statement itself is not a modeled attachment statement
+        // and would otherwise mark the walk incomplete.
+        const subscript_token = tree.nodes.items[subscript_index].start;
+        var statement_token = subscript_token;
+        while (statement_token > 0 and file.snapshot.tokens[statement_token - 1].kind != .newline) statement_token -= 1;
+        const analysis = try self.analyzeDynamicScene(allocator, file, file.snapshot.tokens[statement_token].start);
+        if (!analysis.complete or !analysis.touched) return null;
+        for (analysis.nodes.items) |node| if (node.internal) return null;
+        var common: ?Value = null;
+        for (origins.items) |origin| {
+            const base = (self.scene_graphs.get(origin.scene) orelse null) orelse return null;
+            const graph = (try self.dynamicSceneGraph(allocator, origin, base, analysis, api)) orelse return null;
+            var selected: ?SceneNode = null;
+            var nodes = graph.iterator();
+            while (nodes.next()) |entry| {
+                const node = entry.value_ptr.* orelse continue;
+                // The origin node is its own parent-less entry; it is not one
+                // of its own children.
+                if (std.mem.eql(u8, entry.key_ptr.*, origin.path)) continue;
+                if (!std.mem.eql(u8, sceneParent(entry.key_ptr.*), origin.path)) continue;
+                if (selected != null) return null;
+                selected = node;
+            }
+            const node = selected orelse return null;
+            const native = if (api) |catalog| if (node.native_type) |class_name| engine_api.findClass(catalog, class_name) else null else null;
+            const value: Value = .{ .script = if (self.sceneScript(node)) |script| rootClass(script) else null, .native = if (native) |class| class.name else null };
+            if (value.script == null and value.native == null) return null;
+            if (common) |previous| {
+                if (!std.meta.eql(previous.script, value.script) or !optionalTextEqual(previous.native, value.native)) return null;
+            } else common = value;
+        }
+        return common;
+    }
 
     fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (value.literal != null) {
@@ -5925,6 +5996,90 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
         const unknown = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
         const uncertain = try store.query(store.revision, root ++ "/caller.gd", unknown, true, true);
         try std.testing.expect(!uncertain.resolved);
+    }
+}
+
+test "last get_children subscript infers the sole proven dynamic child" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ false, true }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(1)\n");
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "extends Node\nfunc run():\n" ++
+                "\tvar made = preload(\"res://widget.gd\").new()\n" ++
+                "\tmade.name = \"Made\"\n" ++
+                "\tadd_child(made)\n" ++
+                "\tvar last_child = get_children()[-1]\n" ++
+                "\tlast_child.marker\n" ++
+                "func internal_child():\n" ++
+                "\tvar hidden = preload(\"res://widget.gd\").new()\n" ++
+                "\thidden.name = \"Hidden\"\n" ++
+                "\tadd_child(hidden, false, Node.INTERNAL_MODE_FRONT)\n" ++
+                "\tvar last_child = get_children()[-1]\n" ++
+                "\tlast_child.marker\n",
+        );
+        try store.put(2, root ++ "/caller.gd", source);
+        const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        // Godot 3 returns an untyped Array from get_children(), so the
+        // subscript keeps the catalog's general element type.
+        if (godot3) {
+            try std.testing.expect(!result.resolved);
+        } else {
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+        const hidden_marker = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const hidden = try store.query(store.revision, root ++ "/caller.gd", hidden_marker, true, true);
+        try std.testing.expect(!hidden.resolved);
+    }
+}
+
+test "get_children subscripts need the last index and a single ordinary proven child" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const widget = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar marker: int\n");
+    inline for (.{
+        // Two attached siblings: `[-1]` is ambiguous without an order.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar b = preload(\"WIDGET\").new()\n\tb.name = \"B\"\n\tadd_child(b)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
+        // A static scene child plus one attached sibling.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
+        // `[0]` is the first child, not the last.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first_child = get_children()[0]\n\tfirst_child.marker\n", false },
+        // A shadowing member makes `get_children()` a different function.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
+        // The sole attached child is provable.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", true },
+    }, 0..) |case, case_index| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", widget);
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(1)\n" ++
+            if (case_index == 1) "[node name=\"Static\" type=\"Node\" parent=\".\"]\n" else "");
+        const shadow = if (case_index == 3) "func get_children():\n\treturn []\n" else "";
+        const text = try std.fmt.allocPrint(allocator, "extends Node\n{s}func run():\n{s}", .{ shadow, case[0] });
+        defer allocator.free(text);
+        const replaced = try std.mem.replaceOwned(u8, allocator, text, "WIDGET", "res://widget.gd");
+        defer allocator.free(replaced);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, replaced);
+        defer allocator.free(source);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expectEqual(case[1], result.resolved);
+        if (case[1]) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
     }
 }
 
