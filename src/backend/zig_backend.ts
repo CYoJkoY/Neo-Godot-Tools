@@ -1287,15 +1287,23 @@ const decodeDeclarationLevel = (
 	return next.filter(isDefined).flat();
 };
 
+const decodeDeclarationLevels = (
+	frames: readonly DeclarationDecodeFrame[] | undefined,
+	reader: StringTableReader,
+): readonly DeclarationDecodeFrame[] | undefined => {
+	const pending = Array.from({ length: 1024 }).reduce(
+		(current: readonly DeclarationDecodeFrame[] | undefined) =>
+			current === undefined || current.length === 0 ? current : decodeDeclarationLevel(current, reader),
+		frames,
+	);
+	return pending === undefined || pending.length === 0 ? pending : decodeDeclarationLevels(pending, reader);
+};
+
 const decodeDeclarations = (value: unknown, reader: StringTableReader): GDScriptDeclaration[] | undefined => {
 	if (!Array.isArray(value)) return undefined;
 	const declarations: GDScriptDeclaration[] = [];
-	const initial: readonly DeclarationDecodeFrame[] = [{ encoded: value, decoded: declarations }];
-	const pending = Array.from({ length: 1025 }).reduce<readonly DeclarationDecodeFrame[] | undefined>(
-		(frames) => decodeDeclarationLevel(frames, reader),
-		initial,
-	);
-	return pending?.every((frame) => frame.encoded.length === 0) ? declarations : undefined;
+	const pending = decodeDeclarationLevels([{ encoded: value, decoded: declarations }], reader);
+	return pending === undefined ? undefined : declarations;
 };
 
 const decodeDiagnostics = (value: unknown, reader: StringTableReader): GDScriptDiagnostic[] | undefined =>

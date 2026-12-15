@@ -827,15 +827,7 @@ fn buildParseResult(allocator: Allocator, id: RequestId, params: std.json.Value,
         error.OutOfMemory => return error.OutOfMemory,
     };
 
-    const parsed = parser.parse(arena, decoded.units) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NestingTooDeep => return buildError(
-            allocator,
-            id,
-            .invalid_params,
-            "class nesting exceeds the parser limit",
-        ),
-    };
+    const parsed = try parser.parse(arena, decoded.units);
 
     var table = StringTable{ .allocator = arena };
     defer table.items.deinit(arena);
@@ -3101,8 +3093,8 @@ fn nestedClassParseBody(allocator: Allocator, id: usize, depth: usize) ![]u8 {
     );
 }
 
-test "parse serialises nested classes up to the parser limit" {
-    const depth = parser.max_class_nesting;
+test "parse serialises deeply nested classes" {
+    const depth = 1100;
     const request = try nestedClassParseBody(std.testing.allocator, 17, depth);
     defer std.testing.allocator.free(request);
     const result = try handleBody(std.testing.allocator, request);
@@ -3128,14 +3120,14 @@ test "parse serialises nested classes up to the parser limit" {
     try std.testing.expectEqualStrings("variable", declarations.items[0].object.get("kind").?.string);
 }
 
-test "parse rejects nesting past the parser limit and keeps serving" {
-    const request = try nestedClassParseBody(std.testing.allocator, 18, parser.max_class_nesting + 1);
+test "parse accepts nesting beyond the former fixed limit and keeps serving" {
+    const request = try nestedClassParseBody(std.testing.allocator, 18, 1101);
     defer std.testing.allocator.free(request);
     const result = try handleBody(std.testing.allocator, request);
     defer if (result.response) |body| std.testing.allocator.free(body);
     const body = result.response orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.indexOf(u8, body, "-32602") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "class nesting exceeds the parser limit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "-32602") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"kind\":\"script\"") != null);
 
     const follow_up_request = try nestedClassParseBody(std.testing.allocator, 19, 0);
     defer std.testing.allocator.free(follow_up_request);
