@@ -2260,33 +2260,55 @@ pub const Store = struct {
 
     const TypeAnnotation = struct { end: usize, key: ?usize = null, element: ?usize = null };
 
+    /// Container arguments are annotations themselves, so their grammar is
+    /// recursive (`Array[Dictionary[String, Node]]`). The cap only bounds
+    /// pathological source; each level is a handful of tokens.
+    const max_annotation_depth = 32;
+
     fn typeAnnotation(file: *const File, start: usize) ?TypeAnnotation {
+        return typeAnnotationDepth(file, start, 0);
+    }
+
+    fn typeAnnotationDepth(file: *const File, start: usize, depth: usize) ?TypeAnnotation {
+        if (depth >= max_annotation_depth) return null;
         const limit = file.snapshot.tokens.len;
         var end = typeNameEnd(file, start, limit) orelse return null;
         var key: ?usize = null;
         var element: ?usize = null;
         if (is(file, end, "[")) {
             if (end != start + 1 or (!is(file, start, "Array") and !is(file, start, "Dictionary"))) return null;
-            element = end + 1;
-            end = typeNameEnd(file, end + 1, limit) orelse return null;
+            const first = end + 1;
+            end = (typeAnnotationDepth(file, first, depth + 1) orelse return null).end;
             if (is(file, start, "Dictionary")) {
                 if (!is(file, end, ",")) return null;
-                key = element;
+                key = first;
                 element = end + 1;
-                end = typeNameEnd(file, end + 1, limit) orelse return null;
+                end = (typeAnnotationDepth(file, element.?, depth + 1) orelse return null).end;
+            } else {
+                element = first;
             }
             if (!is(file, end, "]")) return null;
             end += 1;
         }
         if (end >= file.snapshot.tokens.len) return null;
         const kind = file.snapshot.tokens[end].kind;
-        if (kind != .newline and kind != .eof and !is(file, end, "=") and !is(file, end, ":=") and !is(file, end, ":") and !is(file, end, ",") and !is(file, end, ")") and !is(file, end, ";")) return null;
+        // `]` closes a container argument, so an annotation read from an
+        // element position ends there; a top-level one still needs its own
+        // following token, which keeps `Array[Node].Invalid` invalid.
+        const closes_argument = depth > 0 and is(file, end, "]");
+        if (!closes_argument and kind != .newline and kind != .eof and !is(file, end, "=") and !is(file, end, ":=") and !is(file, end, ":") and !is(file, end, ",") and !is(file, end, ")") and !is(file, end, ";")) return null;
         return .{ .end = end, .key = key, .element = element };
     }
 
     fn annotationValue(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        return self.annotationValueMode(file, index, api, depth, false);
+    }
+
+    /// Element and key references are always read from inside a container
+    /// argument, where the closing `]` follows the annotation.
+    fn annotationValueMode(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize, nested: bool) Allocator.Error!?Value {
         if (depth >= self.resolutionDepth()) return null;
-        const annotation = typeAnnotation(file, index) orelse return null;
+        const annotation = (if (nested) typeAnnotationDepth(file, index, 1) else typeAnnotation(file, index)) orelse return null;
         if (annotation.element) |element| {
             const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
             if (godot3) return null;
@@ -2356,7 +2378,7 @@ pub const Store = struct {
 
     fn referenceValue(self: *Store, reference: TypeReference, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         return switch (reference) {
-            .annotation => |entry| try self.typeNameValue(self.fileFor(entry.file) orelse return null, entry.index, api, depth),
+            .annotation => |entry| try self.annotationValueMode(self.fileFor(entry.file) orelse return null, entry.index, api, depth, true),
             .catalog => |name| catalogValue(name, api orelse return null),
         };
     }
@@ -3844,6 +3866,9 @@ test "typed containers retain element types across annotations native returns an
                 "\tvar dynamic: Array[Variant]\n\tdynamic[0].show()\n" ++
                 "\tvar untyped: Array\n\tuntyped[0].show()\n" ++
                 "\tvar nested: Array[Array[Node]]\n\tnested[0][0].get_tree()\n" ++
+                "\tvar rows: Dictionary[String, Array[Control]]\n\trows[\"row\"][0].show()\n" ++
+                "\tvar mixed: Array[Dictionary[String, Node]]\n\tmixed[0][\"key\"].get_tree()\n" ++
+                "\tvar deep: Array[Dictionary[String, Array[Control]]]\n\tdeep[0][\"row\"][0].show()\n" ++
                 "\tvar invalid: Dictionary[Node]\n\tinvalid[0].get_tree()\n" ++
                 "\tvar empty: Array[]\n\tempty[0].get_tree()\n" ++
                 "\tvar dotted: Array[Node].Invalid\n\tdotted[0].get_tree()\n" ++
@@ -3858,9 +3883,11 @@ test "typed containers retain element types across annotations native returns an
         inline for (.{ "nodes[0].get_tree", "get_children()[0].get_tree", "children[0].get_tree", "first.get_tree" }) |expression| {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Node", true);
         }
-        inline for (.{ "values[\"key\"].show", "parameter[0].show", "alias[\"key\"].show" }) |expression| {
+        inline for (.{ "values[\"key\"].show", "parameter[0].show", "alias[\"key\"].show", "rows[\"row\"][0].show", "deep[0][\"row\"][0].show" }) |expression| {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
         }
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("nested[0][0].get_tree"), catalog.value, if (godot3) null else "Node", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("mixed[0][\"key\"].get_tree"), catalog.value, if (godot3) null else "Node", true);
         inline for (.{ "values.title.show", "named_keys.title.show" }) |expression| {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, if (godot3) null else "Control", true);
         }
@@ -3872,7 +3899,7 @@ test "typed containers retain element types across annotations native returns an
         }
         try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("get_children().front().get_tree"), catalog.value, if (godot3) null else "Node", true);
         try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("primitive[0].length"), catalog.value, if (godot3) null else "Vector2", true);
-        inline for (.{ "unknown[0].show", "dynamic[0].show", "untyped[0].show", "nested[0][0].get_tree", "invalid[0].get_tree", "empty[0].get_tree", "dotted[0].get_tree", "func shadow(nodes):\n\tnodes[0].get_tree" }) |expression| {
+        inline for (.{ "unknown[0].show", "dynamic[0].show", "untyped[0].show", "invalid[0].get_tree", "empty[0].get_tree", "dotted[0].get_tree", "func shadow(nodes):\n\tnodes[0].get_tree" }) |expression| {
             errdefer std.debug.print("Unresolved container case: {s}, godot3={}\n", .{ expression, godot3 });
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
         }
