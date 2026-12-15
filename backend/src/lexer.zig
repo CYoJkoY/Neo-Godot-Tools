@@ -44,6 +44,7 @@ const two_character_operators = [_][]const u8{
     "->", ":=", "==", "!=", "<=", ">=", "&&", "||",
     "**", "+=", "-=", "*=", "/=", "%=", "<<", ">>",
 };
+const assignment_operators = [_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", "&=", "|=", "^=" };
 
 const punctuation = "()[]{}:;,.=+-*/%<>!&|?@^~";
 
@@ -65,6 +66,25 @@ fn matchesAscii(source_units: []const u16, ascii: []const u8) bool {
         if (unit != byte) return false;
     }
     return true;
+}
+
+fn isAssignmentOperator(value: []const u16) bool {
+    for (assignment_operators) |operator| {
+        if (matchesAscii(value, operator)) return true;
+    }
+    return false;
+}
+
+pub fn assignmentAt(source: []const u16, tokens: []const Token, index: usize) bool {
+    if (index >= tokens.len) return false;
+    const token = tokens[index];
+    const start = @min(token.start, source.len);
+    const end = @min(token.end, source.len);
+    if (isAssignmentOperator(source[start..end])) return true;
+    if (index + 1 >= tokens.len) return false;
+    const next = tokens[index + 1];
+    if (token.end != next.start or next.end > source.len) return false;
+    return isAssignmentOperator(source[start..next.end]);
 }
 
 fn isPunctuation(code: u16) bool {
@@ -369,6 +389,23 @@ test "numbers and three character operators" {
         .{ .kind = .eof, .start = 28, .end = 28, .line = 0, .character = 28, .indent = 0 },
     };
     try expectTokens(&source, &expected);
+}
+
+test "assignment operators are recognized across token boundaries" {
+    @setEvalBranchQuota(10000);
+    inline for (.{ "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", "&=", "|=", "^=" }) |operator| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("value " ++ operator ++ " other");
+        const tokens = try lex(std.testing.allocator, source);
+        defer std.testing.allocator.free(tokens);
+        try std.testing.expect(assignmentAt(source, tokens, 1));
+    }
+    inline for (.{ "==", "!=", "<=", ">=", "<", "<<", "**", "<< =", "& =", "** =" }) |operator| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("value " ++ operator ++ " other");
+        const tokens = try lex(std.testing.allocator, source);
+        defer std.testing.allocator.free(tokens);
+        try std.testing.expect(!assignmentAt(source, tokens, 1));
+    }
+    try std.testing.expect(!assignmentAt(&.{}, &.{}, 0));
 }
 
 test "escaped line breaks inside strings advance the token position" {

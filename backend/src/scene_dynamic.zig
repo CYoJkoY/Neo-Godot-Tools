@@ -606,8 +606,7 @@ const Walk = struct {
             if (!std.mem.eql(u16, input.text(assignment), name)) continue;
             if (assignment + 1 < tokens.len and input.is(assignment + 1, ".")) continue;
             if (assignment + 1 >= tokens.len) continue;
-            if (input.is(assignment + 1, "=") or input.is(assignment + 1, "+=") or input.is(assignment + 1, "-=") or
-                input.is(assignment + 1, "*=") or input.is(assignment + 1, "/=")) return true;
+            if (lexer.assignmentAt(input.source, tokens, assignment + 1)) return true;
         }
         return false;
     }
