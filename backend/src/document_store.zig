@@ -153,24 +153,25 @@ fn collect(allocator: Allocator, declarations: []const parser.Declaration, paren
     }
 }
 
-test "document symbols preserve parents at the parser depth limit" {
+test "document symbols preserve parents beyond the former parser depth limit" {
     var source: std.ArrayList(u16) = .empty;
     defer source.deinit(std.testing.allocator);
     const class_line = std.unicode.utf8ToUtf16LeStringLiteral("class A:\n");
-    for (0..parser.max_class_nesting) |level| {
+    const depth = 1100;
+    for (0..depth) |level| {
         try source.appendNTimes(std.testing.allocator, '\t', level);
         try source.appendSlice(std.testing.allocator, class_line);
     }
-    try source.appendNTimes(std.testing.allocator, '\t', parser.max_class_nesting);
+    try source.appendNTimes(std.testing.allocator, '\t', depth);
     try source.appendSlice(std.testing.allocator, std.unicode.utf8ToUtf16LeStringLiteral("var leaf = 1\n"));
     var document = try Document.create(std.testing.allocator, source.items, 1);
     defer document.arena.deinit();
-    try std.testing.expectEqual(parser.max_class_nesting + 1, document.symbols.len);
+    try std.testing.expectEqual(depth + 1, document.symbols.len);
     try std.testing.expectEqual(@as(?usize, null), document.symbols[0].parent);
     for (document.symbols[1..], 0..) |symbol, index| {
         try std.testing.expectEqual(@as(?usize, index), symbol.parent);
     }
-    try std.testing.expectEqualStrings("variable", document.symbols[parser.max_class_nesting].kind);
+    try std.testing.expectEqualStrings("variable", document.symbols[depth].kind);
 }
 
 pub const Store = struct {

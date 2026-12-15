@@ -197,12 +197,12 @@ test("matches parseGDScript for deeply nested classes", { skip: binarySkip }, as
 	assert.deepEqual(await backend.parse(source), parseGDScript(source));
 });
 
-test("rejects nesting past the parser limit and keeps serving", { skip: binarySkip }, async () => {
+test("accepts nesting beyond the former fixed limit and keeps serving", { skip: binarySkip }, async () => {
 	const adapter = createZigBackend();
 	try {
-		const nested = await adapter.parse(nestedClassSource(1024));
+		const nested = await adapter.parse(nestedClassSource(1101));
 		let declarations = nested.ast.declarations;
-		for (let level = 0; level < 1024; level += 1) {
+		for (let level = 0; level < 1101; level += 1) {
 			assert.equal(declarations.length, 1);
 			const declaration = declarations[0];
 			assert.equal(declaration.kind, "class");
@@ -210,7 +210,6 @@ test("rejects nesting past the parser limit and keeps serving", { skip: binarySk
 			declarations = declaration.declarations;
 		}
 		assert.equal(declarations[0].kind, "variable");
-		await assert.rejects(adapter.parse(nestedClassSource(1025)), /class nesting exceeds the parser limit/);
 		const source = "var after = 1\n";
 		assert.deepEqual(await adapter.parse(source), parseGDScript(source));
 	} finally {

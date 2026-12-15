@@ -11,9 +11,7 @@ const Allocator = std.mem.Allocator;
 
 const lexer = @import("lexer.zig");
 
-pub const ParserError = Allocator.Error || error{NestingTooDeep};
-
-pub const max_class_nesting: usize = 1024;
+pub const ParserError = Allocator.Error;
 
 pub const Position = struct {
     offset: usize,
@@ -446,7 +444,6 @@ const Parser = struct {
             }
             if (try self.parseDeclaration(token.indent)) |node| {
                 if (node.kind == .class) {
-                    if (frames.items.len >= max_class_nesting) return error.NestingTooDeep;
                     try frames.append(self.allocator, .{ .declaration = node, .indent = token.indent });
                 } else {
                     try frame.children.append(self.allocator, node);
@@ -1089,26 +1086,20 @@ fn nestedClassSource(arena: Allocator, depth: usize) ![]const u16 {
     return std.unicode.utf8ToUtf16LeAlloc(arena, source.items);
 }
 
-test "accepts nesting up to the script class depth limit" {
+test "parses deeply nested classes with allocator-backed frames" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const units = try nestedClassSource(arena.allocator(), max_class_nesting);
+    const depth = 1100;
+    const units = try nestedClassSource(arena.allocator(), depth);
     const result = try parse(arena.allocator(), units);
     try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
     var declarations = result.script.declarations;
-    for (0..max_class_nesting) |_| {
+    for (0..depth) |_| {
         try std.testing.expectEqual(@as(usize, 1), declarations.len);
         try std.testing.expectEqual(Kind.class, declarations[0].kind);
         declarations = declarations[0].declarations;
     }
     try std.testing.expectEqual(Kind.variable, declarations[0].kind);
-}
-
-test "rejects nesting past the script class depth limit" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const units = try nestedClassSource(arena.allocator(), max_class_nesting + 1);
-    try std.testing.expectError(error.NestingTooDeep, parse(arena.allocator(), units));
 }
 
 test "a script-sized chain beyond the old fixed limit parses" {
@@ -1127,16 +1118,17 @@ test "a script-sized chain beyond the old fixed limit parses" {
     try std.testing.expectEqual(depth, classes);
 }
 
-test "sibling classes do not consume the nesting depth budget" {
+test "many sibling classes do not interfere with nested declarations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var source: std.ArrayList(u16) = .empty;
-    for (0..max_class_nesting + 1) |_| {
+    const sibling_count = 1025;
+    for (0..sibling_count) |_| {
         try source.appendSlice(arena.allocator(), std.unicode.utf8ToUtf16LeStringLiteral("class Outer:\n\tclass Inner:\n\t\tvar value = 1\n"));
     }
     const result = try parse(arena.allocator(), source.items);
     try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
-    try std.testing.expectEqual(max_class_nesting + 1, result.script.declarations.len);
+    try std.testing.expectEqual(sibling_count, result.script.declarations.len);
     for (result.script.declarations) |declaration| {
         try std.testing.expectEqual(Kind.class, declaration.declarations[0].kind);
         try std.testing.expectEqual(Kind.variable, declaration.declarations[0].declarations[0].kind);

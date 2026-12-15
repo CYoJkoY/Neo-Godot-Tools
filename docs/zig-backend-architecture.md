@@ -348,24 +348,18 @@ The adapter rebuilds the JavaScript object with the same key set, including keys
 `undefined`, which keeps `assert.deepEqual` against `parseGDScript` exact. A response with a missing
 field, an out-of-range string index, or an unrecognised kind rejects with
 `Zig backend returned a malformed parse result.`; it never throws out of the promise chain.
-Class children are decoded breadth-first with a bounded 1025-pass frontier (the 1024 class levels
-plus their leaf declarations), avoiding recursive JavaScript calls. Empty frontiers reuse their
-array for the remaining passes; nonempty children beyond the accepted depth reject the payload.
-
-Inner classes are limited to 1024 levels. Parsing, document symbol collection and AST encoding use
-growable heap stacks, so accepted depth does not depend on the main thread's native stack size or
-`std.json.Stringify`'s fixed nesting stack. The depth ceiling still bounds the AST presented to
-downstream consumers. `parse` returns JSON-RPC `-32602` with
-the detail `class nesting exceeds the parser limit` for deeper input, leaves the process alive, and
-the caller can retry the same source through `parseGDScript`, which does not enforce this limit but
-reaches its own `RangeError` on the main thread at roughly 4000 levels on the development machine.
-That threshold moves with the remaining call stack, so neither path accepts an unbounded chain.
+Class children are decoded breadth-first with a growable frontier, avoiding recursive JavaScript
+calls. Parsing, document symbol collection, AST encoding and response decoding use allocator-backed
+or heap-backed iterative walks, so class depth is bounded by available memory and the LSP frame
+limit rather than a fixed nesting count or the main thread's native stack. The TypeScript reference
+parser remains the fallback for other providers and may still reach its own runtime recursion limit
+on deeply nested input; the opt-in Zig parse path does not call it.
 
 The AST encoder uses fresh `std.json.Stringify` instances for individual declarations and ranges,
 and writes the declaration arrays through `beginWriteRaw`. This preserves string-table order and
-wire fields without recursive subtree calls. Parser, protocol and document-store tests cover 1024
-levels on the main test thread. A 300-level differential case matches the TypeScript parser; the
-sidecar test accepts 1024 levels, rejects 1025, then successfully handles another request.
+wire fields without recursive subtree calls. Parser, protocol and document-store tests cover 1100
+levels, while the process-level adapter test accepts 1101 levels and then successfully handles
+another request. A 300-level differential case matches the TypeScript parser.
 
 `parse` is opt-in. No provider calls it yet, and the default analysis path remains the TypeScript
 parser, so a native bug can cost at most the caller that asked for it.
