@@ -4718,6 +4718,11 @@ test "dynamic scene factories forward parameters and require matching return ori
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), preload(\"res://widget.gd\").new(), null)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = true },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), marker)\n", .helper = "func wrapper(node, ...rest) -> Node:\n\treturn node\n", .expected = false },
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(...rest, node) -> Node:\n\treturn node\n", .expected = false },
+            // A rest parameter may carry a type annotation; it is still a rest parameter.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, ...rest: Array) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, ...rest: Array[Node]) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, ...rest: Array[Dictionary[String, Node]]) -> Node:\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, ...rest = null) -> Node:\n\treturn node\n", .expected = false },
             // An exhaustive if/elif/else chain whose reachable branches all
             // return the same construction keeps the factory provable.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tif node:\n\t\treturn node\n\telse:\n\t\treturn node\n", .expected = true },
