@@ -107,6 +107,7 @@ pub const Node = struct {
     /// name. The final suffix depends on the merged scene graph, so the
     /// workspace index resolves it; here the attachment only records intent.
     readable_name: bool = false,
+    internal: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
     /// `free()` destroys the node; every later use of the binding stays
@@ -126,6 +127,7 @@ pub const Node = struct {
             left.calls_set_name == right.calls_set_name and
             left.name_intercepted == right.name_intercepted and
             left.readable_name == right.readable_name and
+            left.internal == right.internal and
             left.path_alias == right.path_alias and
             left.destroyed == right.destroyed and
             std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
@@ -267,19 +269,19 @@ const Input = struct {
     /// `INTERNAL_MODE_FRONT` (1) or `INTERNAL_MODE_BACK` (2), as a literal
     /// number or the enum name, optionally qualified as `Node.INTERNAL_MODE_*`.
     /// Godot 3 has no such parameter.
-    fn internalMode(self: Input, start: usize, end: usize) bool {
-        if (self.files.godot3) return false;
+    fn internalMode(self: Input, start: usize, end: usize) ?bool {
+        if (self.files.godot3) return null;
         if (end == start + 1 and self.tokens[start].kind == .number) {
-            return self.is(start, "0") or self.is(start, "1") or self.is(start, "2");
+            if (self.is(start, "0")) return false;
+            if (self.is(start, "1") or self.is(start, "2")) return true;
+            return null;
         }
         const name = if (end == start + 1)
             start
-        else if (end == start + 3 and self.is(start, "Node") and self.is(start + 1, ".")) start + 2 else return false;
-        const names = [_][]const u8{ "INTERNAL_MODE_DISABLED", "INTERNAL_MODE_FRONT", "INTERNAL_MODE_BACK" };
-        inline for (names) |candidate| {
-            if (self.is(name, candidate)) return true;
-        }
-        return false;
+        else if (end == start + 3 and self.is(start, "Node") and self.is(start + 1, ".")) start + 2 else return null;
+        if (self.is(name, "INTERNAL_MODE_DISABLED")) return false;
+        if (self.is(name, "INTERNAL_MODE_FRONT") or self.is(name, "INTERNAL_MODE_BACK")) return true;
+        return null;
     }
 };
 
@@ -2468,18 +2470,19 @@ const Walk = struct {
         // unproven.
         if (total < 1 or total > 3) return false;
         var force = false;
+        var internal = false;
         if (total >= 2) {
             const readable = args.get(1) orelse return false;
             if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
             force = input.is(readable.start, "true");
         }
         if (total == 3) {
-            const internal = args.get(2) orelse return false;
-            if (!input.internalMode(internal.start, internal.end)) return false;
+            const internal_arg = args.get(2) orelse return false;
+            internal = input.internalMode(internal_arg.start, internal_arg.end) orelse return false;
         }
         const child = args.get(0) orelse return false;
         const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
-        return self.attachNode(binding, call, parent, force);
+        return self.attachNode(binding, call, parent, force, internal);
     }
 
     /// Resolves the child argument of an attachment. A plain local already has
@@ -2528,18 +2531,19 @@ const Walk = struct {
         const total = args.count() orelse return false;
         if (total < 1 or total > 3) return false;
         var force = false;
+        var internal = false;
         if (total >= 2) {
             const readable = args.get(1) orelse return false;
             if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
             force = input.is(readable.start, "true");
         }
         if (total == 3) {
-            const internal = args.get(2) orelse return false;
-            if (!input.internalMode(internal.start, internal.end)) return false;
+            const internal_arg = args.get(2) orelse return false;
+            internal = input.internalMode(internal_arg.start, internal_arg.end) orelse return false;
         }
         const child = args.get(0) orelse return false;
         const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
-        return self.attachNode(binding, call, parent, force);
+        return self.attachNode(binding, call, parent, force, internal);
     }
 
     /// Attaches a child at `parent`. With `force_readable_name` the engine's
@@ -2548,7 +2552,7 @@ const Walk = struct {
     /// once the workspace index knows the existing scene children. Without it
     /// a collision gets the global `@Name@N` counter, which is not statically
     /// known, so the attachment stays unproven.
-    fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16, force_readable_name: bool) std.mem.Allocator.Error!bool {
+    fn attachNode(self: *Walk, binding: usize, call: usize, parent: []const u16, force_readable_name: bool, internal: bool) std.mem.Allocator.Error!bool {
         const result = self.result;
         result.touched = true;
         // An inline construction has no name of its own: the attachment never
@@ -2567,6 +2571,7 @@ const Walk = struct {
         // The final readable suffix needs the merged scene graph; the
         // workspace index applies it after this analysis.
         result.nodes.items[child].readable_name = force_readable_name;
+        result.nodes.items[child].internal = internal;
         result.nodes.items[child].path = if (parent.len == 0)
             name
         else
