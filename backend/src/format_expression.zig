@@ -100,7 +100,7 @@ pub fn format(allocator: std.mem.Allocator, base: []const u16, arguments: []cons
                 used += 1;
                 in_format = false;
                 const text = switch (unit) {
-                    's' => try formattedString(allocator, argument, spec),
+                    's' => try formattedString(allocator, argument, spec, godot3),
                     'd', 'o', 'x', 'X' => try formattedInteger(allocator, argument, spec, unit),
                     'f' => try formattedFloat(allocator, argument, spec, godot3),
                     else => try formattedCharacter(allocator, argument, spec, godot3),
@@ -149,17 +149,45 @@ fn withSign(allocator: std.mem.Allocator, text: []const u16, sign: u16, position
     return result;
 }
 
-fn formattedString(allocator: std.mem.Allocator, argument: Argument, spec: Spec) std.mem.Allocator.Error!?[]const u16 {
+fn formattedString(allocator: std.mem.Allocator, argument: Argument, spec: Spec, godot3: bool) std.mem.Allocator.Error!?[]const u16 {
     var buffer: [66]u16 = undefined;
-    const text: []const u16 = switch (argument) {
+    const owned: ?[]const u16 = switch (argument) {
         .string => |value| value,
         .integer => |value| signedText(&buffer, value, 10, false),
-        // Variant-to-String of a float is a separate conversion this fold
-        // does not model.
-        .float => return null,
+        .float => |value| try variantFloatString(allocator, value, godot3),
+    };
+    const text = owned orelse return null;
+    defer switch (argument) {
+        .float => allocator.free(text),
+        else => {},
     };
     // `%s` pads with spaces only; the `0` flag does not apply.
     return padOwned(allocator, text, spec.min_chars, ' ', spec.left_justified);
+}
+
+/// Folds only float-to-String conversions whose decimal representation is
+/// exact at the precision selected by the engine. Godot 3 uses `%lf`'s six
+/// default decimals; Godot 4 uses fourteen decimals for magnitudes through
+/// ten. Larger Godot 4 values adjust precision by `log10`, so they stay
+/// unproven here instead of relying on platform-specific rounding.
+fn variantFloatString(allocator: std.mem.Allocator, value: f64, godot3: bool) std.mem.Allocator.Error!?[]const u16 {
+    if (!std.math.isFinite(value)) return null;
+    const magnitude = @abs(value);
+    if (!godot3 and magnitude > 10) return null;
+    const decimals: usize = if (godot3) 6 else 14;
+    const limit: usize = if (godot3) 256 else 325;
+    const fixed = (try exactFixed(allocator, magnitude, decimals, limit)) orelse return null;
+    defer allocator.free(fixed);
+    var length = fixed.len;
+    if (std.mem.indexOfScalar(u16, fixed, '.')) |point| {
+        while (length > point + 1 and fixed[length - 1] == '0') length -= 1;
+        if (length == point + 1) length = point;
+    }
+    const negative = std.math.signbit(value);
+    const output = try allocator.alloc(u16, length + @intFromBool(negative));
+    if (negative) output[0] = '-';
+    @memcpy(output[@intFromBool(negative)..], fixed[0..length]);
+    return output;
 }
 
 fn formattedInteger(allocator: std.mem.Allocator, argument: Argument, spec: Spec, directive: u16) std.mem.Allocator.Error!?[]const u16 {
@@ -474,6 +502,12 @@ test "format expressions substitute the exactly reproducible directives" {
     try expectFormat(false, "FF", literal("%X"), &.{.{ .integer = 255 }});
     // `%s` prints an integer in decimal, like Variant-to-String conversion.
     try expectFormat(false, "1", literal("%s"), &.{.{ .integer = 1 }});
+    try expectFormat(false, "1.5", literal("%s"), &.{.{ .float = 1.5 }});
+    try expectFormat(true, "0.125", literal("%s"), &.{.{ .float = 0.125 }});
+    try expectUnproven(false, literal("%s"), &.{.{ .float = 0.1 }});
+    try expectUnproven(true, literal("%s"), &.{.{ .float = 0.1 }});
+    try expectFormat(false, "-0", literal("%s"), &.{.{ .float = -0.0 }});
+    try expectFormat(true, "-0", literal("%s"), &.{.{ .float = -0.0 }});
     // A negative number keeps its sign in every base.
     try expectFormat(false, "-7", literal("%x"), &.{.{ .integer = -7 }});
     try expectFormat(false, "-10", literal("%o"), &.{.{ .integer = -8 }});
