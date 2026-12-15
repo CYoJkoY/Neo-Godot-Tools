@@ -4823,6 +4823,65 @@ test "dynamic attachment annotations accept the constructed type and its native 
     }
 }
 
+test "dynamic scene analysis continues past container annotations" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+        "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+        "[node name=\"Marker\" type=\"Label\" parent=\"Panel\"]\n");
+    inline for ([_]struct { prefix: []const u8, statements: []const u8, expression: []const u8, expected: bool }{
+        // A container annotation on an unrelated local used to end the walk,
+        // hiding the attachment that follows it.
+        .{
+            .prefix = "",
+            .statements = "\tvar unused: Array[Node]\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Made\"\n\tadd_child(made)\n",
+            .expression = "$Made.marker",
+            .expected = true,
+        },
+        .{
+            .prefix = "",
+            .statements = "\tvar unused: Dictionary[String, Array[Node]]\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Made\"\n\tadd_child(made)\n",
+            .expression = "$Made.marker",
+            .expected = true,
+        },
+        .{
+            .prefix = "",
+            .statements = "\tvar unused: Array[Node] = preload(\"res://widget.gd\").new()\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Made\"\n\tadd_child(made)\n",
+            .expression = "$Made.marker",
+            .expected = true,
+        },
+        // A constant with a container annotation still folds as a path.
+        .{
+            .prefix = "const NAMES: Array[String] = \"Marker\"\n",
+            .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n\tget_node(\"Panel/%s\" % NAMES).add_child(child)\n",
+            .expression = "$Panel/Marker/Made.marker",
+            .expected = true,
+        },
+        // The annotation is still enforced for the attached node itself.
+        .{
+            .prefix = "",
+            .statements = "\tvar child: Array[Node] = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n\tadd_child(child)\n",
+            .expression = "$Made.marker",
+            .expected = false,
+        },
+    }) |case| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\n" ++ case.prefix ++ "func run():\n" ++ case.statements ++ "\t" ++ case.expression ++ "\n");
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const marker = std.unicode.utf8ToUtf16LeStringLiteral(case.expression);
+        const offset = std.mem.lastIndexOf(u16, source, marker).? + marker.len;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expectEqual(case.expected, result.resolved);
+        if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+    }
+}
+
 test "member and local path aliases resolve dynamic scene parents" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;

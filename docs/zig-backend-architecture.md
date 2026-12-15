@@ -1387,7 +1387,10 @@ name the node. A folded name that is empty or contains a path separator or anoth
 engine rejects as a node name stays unproven. An explicit local type must match the constructed script type or an indexed native
 ancestor; the ancestor walk is cycle-safe and bounded by the catalog size, accepts ancestors above
 `Node` (such as `Object`), and still requires the constructed value itself to be a `Node` because
-`add_child` does. Within a directly enclosing `if` suite, the walk can follow
+`add_child` does. An annotation is read with the full type syntax, so a qualified name or a Godot 4
+container such as `Array[Node]` or `Dictionary[String, Array[Control]]` is parsed instead of
+stopping the walk; a container annotation is still a mismatch for an attached node, but unrelated
+statements after it stay analyzable. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true`.
 Godot 4's `child.reparent(new_parent)` and `child.reparent(new_parent, <literal bool>)` move an
 already attached, explicitly named child: the child keeps its name and only its parent path
