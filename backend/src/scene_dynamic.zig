@@ -13,11 +13,6 @@ pub const Origin = struct { file: u32 = 0, index: usize = 0 };
 /// the cap keeps the strip loop bounded on hostile input.
 const max_parenthesis_folds = 4096;
 
-/// Maximum nesting of factory branches followed in one walk. The walk is
-/// recursive, so a pathological input stops being proven here instead of
-/// exhausting the native stack; real code nests far less.
-const max_factory_nesting = 256;
-
 pub const FileData = struct { source: []const u16, tokens: []const lexer.Token };
 
 pub const FileSet = struct {
@@ -349,8 +344,6 @@ const Walk = struct {
     /// terminates a walk; this keeps a pathological chain from exhausting the
     /// native stack.
     token_budget: usize = 1,
-    /// Current nesting of `factorySuite`/`factoryChain` calls.
-    factory_nesting: usize = 0,
 
     const Parameter = struct {
         name: []const u16,
@@ -1679,14 +1672,22 @@ const Walk = struct {
         unproven,
     };
 
-    /// How an `if`/`elif`/`else` chain ends.
-    const ChainOutcome = enum {
-        /// The chain may fall through; branch returns are merged into the
-        /// agreed construction.
-        continues,
-        /// Every path through the chain returns the agreed construction.
-        terminates,
-        unproven,
+    const FactoryChain = struct {
+        indent: usize,
+        depth: usize,
+        base: usize,
+        merged: std.ArrayList(Parameter) = .empty,
+        ready: bool = false,
+        exhaustive: bool = false,
+        taken: bool = false,
+        falls_through: bool = false,
+        first: bool = true,
+        settles: bool = false,
+    };
+
+    const FactoryFrame = union(enum) {
+        suite: struct { indent: usize, depth: usize },
+        chain: FactoryChain,
     };
 
     /// Records `value` as the construction every returning path agrees on. An
@@ -1756,135 +1757,104 @@ const Walk = struct {
     /// construction returned by some branch but not all of them stays valid
     /// only when the paths that continue return the same construction later.
     fn factorySuite(self: *Walk, cursor: *usize, indent: usize, depth: usize, agreed: *?Expression) std.mem.Allocator.Error!SuiteOutcome {
-        if (depth >= self.token_budget) return .unproven;
         const input = self.input;
         const tokens = input.tokens;
-        while (true) {
-            self.skipNewlines(cursor);
-            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof) return .fell_through;
-            const line = cursor.*;
-            if (tokens[line].indent != indent) return .fell_through;
-            const end = self.lineEnd(line);
-            if (input.is(line, "if")) {
-                switch (try self.factoryChain(cursor, indent, depth + 1, agreed)) {
-                    .unproven => return .unproven,
-                    .terminates => return .returned,
-                    .continues => {},
-                }
-                continue;
+        var frames: std.ArrayList(FactoryFrame) = .empty;
+        defer {
+            for (frames.items) |*frame| {
+                if (frame.* == .chain) frame.chain.merged.deinit(self.allocator);
             }
-            const step = try self.factoryStep(line, end, depth) orelse return .unproven;
-            if (step.returned) {
-                if (!agree(agreed, step.value)) return .unproven;
-                return .returned;
-            }
-            cursor.* = end;
+            frames.deinit(self.allocator);
         }
-    }
-
-    /// Follows an `if`/`elif`/`else` chain in a factory body. Every branch that
-    /// can run must return the construction agreed so far (kept in `agreed`).
-    /// The chain terminates the suite only when it is exhaustive (an `else`,
-    /// or a branch whose literal condition is true) and every reachable branch
-    /// returned. A dead branch is skipped; an undecidable condition without a
-    /// final `else` makes the chain fall through.
-    fn factoryChain(self: *Walk, cursor: *usize, indent: usize, depth: usize, agreed: *?Expression) std.mem.Allocator.Error!ChainOutcome {
-        if (depth >= self.token_budget) return .unproven;
-        if (self.factory_nesting >= max_factory_nesting) return .unproven;
-        self.factory_nesting += 1;
-        defer self.factory_nesting -= 1;
-        const input = self.input;
-        const tokens = input.tokens;
-        // Each branch starts from the same bindings. When the chain falls
-        // through, the bindings of every path that continues are merged, so a
-        // name keeps a value only when all of them agree; a name bound
-        // differently (or not at all) on one path becomes unknown.
-        const base = self.parameters.items.len;
-        const parameters = try self.allocator.dupe(Parameter, self.parameters.items);
-        defer self.allocator.free(parameters);
-        var merged: std.ArrayList(Parameter) = .empty;
-        defer merged.deinit(self.allocator);
-        var ready = false;
-        var exhaustive = false;
-        var taken = false;
-        var falls_through = false;
-        var first = true;
-        while (true) {
+        try frames.append(self.allocator, .{ .suite = .{ .indent = indent, .depth = depth } });
+        var completed: ?SuiteOutcome = null;
+        while (frames.items.len > 0) {
+            const frame_index = frames.items.len - 1;
             self.skipNewlines(cursor);
-            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof) break;
-            const header = cursor.*;
-            if (tokens[header].indent != indent) break;
-            if (first) {
-                if (!input.is(header, "if")) break;
-            } else if (!input.is(header, "elif") and !input.is(header, "else")) break;
-            const end = self.lineEnd(header);
-            const colon = self.topLevel(header, end, ":") orelse return .unproven;
-            var truth: ?bool = null;
-            const otherwise = input.is(header, "else");
-            if (otherwise) {
-                if (colon != header + 1) return .unproven;
-                exhaustive = true;
-            } else {
-                // A condition over a local the factory may have rebound is
-                // not decidable, so the branch stays open.
-                truth = self.stableTruth(header + 1, colon, parameters);
-            }
-            const dead = taken or (truth != null and !truth.?);
-            const settles = otherwise or (truth != null and truth.?);
-            if (settles) exhaustive = true;
-            first = false;
-            cursor.* = end;
-            if (colon + 1 < end) {
-                // Godot 4 inline suite: the rest of the line is the branch.
-                if (!dead) {
-                    const step = try self.factoryStep(colon + 1, end, depth) orelse return .unproven;
+            const has_line = cursor.* < tokens.len and tokens[cursor.*].kind != .eof;
+            switch (frames.items[frame_index]) {
+                .suite => |suite| {
+                    if (suite.depth >= self.token_budget) return .unproven;
+                    if (!has_line or tokens[cursor.*].indent != suite.indent) {
+                        _ = frames.pop();
+                        completed = .fell_through;
+                        continue;
+                    }
+                    const line = cursor.*;
+                    if (input.is(line, "if")) {
+                        try frames.append(self.allocator, .{ .chain = .{
+                            .indent = suite.indent,
+                            .depth = suite.depth + 1,
+                            .base = self.parameters.items.len,
+                        } });
+                        continue;
+                    }
+                    const end = self.lineEnd(line);
+                    const step = try self.factoryStep(line, end, suite.depth) orelse return .unproven;
+                    cursor.* = end;
                     if (step.returned) {
                         if (!agree(agreed, step.value)) return .unproven;
-                        // A returning path does not continue past the chain, so
-                        // its bindings are never merged with the others.
-                        if (settles) taken = true;
-                    } else {
-                        falls_through = true;
-                        try self.mergePath(&merged, &ready, base);
-                        if (settles) taken = true;
+                        _ = frames.pop();
+                        completed = .returned;
                     }
-                }
-                self.parameters.shrinkRetainingCapacity(base);
-                try self.parameters.appendSlice(self.allocator, parameters);
-                continue;
-            }
-            self.skipNewlines(cursor);
-            if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof or tokens[cursor.*].indent <= indent) return .unproven;
-            const suite_indent = tokens[cursor.*].indent;
-            if (dead) {
-                self.skipSuite(cursor, indent);
-                continue;
-            }
-            self.parameters.shrinkRetainingCapacity(base);
-            try self.parameters.appendSlice(self.allocator, parameters);
-            const outcome = try self.factorySuite(cursor, suite_indent, depth + 1, agreed);
-            self.skipSuite(cursor, indent);
-            switch (outcome) {
-                .unproven => return .unproven,
-                .returned => {
-                    if (settles) taken = true;
                 },
-                .fell_through => {
-                    falls_through = true;
-                    try self.mergePath(&merged, &ready, base);
-                    if (settles) taken = true;
+                .chain => {
+                    const chain = &frames.items[frame_index].chain;
+                    if (completed) |outcome| {
+                        self.skipSuite(cursor, chain.indent);
+                        if (outcome == .fell_through) {
+                            chain.falls_through = true;
+                            try self.mergePath(&chain.merged, &chain.ready, chain.base);
+                        }
+                        if (chain.settles) chain.taken = true;
+                        self.parameters.shrinkRetainingCapacity(chain.base);
+                        completed = null;
+                        continue;
+                    }
+                    if (!has_line or tokens[cursor.*].indent != chain.indent or
+                        (!chain.first and !input.is(cursor.*, "elif") and !input.is(cursor.*, "else")))
+                    {
+                        if (!chain.exhaustive) try self.mergePath(&chain.merged, &chain.ready, chain.base);
+                        if (chain.ready) try self.parameters.appendSlice(self.allocator, chain.merged.items);
+                        const terminates = chain.exhaustive and !chain.falls_through;
+                        chain.merged.deinit(self.allocator);
+                        _ = frames.pop();
+                        if (terminates) {
+                            _ = frames.pop();
+                            completed = .returned;
+                        }
+                        continue;
+                    }
+                    const header = cursor.*;
+                    const end = self.lineEnd(header);
+                    const colon = self.topLevel(header, end, ":") orelse return .unproven;
+                    const otherwise = input.is(header, "else");
+                    if (otherwise and colon != header + 1) return .unproven;
+                    const truth = if (otherwise) null else self.conditionTruth(header + 1, colon);
+                    const dead = chain.taken or (truth != null and !truth.?);
+                    chain.settles = otherwise or (truth != null and truth.?);
+                    chain.exhaustive = chain.exhaustive or chain.settles;
+                    chain.first = false;
+                    cursor.* = end;
+                    if (colon + 1 < end) {
+                        if (dead) continue;
+                        const step = try self.factoryStep(colon + 1, end, chain.depth) orelse return .unproven;
+                        if (step.returned and !agree(agreed, step.value)) return .unproven;
+                        completed = if (step.returned) .returned else .fell_through;
+                        continue;
+                    }
+                    self.skipNewlines(cursor);
+                    if (cursor.* >= tokens.len or tokens[cursor.*].kind == .eof or tokens[cursor.*].indent <= chain.indent) return .unproven;
+                    const suite_indent = tokens[cursor.*].indent;
+                    if (dead) {
+                        self.skipSuite(cursor, chain.indent);
+                    } else {
+                        try frames.append(self.allocator, .{ .suite = .{ .indent = suite_indent, .depth = chain.depth + 1 } });
+                    }
                 },
             }
         }
-        self.parameters.shrinkRetainingCapacity(base);
-        // A chain without an `else` and without a provably true branch can
-        // also be skipped entirely; that path keeps the bindings from before
-        // the chain. Merging it is what makes a branch-local reassignment
-        // unknown after the chain instead of silently reusing the old value.
-        if (!exhaustive) try self.mergePath(&merged, &ready, base);
-        if (ready) try self.parameters.appendSlice(self.allocator, merged.items);
-        if (exhaustive and !falls_through) return .terminates;
-        return .continues;
+        return completed orelse .unproven;
     }
 
     /// Reads one factory statement. See `Step` for the outcome.
@@ -1939,36 +1909,6 @@ const Walk = struct {
         const input = self.input;
         if ((!input.is(begin, "if") and !input.is(begin, "elif")) or colon <= begin + 1) return null;
         return self.conditionTruth(begin + 1, colon);
-    }
-
-    /// The provable truth of a condition when every identifier in it has the
-    /// same scalar value in `bindings` as it does now. A branch may have
-    /// rebound a name, so `flag` after `flag = false` is only decidable when
-    /// the pre-chain value still agrees with the current one.
-    fn stableTruth(self: *const Walk, begin: usize, end: usize, bindings: []const Parameter) ?bool {
-        const input = self.input;
-        for (begin..end) |index| {
-            if (input.tokens[index].kind != .identifier) continue;
-            const name = input.text(index);
-            const before = blk: {
-                var cursor = bindings.len;
-                while (cursor > 0) {
-                    cursor -= 1;
-                    if (std.mem.eql(u16, bindings[cursor].name, name)) break :blk bindings[cursor].scalar;
-                }
-                break :blk null;
-            };
-            var after: ?Value = null;
-            var cursor = self.parameters.items.len;
-            while (cursor > 0) {
-                cursor -= 1;
-                if (!std.mem.eql(u16, self.parameters.items[cursor].name, name)) continue;
-                after = self.parameters.items[cursor].scalar;
-                break;
-            }
-            if (!sameScalar(before, after)) return null;
-        }
-        return self.conditionTruth(begin, end);
     }
 
     fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {

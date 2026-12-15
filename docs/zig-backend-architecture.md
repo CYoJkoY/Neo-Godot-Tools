@@ -1565,9 +1565,11 @@ that can run must return a value, and every returned value must be the same prov
 `return` of the same construction). A literal condition decides its branch, so the other branch is
 dead and skipped; an exhaustive chain whose branches all return ends the body. A lone name is also
 decided when its scalar value is provable, from a factory parameter, a helper binding, a literal
-local or a same-file constant. A condition over a local the chain may have rebound is not decided
-unless the value before the chain still agrees with the current one, so every branch stays
-reachable in the uncertain case. Bindings after a
+local or a same-file constant. Factory suites and branch chains use a growing stack of frames
+instead of recursive descent with a 256-level cutoff. Nesting still consumes the source-derived
+walk budget. Each chain records the length of the binding list on entry. Assignments append a
+new binding; truncating to that length before the next branch restores the original values
+without copying the enclosing scope at every level. Bindings after a
 chain are merged across the paths that continue past it: a name keeps its construction only when
 every continuing path (including the implicit path where no branch ran) agrees, and otherwise becomes
 unknown. An inline suite (`if flag: result = node`) follows the same merge. A branch that can
