@@ -2602,47 +2602,100 @@ pub const Store = struct {
     };
 
     fn dynamicChildrenSubscript(self: *Store, file: *const File, tree: *const receiver_expression.Tree, subscript_index: usize, index: usize, api: ?engine_api.Api) Allocator.Error!?Value {
-        // Godot 3's get_children() returns an untyped Array, so its element has
-        // no static type; only Godot 4's Node[] result carries one.
-        if (self.godot3) return null;
         const subscript = tree.nodes.items[subscript_index];
         const access = subscript.value.subscript;
         const array = tree.nodes.items[access.base];
         if (array.value != .call) return null;
         const call = array.value.call;
+        if (!self.selfMethod(file, tree, call, "get_children")) return null;
         const callee = tree.nodes.items[call];
-        if (callee.value != .member and callee.value != .name) return null;
-        const name = if (callee.value == .member) callee.value.member.name else callee.value.name;
-        if (!is(file, name, "get_children")) return null;
-        if (callee.value == .member) {
-            const receiver = tree.nodes.items[callee.value.member.base];
-            if (receiver.value != .name or !is(file, receiver.value.name, "self")) return null;
-        }
-        // A script member named get_children shadows the engine method.
-        if (file.snapshot.declarations[name] != null or self.member(rootClass(file), text(file, name), 0) != null) return null;
         // The tree stores token indexes, not source offsets: the callee ends
         // right before its `(` and the call must have no arguments.
         if (!is(file, callee.end, "(") or !is(file, callee.end + 1, ")")) return null;
-        const index_node = tree.nodes.items[index];
-        // Only `-1` selects the last element; `[0]` and other indexes need the
-        // child order this graph does not model.
-        if (index_node.value != .unary) return null;
-        const operation = index_node.value.unary;
+        // Godot 3's get_children() returns an untyped Array, so its element has
+        // no static type; only Godot 4's Node[] result carries one.
+        if (self.godot3) return null;
+        const selected = childIndex(file, tree, index) orelse return null;
+        // With a single child every in-range index selects it: `[0]` is the
+        // first element and `[-1]` the last, so both need the same proof.
+        if (selected != 0 and selected != -1) return null;
+        return self.dynamicChildValue(file, subscript.start, api);
+    }
+
+    /// `get_child(<index>[, false])` returns a typed `Node` in both
+    /// generations. Godot 3 has no `include_internal` parameter and rejects
+    /// negative indexes; Godot 4 accepts them from the end of the list.
+    fn dynamicChildCall(self: *Store, file: *const File, name: usize, call_end: usize, api: ?engine_api.Api) Allocator.Error!?Value {
+        if (!is(file, name + 1, "(") or call_end < name + 4 or !is(file, call_end - 1, ")")) return null;
+        var arguments_end = call_end - 1;
+        // Godot 4's second argument is `include_internal`; only the default
+        // `false` keeps the list free of internal children.
+        if (!self.godot3 and arguments_end >= name + 4 and is(file, arguments_end - 1, "false") and is(file, arguments_end - 2, ",")) arguments_end -= 2;
+        const index = childArgument(file, name + 2, arguments_end) orelse return null;
+        if (index < 0 and self.godot3) return null;
+        return self.dynamicChildValue(file, name, api);
+    }
+
+    /// Literal subscript written as `0` or `-1`; other indexes need the child
+    /// order or a runtime value this graph does not model.
+    fn childIndex(file: *const File, tree: *const receiver_expression.Tree, index: usize) ?i64 {
+        const node = tree.nodes.items[index];
+        if (node.value == .literal) {
+            if (node.end == node.start + 1 and is(file, node.start, "0")) return 0;
+            return null;
+        }
+        if (node.value != .unary) return null;
+        const operation = node.value.unary;
         if (!is(file, operation.operator, "-")) return null;
         const operand = tree.nodes.items[operation.operand];
         if (operand.value != .literal or operand.end != operand.start + 1 or !is(file, operand.start, "1")) return null;
+        return -1;
+    }
+
+    /// Literal `get_child` index argument written as `0` or `-1`.
+    fn childArgument(file: *const File, start: usize, end: usize) ?i64 {
+        // Skip newlines between arguments; the expression must still be one
+        // literal token.
+        var lower = start;
+        while (lower < end and file.snapshot.tokens[lower].kind == .newline) lower += 1;
+        var upper = end;
+        while (upper > lower and file.snapshot.tokens[upper - 1].kind == .newline) upper -= 1;
+        if (lower + 1 == upper and is(file, lower, "0")) return 0;
+        if (lower + 2 == upper and is(file, lower, "-") and is(file, lower + 1, "1")) return -1;
+        return null;
+    }
+
+    /// True when `callee` is `name(...)` or `self.name(...)` and no script
+    /// member or local declaration shadows the engine method.
+    fn selfMethod(self: *Store, file: *const File, tree: *const receiver_expression.Tree, callee_index: usize, name: []const u8) bool {
+        const callee = tree.nodes.items[callee_index];
+        const name_index = switch (callee.value) {
+            .member => |access| blk: {
+                const receiver = tree.nodes.items[access.base];
+                if (receiver.value != .name or !is(file, receiver.value.name, "self")) return false;
+                break :blk access.name;
+            },
+            .name => |index| index,
+            else => return false,
+        };
+        if (!is(file, name_index, name)) return false;
+        return file.snapshot.declarations[name_index] == null and self.member(rootClass(file), text(file, name_index), 0) == null;
+    }
+
+    /// Type of the sole ordinary direct child of the querying node, or null
+    /// when the merged graph does not prove exactly one.
+    fn dynamicChildValue(self: *Store, file: *const File, position_token: usize, api: ?engine_api.Api) Allocator.Error!?Value {
         const origins = self.scene_origins.get(file.uri) orelse return null;
-        // `subscript.start` is a token index; symbol ranges use source offsets.
-        const subscript_offset = file.snapshot.tokens[subscript.start].start;
-        if (origins.items.len == 0 or !std.meta.eql(enclosingClass(file, subscript_offset), rootClass(file))) return null;
+        // `position_token` is a token index; symbol ranges use source offsets.
+        const offset = file.snapshot.tokens[position_token].start;
+        if (origins.items.len == 0 or !std.meta.eql(enclosingClass(file, offset), rootClass(file))) return null;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const allocator = scratch.allocator();
-        // Analyze the statements before the one holding the subscript: the
-        // subscript statement itself is not a modeled attachment statement
-        // and would otherwise mark the walk incomplete.
-        const subscript_token = tree.nodes.items[subscript_index].start;
-        var statement_token = subscript_token;
+        // Analyze the statements before the one holding the access: the access
+        // statement itself is not a modeled attachment statement and would
+        // otherwise mark the walk incomplete.
+        var statement_token = position_token;
         while (statement_token > 0 and file.snapshot.tokens[statement_token - 1].kind != .newline) statement_token -= 1;
         const analysis = try self.analyzeDynamicScene(allocator, file, file.snapshot.tokens[statement_token].start);
         if (!analysis.complete or !analysis.touched) return null;
@@ -2690,6 +2743,14 @@ pub const Store = struct {
 
     fn calledMemberValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, base: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         const access = tree.nodes.items[tree.nodes.items[node_index].value.call].value.member;
+        // `self.get_child(0)` names the engine method explicitly; a script
+        // member of the same name is resolved below instead.
+        if (is(file, access.name, "get_child") and self.member(base.script orelse rootClass(file), text(file, access.name), 0) == null) {
+            const receiver = tree.nodes.items[access.base];
+            if (receiver.value == .name and is(file, receiver.value.name, "self")) {
+                if (try self.dynamicChildCall(file, access.name, tree.nodes.items[node_index].end, api)) |value| return value;
+            }
+        }
         if (tree.nodes.items[access.base].value == .name and is(file, tree.nodes.items[access.base].value.name, "self")) {
             if (base.script) |script| {
                 if (self.member(script, text(file, access.name), 0) == null) {
@@ -2753,6 +2814,11 @@ pub const Store = struct {
             .call => |callee| switch (tree.nodes.items[callee].value) {
                 .member => unreachable,
                 .name => |index| {
+                    // `get_child(0)` returns a typed Node in both generations,
+                    // so the sole proven child can be inferred like `[0]`.
+                    if (self.selfMethod(file, tree, callee, "get_child")) {
+                        if (try self.dynamicChildCall(file, index, tree.nodes.items[node_index].end, api)) |value| return value;
+                    }
                     const script = enclosingClass(file, file.snapshot.tokens[index].start);
                     if (self.member(script, text(file, index), 0)) |target| {
                         if (file.snapshot.declarations[index]) |binding| if (target.file != file.id or binding != target.offset) return null;
@@ -6043,7 +6109,7 @@ test "last get_children subscript infers the sole proven dynamic child" {
     }
 }
 
-test "get_children subscripts need the last index and a single ordinary proven child" {
+test "get_children subscripts need an endpoint index and a single ordinary proven child" {
     @setEvalBranchQuota(20000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
@@ -6053,12 +6119,14 @@ test "get_children subscripts need the last index and a single ordinary proven c
         .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar b = preload(\"WIDGET\").new()\n\tb.name = \"B\"\n\tadd_child(b)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
         // A static scene child plus one attached sibling.
         .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
-        // `[0]` is the first child, not the last.
-        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first_child = get_children()[0]\n\tfirst_child.marker\n", false },
+        // `[1]` is neither endpoint of a one-element list.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar other_child = get_children()[1]\n\tother_child.marker\n", false },
         // A shadowing member makes `get_children()` a different function.
         .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", false },
         // The sole attached child is provable.
         .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last_child = get_children()[-1]\n\tlast_child.marker\n", true },
+        // With one child the first and last element are the same node.
+        .{ "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first_child = get_children()[0]\n\tfirst_child.marker\n", true },
     }, 0..) |case, case_index| {
         var store = Store.init(allocator);
         defer store.deinit();
@@ -6132,6 +6200,51 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
             if (godot3) break;
         }
+    }
+}
+
+test "get_child infers the sole proven child for literal endpoint indexes" {
+    @setEvalBranchQuota(20000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const widget = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar marker: int\n");
+    const Case = struct { source: []const u8, godot3: bool, expected: bool };
+    inline for (.{
+        // Godot 3 has no include_internal parameter.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first = get_child(0)\n\tfirst.marker\n", .godot3 = false, .expected = true },
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first = get_child(0)\n\tfirst.marker\n", .godot3 = true, .expected = true },
+        // Negative indexes start from the end in Godot 4; Godot 3's
+        // ERR_FAIL_INDEX_V rejects them.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last = get_child(-1)\n\tlast.marker\n", .godot3 = false, .expected = true },
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar last = get_child(-1)\n\tlast.marker\n", .godot3 = true, .expected = false },
+        // The default include_internal=false keeps internal children out.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first = get_child(0, false)\n\tfirst.marker\n", .godot3 = false, .expected = true },
+        // include_internal=true would expose internal children.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar first = get_child(0, true)\n\tfirst.marker\n", .godot3 = false, .expected = false },
+        // A runtime index is not statically known.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar index = 0\n\tvar first = get_child(index)\n\tfirst.marker\n", .godot3 = false, .expected = false },
+        // Two children: both endpoints are ambiguous.
+        Case{ .source = "\tvar a = preload(\"WIDGET\").new()\n\ta.name = \"A\"\n\tadd_child(a)\n\tvar b = preload(\"WIDGET\").new()\n\tb.name = \"B\"\n\tadd_child(b)\n\tvar first = get_child(0)\n\tfirst.marker\n", .godot3 = false, .expected = false },
+    }) |case| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(case.godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", widget);
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(1)\n");
+        const text = try std.fmt.allocPrint(allocator, "extends Node\nfunc run():\n{s}", .{case.source});
+        defer allocator.free(text);
+        const replaced = try std.mem.replaceOwned(u8, allocator, text, "WIDGET", "res://widget.gd");
+        defer allocator.free(replaced);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, replaced);
+        defer allocator.free(source);
+        try store.put(store.revision + 1, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expectEqual(case.expected, result.resolved);
+        if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
     }
 }
 
