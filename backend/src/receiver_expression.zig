@@ -15,21 +15,28 @@ const Suffix = struct { kind: enum { cast, member, call, subscript }, token: usi
 pub const Node = struct {
     start: usize,
     end: usize,
-    value: union(enum) {
-        name: usize,
-        literal: usize,
-        node_path: Bounds,
-        cast: struct { operand: usize, target: usize },
-        member: struct { base: usize, name: usize },
-        call: usize,
-        subscript: struct { base: usize, index: usize },
-        container: Container,
-        group: usize,
-        unary: struct { operator: usize, operand: usize },
-        await: struct { keyword: usize, operand: usize },
-        binary: struct { operator: usize, left: usize, right: usize },
-        conditional: struct { condition: usize, when_true: usize, when_false: usize },
-    },
+    value: NodeValue,
+};
+
+pub const Unary = struct { operator: usize, operand: usize };
+pub const Await = struct { keyword: usize, operand: usize };
+pub const Binary = struct { operator: usize, left: usize, right: usize };
+pub const Conditional = struct { condition: usize, when_true: usize, when_false: usize };
+
+pub const NodeValue = union(enum) {
+    name: usize,
+    literal: usize,
+    node_path: Bounds,
+    cast: struct { operand: usize, target: usize },
+    member: struct { base: usize, name: usize },
+    call: usize,
+    subscript: struct { base: usize, index: usize },
+    container: Container,
+    group: usize,
+    unary: Unary,
+    await: Await,
+    binary: Binary,
+    conditional: Conditional,
 };
 
 pub const Tree = struct {
