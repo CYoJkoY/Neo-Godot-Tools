@@ -1414,7 +1414,9 @@ when a later `add_child` names it. `queue_free()` is deferred to the end of the 
 may still exist afterwards; it stays unmodeled and keeps the analysis conservative.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
-receiver. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
+receiver. A lone name in a factory condition is decided when it has a provable scalar value: a
+factory parameter or helper binding folded at the call site (`wrapper(node, false)`), a local
+declared or reassigned from a literal, or a same-file `const` with a literal initializer. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
 tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
 side is a runtime value, while a chain with no deciding literal stays undecided. A lone literal is
 decided by the engine's truthiness: `null`, an empty string and a zero integer or float are false,
@@ -1548,7 +1550,10 @@ construction. Godot 3 has no rest parameter in user functions, so `...` there le
 unproven. A factory body may bind locals from
 provable constructions before its return: `var result = node`, an annotated
 `var result: Node = node`, `var alias := result` and reassigning a known local all extend the
-parameter bindings, and the first unconditional `return <local or construction>` ends it. Statements
+parameter bindings. A `var` or reassignment whose value is only a provable scalar (a boolean,
+integer or string literal, or a name with a scalar binding) is tracked too, so it can decide a later
+condition even though it never stands for a node. The first unconditional
+`return <local or construction>` ends it. Statements
 after that return are unreachable and do not invalidate the inferred construction, including in
 factories declared in inherited scripts. A reassigned
 local keeps its latest provable value, while a reassignment that is not itself a provable
@@ -1556,8 +1561,11 @@ construction invalidates the factory. An `if`/`elif`/`else` chain is followed to
 that can run must return a value, and every returned value must be the same provable construction
 (shared across the whole factory body, so a non-exhaustive chain can still be completed by a later
 `return` of the same construction). A literal condition decides its branch, so the other branch is
-dead and skipped; an exhaustive chain whose branches all return ends the body. A condition over a
-local the chain may have rebound is not decided, so every branch stays reachable. Bindings after a
+dead and skipped; an exhaustive chain whose branches all return ends the body. A lone name is also
+decided when its scalar value is provable, from a factory parameter, a helper binding, a literal
+local or a same-file constant. A condition over a local the chain may have rebound is not decided
+unless the value before the chain still agrees with the current one, so every branch stays
+reachable in the uncertain case. Bindings after a
 chain are merged across the paths that continue past it: a name keeps its construction only when
 every continuing path (including the implicit path where no branch ran) agrees, and otherwise becomes
 unknown. An inline suite (`if flag: result = node`) follows the same merge. A branch that can
