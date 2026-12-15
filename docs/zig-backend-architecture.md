@@ -1635,8 +1635,11 @@ See [scene fixtures](../test_fixtures/scene_semantics/README.md) for the binary 
 Project-setting parsing accepts the usual quoted paths, JSON-compatible string escapes, quoted identifier
 keys, semicolon comments, UTF-8 BOM and CRLF. Duplicate valid keys take their last value; malformed
 entries are skipped. This is a focused autoload reader, not a general Godot Variant configuration
-parser. Project settings are bounded to 4 MiB; individual scripts and text scenes are bounded to 16 MiB
-and use the same contained-file, no-symlink loading as script scanning.
+parser. Project settings, scripts, scenes, resources and `.uid` sidecars have no fixed byte ceiling:
+each contained file is read up to the size it reported, so memory grows with the file instead of
+stopping at a configured limit, and a file that grows between the stat and the read is rejected
+rather than silently truncated. All of them use the same contained-file, no-symlink loading as script
+scanning.
 For literal `preload` and `load` calls, text `.tres` and binary `.res` files contribute the declared
 native resource type to member queries. The main resource's external `script` property also exposes
 members of an indexed GDScript when its native base is compatible with the resource type. Godot 4

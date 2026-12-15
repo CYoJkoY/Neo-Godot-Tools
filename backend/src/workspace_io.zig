@@ -84,6 +84,17 @@ fn openRootFile(io: std.Io, root: []const u8, relative: []const u8) !std.Io.File
     return dir.openFile(io, basename, .{ .follow_symlinks = false });
 }
 
+/// Reads a contained file to its end. The read budget is the size the file
+/// reported, so memory grows with the file instead of stopping at a fixed
+/// ceiling; a file that grows between the stat and the read is rejected
+/// rather than silently truncated.
+fn readContainedFile(io: std.Io, file: std.Io.File, allocator: Allocator, buffer: []u8) ![]u8 {
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.InvalidFile;
+    var reader = file.reader(io, buffer);
+    return reader.interface.allocRemaining(allocator, .limited64(stat.size));
+}
+
 pub fn resourcePath(arena: Allocator, root_uri: []const u8, document_uri: []const u8, literal: []const u8) ![]const u8 {
     const root = try filePath(arena, root_uri);
     const resource = std.mem.startsWith(u8, literal, "res://");
@@ -182,10 +193,8 @@ pub fn loadScriptUid(io: std.Io, allocator: Allocator, root_uri: []const u8, uri
         else => return err,
     };
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidFile;
     var buffer: [256]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const bytes = try reader.interface.allocRemaining(arena.allocator(), .limited(4096));
+    const bytes = try readContainedFile(io, file, arena.allocator(), &buffer);
     const line = bytes[0 .. std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len];
     try index.setResourceUid(uri, resource_uid.parse(std.mem.trimEnd(u8, line, "\r")));
 }
@@ -197,10 +206,8 @@ pub fn load(io: std.Io, allocator: Allocator, root_uri: []const u8, uri: []const
     const root = try filePath(arena.allocator(), root_uri);
     const file = try openRootFile(io, root, relative);
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidFile;
     var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const bytes = try reader.interface.allocRemaining(arena.allocator(), .limited(16 * 1024 * 1024));
+    const bytes = try readContainedFile(io, file, arena.allocator(), &buffer);
     const source = try std.unicode.utf8ToUtf16LeAlloc(arena.allocator(), bytes);
     try index.put(index.revision + 1, uri, source);
 }
@@ -212,10 +219,8 @@ pub fn loadScene(io: std.Io, allocator: Allocator, root_uri: []const u8, uri: []
     const root = try filePath(arena.allocator(), root_uri);
     const file = try openRootFile(io, root, relative);
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidFile;
     var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const bytes = try reader.interface.allocRemaining(arena.allocator(), .limited(16 * 1024 * 1024));
+    const bytes = try readContainedFile(io, file, arena.allocator(), &buffer);
     if (std.mem.endsWith(u8, uri, ".scn")) {
         try index.setSceneBinary(uri, bytes);
     } else {
@@ -230,10 +235,8 @@ pub fn loadResource(io: std.Io, allocator: Allocator, root_uri: []const u8, uri:
     const root = try filePath(arena.allocator(), root_uri);
     const file = try openRootFile(io, root, relative);
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidFile;
     var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const bytes = try reader.interface.allocRemaining(arena.allocator(), .limited(16 * 1024 * 1024));
+    const bytes = try readContainedFile(io, file, arena.allocator(), &buffer);
     const info = if (std.mem.endsWith(u8, uri, ".res"))
         try @import("scene_binary.zig").readResourceHeader(arena.allocator(), bytes)
     else
@@ -260,10 +263,8 @@ pub fn loadProject(io: std.Io, allocator: Allocator, root_uri: []const u8, index
         else => return err,
     };
     defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.InvalidFile;
     var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const bytes = try reader.interface.allocRemaining(arena.allocator(), .limited(4 * 1024 * 1024));
+    const bytes = try readContainedFile(io, file, arena.allocator(), &buffer);
     try index.setProject(bytes);
 }
 
@@ -452,4 +453,43 @@ test "document links match each generation's relative path lookup" {
     try std.testing.expectError(error.FileNotFound, linkedResourceUri(io, allocator, root, document, "missing.png", true));
     try std.testing.expectError(error.FileNotFound, linkedResourceUri(io, allocator, root, document, "missing.png", false));
     try std.testing.expectError(error.InvalidUri, linkedResourceUri(io, allocator, root, document, "../../escape.png", false));
+}
+
+test "contained file loading grows with the file instead of a fixed byte ceiling" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const absolute = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(absolute);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try fileUri(allocator, absolute);
+
+    // One byte past the old 16 MiB script ceiling stays indexable.
+    const large = try allocator.alloc(u8, 16 * 1024 * 1024 + 1);
+    @memset(large, 'a');
+    large[large.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "large.gd", .data = large });
+    var index = workspaces.Store.init(std.testing.allocator);
+    defer index.deinit();
+    try index.setRoot(root);
+    try load(io, std.testing.allocator, root, try allocator.print("{s}/large.gd", .{root}), &index);
+    try std.testing.expectEqual(@as(u64, 1), index.revision);
+
+    // Project settings are no longer capped at 4 MiB either.
+    const project = try allocator.alloc(u8, 4 * 1024 * 1024 + 1);
+    @memset(project, ';');
+    project[project.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.godot", .data = project });
+    try loadProject(io, std.testing.allocator, root, &index);
+
+    // The `.uid` sidecar is no longer capped at its old 4 KiB read either.
+    const uid = try allocator.alloc(u8, 8192);
+    @memset(uid, 'a');
+    uid[0..6].* = "uid://".*;
+    uid[uid.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "sidecar.gd.uid", .data = uid });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sidecar.gd", .data = "extends Node\n" });
+    try loadScriptUid(io, std.testing.allocator, root, try allocator.print("{s}/sidecar.gd", .{root}), &index);
 }
