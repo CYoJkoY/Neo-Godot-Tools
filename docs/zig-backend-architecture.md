@@ -1344,12 +1344,16 @@ direct `get_node` call, a call with no atom starts at the querying script's own 
 that names a script member overriding `get_node` (or a local shadowing it) stays unproven. The
 completion candidate list is filtered against every attachment with each attachment's graph built
 once.
-For a dynamic `get_children()[-1]` expression, the index also infers a script/native type when the
-merged scene graph proves exactly one direct child and the analysis contains no internal children.
-Multiple possible children, an internal child, an unknown attachment, a shadowed `get_children`, or a
-different index stays at the catalog's general `Node` element type. This does not infer child order:
-the unique-child proof makes ordering irrelevant. Godot 4's `Node[]` result carries the element type;
-Godot 3's `get_children()` returns an untyped `Array`, so the subscript there stays unresolved.
+For a dynamic `get_children()[0]` or `get_children()[-1]` expression, the index also infers a
+script/native type when the merged scene graph proves exactly one direct child and the analysis
+contains no internal children. With one child both endpoints select it, so the first and last index
+are equally provable. `get_child(0)` and, in Godot 4, `get_child(-1)` infer the same way; the
+optional `include_internal` argument is accepted only as the default `false`, and Godot 3 rejects
+negative indexes like the engine's `ERR_FAIL_INDEX_V`. Multiple possible children, an internal
+child, an unknown attachment, a shadowed method or local, a runtime index, or a different index
+stays at the catalog's general element type. This does not infer child order: the unique-child
+proof makes ordering irrelevant. Godot 4's `Node[]` result carries the element type;
+Godot 3's `get_children()` returns an untyped `Array`, so only `get_child` is inferred there.
 The result supplies the node's native type and indexed external script members to completion, hover,
 signature help and cross-file definition, reference and rename queries. Local or script declarations with
 the same name as a lookup method suppress the special inference. Node paths and resource literals of any
@@ -1971,7 +1975,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 | Engine API | `Spatial`, `yield`, 3.x signatures | `Node3D`, `await`, 4.x signatures | Embedded 3.6.2 / 4.5.1 catalogs selected at initialization |
 | Implicit script base | `Reference` | `RefCounted` | Generation-specific native base for scripts and nested classes without an explicit `extends`; nested `extends` resolves unique same-file or workspace `class_name` bases, with ambiguous and cyclic chains unresolved |
 | Native expression results | `SceneTree.root: Viewport`, `Control.rect_position: Vector2` | `SceneTree.root: Window`, `Control.position: Vector2` | Postfix method/property chains use the selected catalog's declared result types; wrong-generation properties stay unresolved |
-| Container and builtin subscripts | Untyped `Array` / `Dictionary`; `Pool*Array`; literal-expression and runtime-value completion guesses | `Array[T]`, `Dictionary[K, V]` (4.4+); `get_children(): Node[]` in the catalog; `Packed*Array`; typed-array element-return methods; literal-expression and analyzer-defined scalar results | Both profiles select literal elements by known array index or dictionary key, including negative array indices and folded constant integer keys, preserving inferred aliases and cross-file origins. Fixed pool/packed and typed-container elements plus stable scalar results are inferred; Godot 4 typed-array accessors return their element. Dynamic keys, untyped containers without a supported origin and mutation analysis remain unresolved. |
+| Container and builtin subscripts | Untyped `Array` / `Dictionary`; `Pool*Array`; literal-expression and runtime-value completion guesses | `Array[T]`, `Dictionary[K, V]` (4.4+); `get_children(): Node[]` in the catalog; `Packed*Array`; typed-array element-return methods; literal-expression and analyzer-defined scalar results | Both profiles select literal elements by known array index or dictionary key, including negative array indices and folded constant integer keys, preserving inferred aliases and cross-file origins. Fixed pool/packed and typed-container elements plus stable scalar results are inferred; Godot 4 typed-array accessors return their element. A `get_children()` endpoint subscript or `get_child(<endpoint>)` call on the scene root narrows to the sole proven direct child of the attached scene; several children, internal children, a shadowed method or a runtime index stay unresolved. Dynamic keys, untyped containers without a supported origin and mutation analysis remain unresolved. |
 | Casts and value constructors | Cast target type; `Quat`, `Pool*Array` builtins | Cast target type; `Quaternion`, `Packed*Array`, `StringName` builtins | Bounded `as` targets, scalar literals, builtin constructors and catalog-declared utility results share query inference; argument and cast compatibility validation remains incomplete |
 | Operator result types | No `**`; `Quat` float scaling; no inverse vector/transform product or unary `+Color` | `**`; integer vector/float promotion; inverse vector/transform products; unary `+Color` | Versioned Variant signatures for scalar and supported math types; invalid or unsupported pairs stay unresolved. Result propagation does not replace operator validation. |
 | Declaration syntax | `export(...)`, `onready`, RPC modifiers; `static func` only | `@export`, `@onready`, `@rpc`; `static func` and `static var` | Shared declaration parser accepts both and records `static` on functions and variables; generation diagnostics report `static var` under Godot 3 as `godot3/static-var` and flag the other generation's forms |
