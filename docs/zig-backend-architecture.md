@@ -1542,8 +1542,10 @@ it is in the same file and is never reassigned. A typed constant and Godot 4's `
 fold like an untyped one, and a fully parenthesized expression folds like its content. A constant from
 another function, one declared later, a constant whose branch or loop suite has closed, and any
 reassigned name stay unproven, as do class members and other runtime-computed paths. A function-local
-`var` holding a provable string folds only while it stays in scope and is never reassigned, and the
-nearest declaration of a name wins. Redundant grouping parentheses and `NodePath(...)` wrappers are
+`var` initialized with a provable string expression also folds when declared at the function-body
+indent and never assigned again before the use; declarations inside branches or loops, class-level
+variables and values with runtime initializers stay unproven. The nearest declaration of a name wins.
+Redundant grouping parentheses and `NodePath(...)` wrappers are
 peeled iteratively in both the workspace path fold and the dynamic-scene fold, so their nesting
 depth does not consume native call stack; regression tests check 1,000-level paths in both Godot
 profiles, including a helper-bound segment and the conservative result when a wrapper is incomplete

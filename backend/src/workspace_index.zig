@@ -2018,7 +2018,10 @@ pub const Store = struct {
             declaration -= 1;
             if ((!is(file, declaration, "const") and !is(file, declaration, "var")) or declaration + 1 >= tokens.len) continue;
             if (!std.mem.eql(u16, text(file, declaration + 1), name)) continue;
-            if (!is(file, declaration, "const") or !visibleConstant(file, declaration, index)) return null;
+            const constant = is(file, declaration, "const");
+            if (constant) {
+                if (!visibleConstant(file, declaration, index)) return null;
+            } else if (!visibleLocal(file, declaration, index)) return null;
             const end = lineEnd(file, declaration);
             var value_start = declaration + 2;
             if (value_start < end and is(file, value_start, ":")) {
@@ -2047,6 +2050,12 @@ pub const Store = struct {
     /// do not carry across either.
     fn visibleConstant(file: *const File, declaration: usize, index: usize) bool {
         if (classLevel(file, declaration)) return true;
+        return visibleLocal(file, declaration, index);
+    }
+
+    /// True when a local binding is declared at the function body indent and
+    /// remains in that function's scope at the use site.
+    fn visibleLocal(file: *const File, declaration: usize, index: usize) bool {
         const tokens = file.snapshot.tokens;
         var function: ?usize = null;
         for (tokens, 0..) |_, cursor| {
@@ -5378,10 +5387,15 @@ test "static scene path constants respect the nearest declaration and scope" {
             .{ "", "\tconst PATH = \"Inner\"\n", true },
             .{ "", "\tconst PATH: String = \"Inner\"\n", true },
             .{ "", "\tconst PATH := \"Inner\"\n", true },
+            .{ "", "\tvar PATH = \"Inner\"\n", true },
+            .{ "", "\tvar PATH: String = \"Inner\"\n", true },
+            .{ "", "\tvar PATH = \"Inner\"\n\tPATH += \"Other\"\n", false },
             .{ "", "\tvar PATH = runtime_path\n", false },
             .{ "", "\tconst PATH = runtime_path\n", false },
             .{ "func other():\n\tconst PATH = \"Inner\"\n", "", false },
+            .{ "func other():\n\tvar PATH = \"Inner\"\n", "", false },
             .{ "", "\tif flag:\n\t\tconst PATH = \"Inner\"\n", false },
+            .{ "", "\tif flag:\n\t\tvar PATH = \"Inner\"\n", false },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nconst PATH = \"Outer\"\n" ++
                 case[0] ++ "func run():\n" ++ case[1] ++ "\tget_node(PATH).marker\n");
