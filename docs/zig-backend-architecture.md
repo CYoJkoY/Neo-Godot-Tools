@@ -1551,7 +1551,14 @@ depth does not consume native call stack; regression tests check 1,000-level pat
 profiles, including a helper-bound segment and the conservative result when a wrapper is incomplete
 or its binding is missing. A path concatenated from many `+` segments is folded iteratively too, so
 its length is bounded by the source rather than by the lookup budget; a regression test folds 100
-segments under a 64-token budget in both Godot profiles. Known escapes are
+segments under a 64-token budget in both Godot profiles. Dynamic-scene path aliases
+also follow declaration initializers iteratively, consuming one lookup-budget step
+per alias while preserving visibility, shadowing, reassignment and helper-binding
+checks. Tests cover 1,500-link class-constant and local-variable chains, including
+`NodePath(...)` wrappers, in both Godot profiles; a 100-link chain fits a 128-step
+budget and an exhausted budget returns an unproven path. This removes native
+recursion along plain alias chains; nested compound expressions still use the
+source-derived lookup budget. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
