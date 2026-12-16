@@ -348,6 +348,12 @@ fn contains(operation: Binary) bool {
     return packedArrayContains(operation);
 }
 
+fn xorOperand(name: []const u8, godot3: bool) bool {
+    if (godot3) return true;
+    return std.mem.eql(u8, name, "bool") or std.mem.eql(u8, name, "int") or
+        std.mem.eql(u8, name, "float") or objectLike(name, false);
+}
+
 fn result(context: Context, kind: Kind, operation: Binary) ?[]const u8 {
     const same = std.mem.eql(u8, operation.left, operation.right);
     const numbers = numeric(operation.left) and numeric(operation.right);
@@ -356,11 +362,9 @@ fn result(context: Context, kind: Kind, operation: Binary) ?[]const u8 {
         .logical => return "bool",
         .xor => {
             if (operation.godot3) return "bool";
-            const supported = [_][]const u8{ "Nil", "bool", "int", "float", "Object" };
-            for (supported) |name| {
-                if (std.mem.eql(u8, operation.left, name)) {
-                    for (supported) |other| if (std.mem.eql(u8, operation.right, other)) return "bool";
-                }
+            if (std.mem.eql(u8, operation.left, "Nil") and std.mem.eql(u8, operation.right, "Nil")) return null;
+            if (std.mem.eql(u8, operation.left, "Nil") or xorOperand(operation.left, false)) {
+                if (std.mem.eql(u8, operation.right, "Nil") or xorOperand(operation.right, false)) return "bool";
             }
             return null;
         },
@@ -425,8 +429,10 @@ test "logical xor follows each generation's registered Variant signatures" {
         .{ .left = "NodePath", .right = "Vector3", .godot3 = true, .expected = "bool" },
         .{ .left = "Nil", .right = "Object", .godot3 = true, .expected = "bool" },
         .{ .left = "Nil", .right = "Object", .godot3 = false, .expected = "bool" },
+        .{ .left = "Nil", .right = "Nil", .godot3 = false, .expected = null },
         .{ .left = "bool", .right = "float", .godot3 = false, .expected = "bool" },
         .{ .left = "int", .right = "Object", .godot3 = false, .expected = "bool" },
+        .{ .left = "Node", .right = "Resource", .godot3 = false, .expected = "bool" },
         .{ .left = "String", .right = "String", .godot3 = false, .expected = null },
         .{ .left = "NodePath", .right = "Vector3", .godot3 = false, .expected = null },
     };
