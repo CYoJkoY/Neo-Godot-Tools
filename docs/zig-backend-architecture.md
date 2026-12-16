@@ -1323,7 +1323,7 @@ not a path. An argument formed by adding plain string literals and
 `const NAME = <string expression>` constants is folded to its static path, and `%` formatting folds
 when its base and every argument are provable (`"Panel/%s" % NAME`, one array element per placeholder,
 `%%` for a literal percent), with `+` binding looser than `%`. Supported directives are `%s` (string,
-boolean as `true`/`false`, or integer in decimal), `%c` (a character), `%d`, `%o`, `%x`, `%X` (integer in decimal, octal or
+boolean as `true`/`false` on Godot 4 and `True`/`False` on Godot 3, or integer in decimal), `%c` (a character), `%d`, `%o`, `%x`, `%X` (integer in decimal, octal or
 hexadecimal), `%f` (a float, only when its requested precision is exactly representable) and, on
 Godot 4, `%u` (unsigned decimal). Flags (`-`, `+`, `0`, and `u` on Godot 4), field width and precision
 are applied with the engine's `String::sprintf` rules; integer arguments may be optionally signed
@@ -1534,7 +1534,8 @@ internal mode>])` attach the same way, including through a literal parent such a
 `const NAME = <string expression>` constants is folded to its static path. String formatting is
 folded too when both sides are provable: `"Panel/%s" % NAME` substitutes a string argument (or one
 element of an array literal per placeholder), `%%` is a literal percent, and `+` binds looser than `%`
-(`"Panel/" + "%s" % NAME`). Supported `%s` arguments include strings, booleans (`true`/`false`),
+(`"Panel/" + "%s" % NAME`). Supported `%s` arguments include strings, booleans (`true`/`false`, or
+`True`/`False` under Godot 3's Variant-to-String rules),
 integers in decimal and floats whose Variant-to-String output is exact at the engine's default
 precision; `%d`, `%o`,
 `%x`, `%X`, `%c` (string, integer, or finite float truncated to a valid character code) and `%f`

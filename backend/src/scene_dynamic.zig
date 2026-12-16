@@ -3297,6 +3297,19 @@ test "dynamic path formatting chains fold iteratively past the lookup budget" {
         defer allocator.free(folded);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
 
+        // Godot 3 capitalizes the Variant-to-String conversion of a boolean,
+        // Godot 4 prints it lowercase.
+        const boolean_source = std.unicode.utf8ToUtf16LeStringLiteral("\"Panel/%s/%s\" % [true, false]");
+        const boolean_tokens = try lexer.lex(allocator, boolean_source);
+        defer allocator.free(boolean_tokens);
+        walk.input = .{ .source = boolean_source, .tokens = boolean_tokens, .files = files };
+        const boolean_folded = (try walk.staticPathExpression(0, boolean_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(boolean_folded);
+        try std.testing.expectEqualSlices(u16, if (godot3)
+            std.unicode.utf8ToUtf16LeStringLiteral("Panel/True/False")
+        else
+            std.unicode.utf8ToUtf16LeStringLiteral("Panel/true/false"), boolean_folded);
+
         const left_associative = std.unicode.utf8ToUtf16LeStringLiteral("\"%%s%s\" % \"x%s\" % [\"A\", (\"%s\" % \"B\")]");
         const left_tokens = try lexer.lex(allocator, left_associative);
         defer allocator.free(left_tokens);
@@ -3304,14 +3317,6 @@ test "dynamic path formatting chains fold iteratively past the lookup budget" {
         const left_folded = (try walk.staticPathExpression(0, left_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
         defer allocator.free(left_folded);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("AxB"), left_folded);
-
-        const boolean_source = std.unicode.utf8ToUtf16LeStringLiteral("\"Panel/%s/%s\" % [true, false]");
-        const boolean_tokens = try lexer.lex(allocator, boolean_source);
-        defer allocator.free(boolean_tokens);
-        walk.input = .{ .source = boolean_source, .tokens = boolean_tokens, .files = files };
-        const boolean_folded = (try walk.staticPathExpression(0, boolean_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
-        defer allocator.free(boolean_folded);
-        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel/true/false"), boolean_folded);
 
         const invalid_source = std.unicode.utf8ToUtf16LeStringLiteral("\"%s\" % \"%s\" % unknown");
         const invalid_tokens = try lexer.lex(allocator, invalid_source);
