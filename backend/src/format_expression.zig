@@ -155,7 +155,11 @@ fn formattedString(allocator: std.mem.Allocator, argument: Argument, spec: Spec,
         .string => |value| value,
         .integer => |value| signedText(&buffer, value, 10, false),
         .float => |value| try variantFloatString(allocator, value, godot3),
-        .boolean => |value| if (value) std.unicode.utf8ToUtf16LeStringLiteral("true") else std.unicode.utf8ToUtf16LeStringLiteral("false"),
+        // Godot 3's `Variant::stringify` capitalizes booleans (`True`/`False`);
+        // Godot 4 prints them lowercase.
+        .boolean => |value| if (godot3)
+            if (value) std.unicode.utf8ToUtf16LeStringLiteral("True") else std.unicode.utf8ToUtf16LeStringLiteral("False")
+        else if (value) std.unicode.utf8ToUtf16LeStringLiteral("true") else std.unicode.utf8ToUtf16LeStringLiteral("false"),
     };
     const text = owned orelse return null;
     defer switch (argument) {
@@ -505,7 +509,10 @@ test "format expressions substitute the exactly reproducible directives" {
     // `%s` prints an integer in decimal, like Variant-to-String conversion.
     try expectFormat(false, "1", literal("%s"), &.{.{ .integer = 1 }});
     try expectFormat(false, "true", literal("%s"), &.{.{ .boolean = true }});
-    try expectFormat(true, "false", literal("%s"), &.{.{ .boolean = false }});
+    try expectFormat(false, "false", literal("%s"), &.{.{ .boolean = false }});
+    // Godot 3 capitalizes the Variant-to-String conversion of a boolean.
+    try expectFormat(true, "True", literal("%s"), &.{.{ .boolean = true }});
+    try expectFormat(true, "False", literal("%s"), &.{.{ .boolean = false }});
     try expectFormat(false, "1.5", literal("%s"), &.{.{ .float = 1.5 }});
     try expectFormat(true, "0.125", literal("%s"), &.{.{ .float = 0.125 }});
     try expectUnproven(false, literal("%s"), &.{.{ .float = 0.1 }});
