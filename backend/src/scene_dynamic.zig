@@ -2791,6 +2791,7 @@ const Walk = struct {
             name
         else
             try self.joinPath(parent, name);
+        try self.restoreSubtree(child);
         // The variable now names the attached node rather than the aliased
         // scene node, so it must appear in the dynamic graph.
         result.nodes.items[child].path_alias = false;
@@ -2818,6 +2819,26 @@ const Walk = struct {
         path[parent.len] = '/';
         @memcpy(path[parent.len + 1 ..], name);
         return path;
+    }
+
+    fn restoreSubtree(self: *Walk, root: usize) std.mem.Allocator.Error!void {
+        const nodes = self.result.nodes.items;
+        var remaining = nodes.len;
+        while (remaining > 0) : (remaining -= 1) {
+            var changed = false;
+            for (nodes, 0..) |node, index| {
+                if (index == root or node.destroyed or node.path != null or node.path_alias or node.readable_name) continue;
+                const parent_index = node.parent orelse continue;
+                if (parent_index >= nodes.len) continue;
+                const parent = nodes[parent_index];
+                if (parent.destroyed or parent.readable_name) continue;
+                const parent_path = parent.path orelse continue;
+                const name = node.name orelse continue;
+                self.result.nodes.items[index].path = try self.joinPath(parent_path, name);
+                changed = true;
+            }
+            if (!changed) break;
+        }
     }
 
     /// `remove_child(child)`, `child.remove_child(grandchild)` and the
@@ -2873,7 +2894,6 @@ const Walk = struct {
             if (index != root and !inside) continue;
             node.path = null;
             node.path_alias = false;
-            node.readable_name = false;
         }
     }
 
