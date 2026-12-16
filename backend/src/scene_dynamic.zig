@@ -2564,13 +2564,18 @@ const Walk = struct {
             var dot = call;
             while (dot + 2 < end) : (dot += 1) {
                 if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred") or input.is(dot + 1, "remove_child")) or !input.is(dot + 2, "(")) continue;
-                // Godot 4 also writes the deferred attachment as a method call:
+                // Godot 4 also writes deferred child mutations as method calls:
                 // `add_child.call_deferred(child)` or
-                // `$Panel.add_child.call_deferred(child)`. The receiver before
-                // `add_child` is the parent path, never the child.
-                if (input.is(dot + 1, "call_deferred") and dot != call and input.is(dot - 1, "add_child")) {
+                // `$Panel.remove_child.call_deferred(child)`. The receiver
+                // before the method is the parent path, never the child.
+                if (input.is(dot + 1, "call_deferred") and dot != call and
+                    (input.is(dot - 1, "add_child") or input.is(dot - 1, "remove_child")))
+                {
                     const deferred_parent = if (dot == call + 1) parent else (try self.nodePath(call, dot - 2)) orelse return false;
-                    return self.methodDeferredAttach(dot + 1, end, deferred_parent, first, depth);
+                    if (input.is(dot - 1, "add_child")) {
+                        return self.methodDeferredAttach(dot + 1, end, deferred_parent, first, depth);
+                    }
+                    return self.methodDeferredDetach(dot + 1, end, deferred_parent, first, depth);
                 }
                 const close = self.matching(dot + 2, end) orelse return false;
                 if (close != end - 1) return false;
@@ -2808,6 +2813,14 @@ const Walk = struct {
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
         return self.deferredArguments(call, close, call + 2, parent, first, depth);
+    }
+
+    fn methodDeferredDetach(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (!input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        return self.detachArguments(close, call, parent, first, depth, call + 2);
     }
 
     fn deferredArguments(self: *Walk, call: usize, close: usize, args_start: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
