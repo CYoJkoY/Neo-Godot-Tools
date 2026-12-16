@@ -1525,8 +1525,9 @@ final suffix against the merged scene graph, reading the separator from
 `editor/naming/node_name_num_separator` (Godot 4) or `node/name_num_separator` (Godot 3) in the
 project file (`0` none, `1` space, `2` `_`, `3` `-`). Without `true` a colliding name gets the
 engine's global `@Name@N` counter, which is not statically known, so the attachment stays unproven.
-`call_deferred("add_child", child)` and `call_deferred("add_child", child, <literal bool>[, <literal
-internal mode>])` attach the same way, including through a literal parent such as
+The readable-name flag may be a boolean literal or a helper parameter bound to a statically known
+boolean argument/default; other expressions stay unproven. `call_deferred("add_child", child)` and
+`call_deferred("add_child", child, <proven bool>[, <literal internal mode>])` attach the same way, including through a literal parent such as
 `$Panel.call_deferred(...)`. A chained parent such as `$Panel.get_node("Marker")` or
 `get_node("Panel").get_node("Marker")` resolves to the same path before the child is joined, so
 `$Panel.get_node("Marker").add_child(child)` attaches under `Panel/Marker`. A `get_node` or

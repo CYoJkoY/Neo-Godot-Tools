@@ -275,6 +275,7 @@ const Input = struct {
         if (self.is(name, "INTERNAL_MODE_FRONT") or self.is(name, "INTERNAL_MODE_BACK")) return true;
         return null;
     }
+
 };
 
 const Binding = struct {
@@ -2769,8 +2770,10 @@ const Walk = struct {
         var internal = false;
         if (total >= 2) {
             const readable = args.get(1) orelse return false;
-            if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
-            force = input.is(readable.start, "true");
+            force = switch (self.scalarExpression(readable.start, readable.end) orelse return false) {
+                .boolean => |value| value,
+                else => return false,
+            };
         }
         if (total == 3) {
             const internal_arg = args.get(2) orelse return false;
@@ -2841,8 +2844,10 @@ const Walk = struct {
         var internal = false;
         if (total >= 2) {
             const readable = args.get(1) orelse return false;
-            if (readable.end != readable.start + 1 or !(input.is(readable.start, "true") or input.is(readable.start, "false"))) return false;
-            force = input.is(readable.start, "true");
+            force = switch (self.scalarExpression(readable.start, readable.end) orelse return false) {
+                .boolean => |value| value,
+                else => return false,
+            };
         }
         if (total == 3) {
             const internal_arg = args.get(2) orelse return false;
