@@ -6872,6 +6872,8 @@ test "dynamic scene remove_child detaches a proven subtree and allows reattachme
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tremove_child(child)\n\t$Panel.add_child(child)\n", .expression = "$Panel/Runtime.marker", .expected = true },
             // Attached descendants leave the tree with their parent.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Outer\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Inner\"\n\tchild.add_child(nested)\n\tremove_child(child)\n", .expression = "$Outer/Inner.marker", .expected = false },
+            // Reattaching that parent restores the proven paths of its named descendants.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Outer\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Inner\"\n\tchild.add_child(nested)\n\tremove_child(child)\n\t$Panel.add_child(child)\n", .expression = "$Panel/Outer/Inner.marker", .expected = true },
             // The deferred form behaves the same.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tcall_deferred(\"remove_child\", child)\n", .expression = "$Runtime.marker", .expected = false },
             // A deferred removal from a different parent is an engine error.
