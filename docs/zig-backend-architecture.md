@@ -1549,7 +1549,9 @@ Redundant grouping parentheses and `NodePath(...)` wrappers are
 peeled iteratively in both the workspace path fold and the dynamic-scene fold, so their nesting
 depth does not consume native call stack; regression tests check 1,000-level paths in both Godot
 profiles, including a helper-bound segment and the conservative result when a wrapper is incomplete
-or its binding is missing. Known escapes are
+or its binding is missing. A path concatenated from many `+` segments is folded iteratively too, so
+its length is bounded by the source rather than by the lookup budget; a regression test folds 100
+segments under a 64-token budget in both Godot profiles. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
