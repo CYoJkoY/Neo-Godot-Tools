@@ -502,22 +502,14 @@ const Walk = struct {
         return null;
     }
 
-    /// Resolves a plain identifier used as a path segment to the value of the
-    /// nearest `const NAME = <string expression>` in the same file. A class
-    /// constant or a function-local constant at the queried indent is
-    /// followed; a constant from another function or suite does not carry
-    /// across scopes. A declaration after the use, a nearer `var` that shadows
-    /// the constant or a reassigned name stays unproven. The result is owned
-    /// by the caller.
-    fn constantPath(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+    fn pathValueBounds(self: *Walk, index: usize) ?struct { start: usize, end: usize } {
         const input = self.input;
         const tokens = input.tokens;
-        if (depth >= self.token_budget) return null;
-        if (tokens[index].kind != .identifier) return null;
+        if (index >= tokens.len or tokens[index].kind != .identifier) return null;
         const name = input.text(index);
         const found = self.nearestDeclaration(name, index) orelse return null;
-        if (!found.constant) return null;
         const declaration = found.index;
+        if (!found.constant and self.classLevel(declaration)) return null;
         if (!self.visibleConstant(declaration, index)) return null;
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
@@ -526,31 +518,7 @@ const Walk = struct {
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
-        return try self.staticPathExpression(value_start + 1, end, depth + 1);
-    }
-
-    /// Resolves a plain identifier used as a path segment to the nearest
-    /// function-local `var NAME = <string expression>` that is still in scope
-    /// and never reassigned. Class members are handled as nodes rather than
-    /// folded here, so only locals participate. The result is owned by the
-    /// caller.
-    fn localPathValue(self: *Walk, index: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
-        const input = self.input;
-        const tokens = input.tokens;
-        if (depth >= self.token_budget or tokens[index].kind != .identifier) return null;
-        const name = input.text(index);
-        const found = self.nearestDeclaration(name, index) orelse return null;
-        if (found.constant) return null;
-        const declaration = found.index;
-        if (self.classLevel(declaration) or !self.visibleConstant(declaration, index)) return null;
-        const end = self.lineEnd(declaration);
-        var value_start = declaration + 2;
-        if (value_start < end and input.is(value_start, ":")) {
-            value_start = typeEnd(input, value_start + 1, end) orelse return null;
-        }
-        if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
-        if (self.reassigned(name, value_start + 1)) return null;
-        return try self.staticPathExpression(value_start + 1, end, depth + 1);
+        return .{ .start = value_start + 1, .end = end };
     }
 
     /// True when a `const` declaration is visible at `index`: either a class
@@ -649,30 +617,40 @@ const Walk = struct {
     /// owned string.
     fn staticPathExpression(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
-        if (depth >= self.token_budget) return null;
         var start = begin;
         var stop = end;
-        while (start < stop) {
-            if (input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
-                start += 1;
-                stop -= 1;
+        var steps = depth;
+        while (steps < self.token_budget) : (steps += 1) {
+            while (start < stop) {
+                if (input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+                    start += 1;
+                    stop -= 1;
+                    continue;
+                }
+                if (input.is(start, "NodePath") and start + 1 < stop and input.is(start + 1, "(") and
+                    self.matching(start + 1, stop) == stop - 1)
+                {
+                    start += 2;
+                    stop -= 1;
+                    continue;
+                }
+                break;
+            }
+            if (start >= stop) return null;
+            if (stop == start + 1 and input.tokens[start].kind == .identifier) {
+                if (input.bindingString(start)) |bound| return try self.allocator.dupe(u16, bound);
+                const bounds = self.pathValueBounds(start) orelse return null;
+                start = bounds.start;
+                stop = bounds.end;
                 continue;
             }
-            if (input.is(start, "NodePath") and start + 1 < stop and input.is(start + 1, "(") and
-                self.matching(start + 1, stop) == stop - 1)
-            {
-                start += 2;
-                stop -= 1;
-                continue;
-            }
-            break;
+            return self.pathExpressionValue(start, stop, steps);
         }
-        if (start >= stop) return null;
-        // A helper parameter bound at the call site shadows a class constant
-        // of the same name, so the binding is checked before the declaration.
-        if (stop == start + 1 and input.tokens[start].kind == .identifier) {
-            if (input.bindingString(start)) |bound| return try self.allocator.dupe(u16, bound);
-        }
+        return null;
+    }
+
+    fn pathExpressionValue(self: *Walk, start: usize, stop: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
         // `+` binds loosest, so the rightmost one is the root of the
         // expression. Fold every segment iteratively so a long path assembled
         // from literals does not consume the native call stack.
@@ -722,8 +700,7 @@ const Walk = struct {
         if (input.tokens[start].kind == .string) {
             return self.quotedPath(input.text(start));
         }
-        if (try self.constantPath(start, depth + 1)) |path| return path;
-        return self.localPathValue(start, depth + 1);
+        return null;
     }
 
     /// True when the `(` at `begin` closes exactly at `end - 1`.
@@ -3004,5 +2981,58 @@ test "dynamic path concatenation folds iteratively past the lookup budget" {
         defer allocator.free(invalid_tokens);
         walk.input = .{ .source = invalid_source, .tokens = invalid_tokens, .files = files };
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 1, 0));
+    }
+}
+
+test "dynamic path aliases use one budget step without native recursion" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        inline for (.{ true, false }) |local| {
+            for ([_]usize{ 100, 1500 }) |links| {
+                var source: std.ArrayList(u16) = .empty;
+                defer source.deinit(allocator);
+                try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("const PATH0 = \"Panel\"\n"));
+                if (local) try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n"));
+                for (1..links + 1) |index| {
+                    const line = try std.fmt.allocPrint(allocator, "{s}{s} PATH{d} = NodePath((PATH{d}))\n", .{ if (local) "\t" else "", if (local) "var" else "const", index, index - 1 });
+                    defer allocator.free(line);
+                    const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+                    defer allocator.free(units);
+                    try source.appendSlice(allocator, units);
+                }
+                if (!local) try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n"));
+                const query = try std.fmt.allocPrint(allocator, "\tPATH{d}", .{links});
+                defer allocator.free(query);
+                const query_units = try std.unicode.utf8ToUtf16LeAlloc(allocator, query);
+                defer allocator.free(query_units);
+                try source.appendSlice(allocator, query_units);
+                const tokens = try lexer.lex(allocator, source.items);
+                defer allocator.free(tokens);
+                const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+                var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+                var walk = Walk{
+                    .allocator = allocator,
+                    .input = .{ .source = source.items, .tokens = tokens, .files = files },
+                    .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+                    .result = &result,
+                    .parameters = .empty,
+                    .token_budget = if (links == 100) 128 else tokens.len,
+                };
+                const folded = (try walk.staticPathExpression(tokens.len - 2, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+                defer allocator.free(folded);
+                try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
+                walk.token_budget = links;
+                try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(tokens.len - 2, tokens.len - 1, 0));
+            }
+        }
     }
 }
