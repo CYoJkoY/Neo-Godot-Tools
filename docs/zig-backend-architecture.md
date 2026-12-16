@@ -1595,8 +1595,9 @@ wrappers are stripped iteratively, so their supported depth grows with the token
 than stopping at a fixed nesting cap; a partial wrap such as `(a) + (b)` is not a single
 construction and stays unproven.
 Godot 4's `add_child.call_deferred(child)` and
-`$Panel.add_child.call_deferred(child, <literal bool>)` method forms are equivalent and follow the
-same conservative argument rules; computed flags and non-`add_child` methods remain unproven.
+`$Panel.add_child.call_deferred(child, <proven bool>)` method forms are equivalent and follow the
+same conservative argument rules (the flag may be a literal or a helper-bound value); unproven
+flags and non-`add_child` methods remain unproven.
 Top-level attachment helpers and factories can contribute recursively when
 every traversed step stays explicit; attachment helpers may also be inherited from a base script in
 the same project tree, and factories are followed across inherited scripts the same way: the factory
