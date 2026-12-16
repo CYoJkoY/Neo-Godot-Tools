@@ -2530,6 +2530,9 @@ const Walk = struct {
             // `child.reparent(new_parent)` keeps the child's own name and only
             // changes its parent path.
             if (input.is(begin + 1, ".") and input.is(begin + 2, "reparent")) {
+                if (input.is(begin + 3, ".") and input.is(begin + 4, "call_deferred")) {
+                    return self.methodDeferredReparent(end, begin + 4, begin + 2, node_index, first, depth);
+                }
                 return self.reparent(end, begin + 2, node_index, first, depth);
             }
             // `child.free()` destroys the node and its subtree immediately.
@@ -3015,7 +3018,6 @@ const Walk = struct {
     /// unproven there.
     fn reparent(self: *Walk, end: usize, call: usize, child_index: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
-        const result = self.result;
         if (input.files.godot3) return false;
         if (!input.is(call + 1, "(")) return false;
         const close = self.matching(call + 1, end) orelse return false;
@@ -3023,12 +3025,34 @@ const Walk = struct {
         const args = Segments{ .input = input, .begin = call + 2, .end = close };
         const total = args.count() orelse return false;
         if (total != 1 and total != 2) return false;
-        if (total == 2) {
-            // `keep_global_transform` only moves the transform, never the path.
-            const flag = args.get(1) orelse return false;
-            if (flag.end != flag.start + 1 or !(input.is(flag.start, "true") or input.is(flag.start, "false"))) return false;
-        }
+        if (!try self.validReparentFlag(args, total)) return false;
         const parent = args.get(0) orelse return false;
+        return self.reparentTo(parent, call, child_index, first, depth);
+    }
+
+    fn methodDeferredReparent(self: *Walk, end: usize, call: usize, reparent_call: usize, child_index: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (input.files.godot3 or !input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        const total = args.count() orelse return false;
+        if (total != 1 and total != 2) return false;
+        if (!try self.validReparentFlag(args, total)) return false;
+        const parent = args.get(0) orelse return false;
+        return self.reparentTo(parent, reparent_call, child_index, first, depth);
+    }
+
+    fn validReparentFlag(self: *const Walk, args: Segments, total: usize) std.mem.Allocator.Error!bool {
+        if (total == 1) return true;
+        // `keep_global_transform` only moves the transform, never the path.
+        const flag = args.get(1) orelse return false;
+        return flag.end == flag.start + 1 and (self.input.is(flag.start, "true") or self.input.is(flag.start, "false"));
+    }
+
+    fn reparentTo(self: *Walk, parent: receiver.Bounds, call: usize, child_index: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        const result = self.result;
         const child = result.nodes.items[child_index].alias_of orelse child_index;
         const node = &result.nodes.items[child];
         const previous_raw = node.path orelse return false;
