@@ -791,6 +791,12 @@ const Walk = struct {
             return .{ .float = if (sign.?) -value else value };
         }
         if (sign != null) return null;
+        if (self.scalarExpression(argument_start, argument_end)) |value| switch (value) {
+            .boolean => |boolean| return .{ .boolean = boolean },
+            .integer => |integer| return .{ .integer = integer },
+            .float => |float| return .{ .float = float },
+            .string => {},
+        };
         if (argument_end == argument_start + 1) {
             if (try self.constantIntegerValue(argument_start)) |value| return .{ .integer = value };
             // A lone string atom, alias or path-prefixed literal folds here
@@ -855,7 +861,7 @@ const Walk = struct {
         defer {
             for (arguments.items) |argument| switch (argument) {
                 .string => |value| self.allocator.free(value),
-                .integer, .float => {},
+                .integer, .float, .boolean => {},
             };
             arguments.deinit(self.allocator);
         }
@@ -3298,6 +3304,14 @@ test "dynamic path formatting chains fold iteratively past the lookup budget" {
         const left_folded = (try walk.staticPathExpression(0, left_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
         defer allocator.free(left_folded);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("AxB"), left_folded);
+
+        const boolean_source = std.unicode.utf8ToUtf16LeStringLiteral("\"Panel/%s/%s\" % [true, false]");
+        const boolean_tokens = try lexer.lex(allocator, boolean_source);
+        defer allocator.free(boolean_tokens);
+        walk.input = .{ .source = boolean_source, .tokens = boolean_tokens, .files = files };
+        const boolean_folded = (try walk.staticPathExpression(0, boolean_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(boolean_folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel/true/false"), boolean_folded);
 
         const invalid_source = std.unicode.utf8ToUtf16LeStringLiteral("\"%s\" % \"%s\" % unknown");
         const invalid_tokens = try lexer.lex(allocator, invalid_source);
