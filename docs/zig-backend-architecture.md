@@ -1536,8 +1536,10 @@ another function, one declared later, a constant whose branch or loop suite has 
 reassigned name stay unproven, as do class members and other runtime-computed paths. A function-local
 `var` holding a provable string folds only while it stays in scope and is never reassigned, and the
 nearest declaration of a name wins. Redundant grouping parentheses and `NodePath(...)` wrappers are
-peeled iteratively, so their nesting depth does not consume native call stack; a regression test
-checks a 1,000-level path in both Godot profiles. Known escapes are
+peeled iteratively in both the workspace path fold and the dynamic-scene fold, so their nesting
+depth does not consume native call stack; regression tests check 1,000-level paths in both Godot
+profiles, including a helper-bound segment and the conservative result when a wrapper is incomplete
+or its binding is missing. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays

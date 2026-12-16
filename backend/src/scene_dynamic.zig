@@ -655,23 +655,36 @@ const Walk = struct {
     fn staticPathExpression(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
         const input = self.input;
         if (depth >= self.token_budget) return null;
-        if (begin >= end) return null;
+        var start = begin;
+        var stop = end;
+        while (start < stop) {
+            if (input.is(start, "(") and input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+                start += 1;
+                stop -= 1;
+                continue;
+            }
+            if (input.is(start, "NodePath") and start + 1 < stop and input.is(start + 1, "(") and
+                self.matching(start + 1, stop) == stop - 1)
+            {
+                start += 2;
+                stop -= 1;
+                continue;
+            }
+            break;
+        }
+        if (start >= stop) return null;
         // A helper parameter bound at the call site shadows a class constant
         // of the same name, so the binding is checked before the declaration.
-        if (end == begin + 1 and input.tokens[begin].kind == .identifier) {
-            if (input.bindingString(begin)) |bound| return try self.allocator.dupe(u16, bound);
-        }
-        // A fully parenthesized expression folds like its content.
-        if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) {
-            return self.staticPathExpression(begin + 1, end - 1, depth + 1);
+        if (stop == start + 1 and input.tokens[start].kind == .identifier) {
+            if (input.bindingString(start)) |bound| return try self.allocator.dupe(u16, bound);
         }
         // `+` binds loosest, so the rightmost one is the root of the
         // expression and each side folds on its own.
-        if (self.topLevel(begin, end, "+")) |plus| {
-            if (plus == begin or plus + 1 >= end) return null;
-            const left = (try self.staticPathExpression(begin, plus, depth + 1)) orelse return null;
+        if (self.topLevel(start, stop, "+")) |plus| {
+            if (plus == start or plus + 1 >= stop) return null;
+            const left = (try self.staticPathExpression(start, plus, depth + 1)) orelse return null;
             defer self.allocator.free(left);
-            const right = (try self.staticPathExpression(plus + 1, end, depth + 1)) orelse return null;
+            const right = (try self.staticPathExpression(plus + 1, stop, depth + 1)) orelse return null;
             defer self.allocator.free(right);
             const joined = try self.allocator.alloc(u16, left.len + right.len);
             @memcpy(joined[0..left.len], left);
@@ -680,28 +693,24 @@ const Walk = struct {
         }
         // `%` is left associative and binds tighter than `+`, so the base is
         // everything to its left and the argument everything to its right.
-        if (self.topLevel(begin, end, "%")) |op| {
-            if (op == begin or op + 1 >= end) return null;
-            const base = (try self.staticPathExpression(begin, op, depth + 1)) orelse return null;
+        if (self.topLevel(start, stop, "%")) |op| {
+            if (op == start or op + 1 >= stop) return null;
+            const base = (try self.staticPathExpression(start, op, depth + 1)) orelse return null;
             defer self.allocator.free(base);
-            return self.formatExpression(base, op + 1, end, depth + 1);
-        }
-        if (input.is(begin, "NodePath") and input.is(begin + 1, "(")) {
-            const close = self.matching(begin + 1, end) orelse return null;
-            if (close == end - 1) return self.staticPathExpression(begin + 2, close, depth + 1);
+            return self.formatExpression(base, op + 1, stop, depth + 1);
         }
         // A prefixed NodePath literal such as `^"Panel"` (Godot 4) or
         // `@"Panel"` (Godot 3) is one value built from two tokens, so the
         // whole expression is that string.
-        if (begin + 2 == end and input.prefixedPathLiteral(begin)) {
-            return self.quotedPath(input.text(begin + 1));
+        if (start + 2 == stop and input.prefixedPathLiteral(start)) {
+            return self.quotedPath(input.text(start + 1));
         }
-        if (begin + 1 != end) return null;
-        if (input.tokens[begin].kind == .string) {
-            return self.quotedPath(input.text(begin));
+        if (start + 1 != stop) return null;
+        if (input.tokens[start].kind == .string) {
+            return self.quotedPath(input.text(start));
         }
-        if (try self.constantPath(begin, depth + 1)) |path| return path;
-        return self.localPathValue(begin, depth + 1);
+        if (try self.constantPath(start, depth + 1)) |path| return path;
+        return self.localPathValue(start, depth + 1);
     }
 
     /// True when the `(` at `begin` closes exactly at `end - 1`.
@@ -2879,3 +2888,45 @@ const Walk = struct {
         return self.nodePath(begin, end);
     }
 };
+
+test "dynamic path wrappers preserve helper bindings without spending lookup depth" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        for (0..1000) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("(NodePath("));
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("NAME"));
+        for (0..1000) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("))"));
+        const tokens = try lexer.lex(allocator, source.items);
+        defer allocator.free(tokens);
+        const name = for (tokens, 0..) |token, index| {
+            if (token.kind == .identifier and std.mem.eql(u16, tokenText(.{ .source = source.items, .tokens = tokens }, index), std.unicode.utf8ToUtf16LeStringLiteral("NAME"))) break index;
+        } else return error.TestUnexpectedResult;
+        const bindings = [_]Binding{.{ .name = name, .depth = 0, .value = .{ .string = std.unicode.utf8ToUtf16LeStringLiteral("Panel") } }};
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        var walk = Walk{
+            .allocator = allocator,
+            .input = .{ .source = source.items, .tokens = tokens, .files = files, .bindings = &bindings },
+            .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+            .result = &result,
+            .parameters = .empty,
+            .token_budget = 64,
+        };
+        const folded = (try walk.staticPathExpression(0, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
+        walk.input.bindings = &.{};
+        try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, tokens.len - 1, 0));
+        try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, tokens.len - 2, 0));
+    }
+}
