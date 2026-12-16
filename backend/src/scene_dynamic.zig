@@ -679,7 +679,7 @@ const Walk = struct {
         if (self.topLevel(start, stop, "+")) |plus| {
             if (plus == start or plus + 1 >= stop) return null;
             var joined: std.ArrayList(u16) = .empty;
-            errdefer joined.deinit(self.allocator);
+            defer joined.deinit(self.allocator);
             var segment_start = start;
             var nesting: usize = 0;
             var index = start;
@@ -2998,5 +2998,11 @@ test "dynamic path concatenation folds iteratively past the lookup budget" {
         defer allocator.free(folded);
         try std.testing.expectEqual(100, folded.len);
         for (folded) |unit| try std.testing.expectEqual(@as(u16, 'a'), unit);
+
+        const invalid_source = std.unicode.utf8ToUtf16LeStringLiteral("\"a\" + unknown");
+        const invalid_tokens = try lexer.lex(allocator, invalid_source);
+        defer allocator.free(invalid_tokens);
+        walk.input = .{ .source = invalid_source, .tokens = invalid_tokens, .files = files };
+        try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 1, 0));
     }
 }
