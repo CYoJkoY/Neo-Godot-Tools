@@ -6,7 +6,7 @@ const language = @import("language_completions.zig");
 /// A container key. `string` is already-decoded text (an identifier used as a
 /// dictionary key); `string_token` names a string-literal token that `select`
 /// decodes on demand, so escape handling never leaks allocations into a `Key`.
-pub const Key = union(enum) { nil, integer: i64, string: []const u16, boolean: bool, string_token: usize };
+pub const Key = union(enum) { nil, integer: i64, float: f64, string: []const u16, boolean: bool, string_token: usize };
 
 pub const Query = struct {
     source: []const u16,
@@ -74,7 +74,10 @@ pub const Query = struct {
     fn literalKey(self: Query, index: usize) ?Key {
         const token = self.tokens[index];
         const value = self.text(index);
-        if (token.kind == .number) return .{ .integer = integer(value, self.godot3) orelse return null };
+        if (token.kind == .number) {
+            if (integer(value, self.godot3)) |number| return .{ .integer = number };
+            return .{ .float = floatLiteral(self.allocator, value, self.godot3) orelse return null };
+        }
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("null"))) return .nil;
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("true"))) return .{ .boolean = true };
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("false"))) return .{ .boolean = false };
@@ -459,6 +462,7 @@ fn equal(left: Key, right: Key) bool {
     return switch (left) {
         .nil => true,
         .integer => |value| value == right.integer,
+        .float => |value| value == right.float,
         .boolean => |value| value == right.boolean,
         .string => |value| std.mem.eql(u16, value, right.string),
         .string_token => unreachable,
@@ -584,6 +588,14 @@ test "null is a stable dictionary key in both Godot generations" {
     inline for (.{ true, false }) |godot3| {
         try expectSelectionFor("{null: 10, true: 20}[null]", "10", godot3);
         try expectSelectionFor("{null: 10}[true]", null, godot3);
+    }
+}
+
+test "finite floating point literals are stable dictionary keys" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("{1.5: 10, 2e1: 20}[1.5]", "10", godot3);
+        try expectSelectionFor("{2e1: 20}[20.0]", "20", godot3);
+        try expectSelectionFor("{1e999: 10}[1e999]", null, godot3);
     }
 }
 
