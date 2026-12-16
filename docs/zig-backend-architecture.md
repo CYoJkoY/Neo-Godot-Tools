@@ -1816,7 +1816,9 @@ supported literal origin, unknown elements and `Variant` elements do not produce
 subscript on a scalar script receiver has no element owner. Declared element types propagate
 independently of index expressions, dictionary keys or container literal contents. Outside the
 typed-array methods listed above, container methods declared to return `Variant` leave the element
-unresolved.
+unresolved. Literal dictionary selection recognizes `null` as a stable key alongside integer,
+boolean and decoded string keys in both Godot profiles; computed or otherwise unsupported key
+expressions remain unresolved.
 For Godot 3 `Pool*Array` and Godot 4 `Packed*Array`,
 the catalog type determines the subscript result. For example, `String.split(",")[0]` on a string
 instance yields `String` under either profile, and `PackedVector4Array` yields `Vector4` in 4.5.
@@ -2091,7 +2093,8 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 
 The remaining compiler-level work is a full expression AST and generation-aware semantic analysis
 beyond the bounded Pratt/postfix tree, including complete script/resource types, return inference beyond
-the bounded same-result branch analysis, remaining operator signatures, non-constant container keys, mutation tracking and matching diagnostics.
+the bounded same-result branch analysis, remaining operator signatures, computed container keys,
+mutation tracking and matching diagnostics.
 Concrete types for deferred, conditional or cross-file runtime graph changes and Variant encodings outside the
 supported subset remain outside the scene scan. Uncertain dynamic lookups use the conservative `Node` fallback described above. Multi-root
 projects, concurrent/preemptive request cancellation and the official

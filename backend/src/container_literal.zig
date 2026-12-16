@@ -6,7 +6,7 @@ const language = @import("language_completions.zig");
 /// A container key. `string` is already-decoded text (an identifier used as a
 /// dictionary key); `string_token` names a string-literal token that `select`
 /// decodes on demand, so escape handling never leaks allocations into a `Key`.
-pub const Key = union(enum) { integer: i64, string: []const u16, boolean: bool, string_token: usize };
+pub const Key = union(enum) { nil, integer: i64, string: []const u16, boolean: bool, string_token: usize };
 
 pub const Query = struct {
     source: []const u16,
@@ -75,6 +75,7 @@ pub const Query = struct {
         const token = self.tokens[index];
         const value = self.text(index);
         if (token.kind == .number) return .{ .integer = integer(value, self.godot3) orelse return null };
+        if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("null"))) return .nil;
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("true"))) return .{ .boolean = true };
         if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("false"))) return .{ .boolean = false };
         if (token.kind != .string) return null;
@@ -456,6 +457,7 @@ test "float literals parse long valid spellings and reject non finite values" {
 fn equal(left: Key, right: Key) bool {
     if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
     return switch (left) {
+        .nil => true,
         .integer => |value| value == right.integer,
         .boolean => |value| value == right.boolean,
         .string => |value| std.mem.eql(u16, value, right.string),
@@ -573,9 +575,16 @@ test "literal selection leaves missing dynamic ambiguous and unsupported keys un
     inline for (.{
         "[][0]",                 "{}['missing']",                 "[10][-2]",                       "[10][1]",                                 "[10][true]",
         "[10][index]",           "[10][1.0]",                     "[10][0 + 1]",                    "[10][9223372036854775808]",               "{'name': 1, key: 2}['name']",
-        "[10][1 / 0]",           "[10][9223372036854775807 + 1]", "{'name': 1, 'name': 2}['name']", "{null: 1}[null]",                         "{r'na\\nme': 1}['na\\nme']",
+        "[10][1 / 0]",           "[10][9223372036854775807 + 1]", "{'name': 1, 'name': 2}['name']", "{r'na\\nme': 1}['na\\nme']",
         "{'a\\qb': 1}['a\\qb']", "{'a\\u00': 1}['a\\u00']",       "{'\\ud83d': 1}['\\ud83d']",      "{'\\ud83d\\ud83d': 1}['\\ud83d\\ud83d']",
     }) |input| try expectSelection(input, null);
+}
+
+test "null is a stable dictionary key in both Godot generations" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("{null: 10, true: 20}[null]", "10", godot3);
+        try expectSelectionFor("{null: 10}[true]", null, godot3);
+    }
 }
 
 test "string keys follow each Godot generation's escape rules" {
