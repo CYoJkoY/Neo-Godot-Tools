@@ -1990,7 +1990,7 @@ const Walk = struct {
                 }
                 continue;
             }
-            if (limit != null and try self.branch(begin, cursor, &frames)) continue;
+            if (try self.branch(begin, cursor, &frames)) continue;
             if (!try self.statement(begin, cursor, first, depth)) return false;
             if (self.halted) {
                 self.halted = false;
@@ -2529,6 +2529,10 @@ const Walk = struct {
                 bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
                 if (try self.nodePath(default.start, default.end)) |path| {
                     bindings[index].path = path;
+                    continue;
+                }
+                if (literalValue(self.input, default.start, default.end, self.allocator)) |value| {
+                    bindings[index].value = value;
                     continue;
                 }
                 if (try self.defaultValue(self.input, declaration, depth)) |initializer| {

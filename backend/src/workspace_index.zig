@@ -6437,6 +6437,16 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, parent):\n\tadd_child(child)\n", false },
             .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = preload(\"res://widget.gd\").new()):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
             .{ "\tattach_default()\n\t$Helper.marker\n", "func attach_default(child = null):\n\tadd_child(child)\n", false },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = true):\n\tif enabled:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = false):\n\tif enabled:\n\t\tadd_child(child)\n", false },
+            .{ "\tattach_default(made, false)\n\t$Helper.marker\n", "func attach_default(child, enabled = true):\n\tif enabled:\n\t\tadd_child(child)\n", false },
+            .{ "\tattach_default(made, true)\n\t$Helper.marker\n", "func attach_default(child, enabled = false):\n\tif enabled:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1):\n\tif enabled:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 0.0):\n\tif enabled:\n\t\tadd_child(child)\n", false },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = -1.5):\n\tif enabled:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = missing):\n\tif enabled:\n\t\tadd_child(child)\n", false },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = false):\n\tif enabled:\n\t\tunknown_call()\n\telse:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = true):\n\tenabled = false\n\tif enabled:\n\t\tadd_child(child)\n", false },
             // An inline constructor argument binds a fresh node, so the helper
             // still attaches it; an unprovable expression stays unproven.
             .{ "\tattach(preload(\"res://widget.gd\").new())\n\t$Helper.marker\n", "func attach(child):\n\tchild.name = \"Helper\"\n\tadd_child(child)\n", true },
