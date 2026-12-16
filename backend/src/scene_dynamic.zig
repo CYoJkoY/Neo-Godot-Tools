@@ -2376,41 +2376,29 @@ const Walk = struct {
             }
             if ((name_assignment or name_call) and input.is(begin + 1, ".")) {
                 const folded = (try self.staticPathExpression(name_begin, name_end, depth + 1)) orelse return false;
-                const node = &result.nodes.items[binding.alias_of orelse node_index];
-                if (node.initializer == null) {
-                    self.allocator.free(folded);
-                    return false;
-                }
-                if (folded.len == 0 or std.mem.indexOfAny(u16, folded, &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null) {
-                    self.allocator.free(folded);
-                    return false;
-                }
-                node.name = folded;
-                node.calls_set_name = node.calls_set_name or name_call;
-                node.name_intercepted = node.name_intercepted or name_assignment;
-                // Renaming an attached node after `add_child` is still
-                // statically provable: the node keeps its parent and only the
-                // final segment changes. Path aliases, descendants of the old
-                // path and a name already taken by another node stay unproven.
-                if (node.path) |previous| {
-                    if (node.path_alias) return false;
-                    const name = node.name.?;
-                    const parent = if (std.mem.lastIndexOfScalar(u16, previous, '/')) |slash| previous[0..slash] else previous[0..0];
-                    const separator: usize = if (parent.len == 0) 0 else 1;
-                    const renamed = try self.allocator.alloc(u16, parent.len + separator + name.len);
-                    @memcpy(renamed[0..parent.len], parent);
-                    if (separator == 1) renamed[parent.len] = '/';
-                    @memcpy(renamed[parent.len + separator ..], name);
-                    const self_index = binding.alias_of orelse node_index;
-                    for (result.nodes.items, 0..) |other, other_index| {
-                        if (other_index == self_index) continue;
-                        const path = other.path orelse continue;
-                        if (std.mem.eql(u16, path, renamed)) return false;
-                        if (std.mem.startsWith(u16, path, previous) and (path.len == previous.len or path[previous.len] == '/')) return false;
-                    }
-                    node.path = renamed;
-                }
-                return true;
+                return self.renameNode(node_index, folded, name_call, name_assignment);
+            }
+            const deferred_call = input.is(begin + 2, "call_deferred");
+            const deferred_property = input.is(begin + 2, "set_deferred");
+            if (input.is(begin + 1, ".") and (deferred_call or deferred_property) and input.is(begin + 3, "(") and input.is(end - 1, ")")) {
+                const close = self.matching(begin + 3, end) orelse return false;
+                if (close != end - 1) return false;
+                const args = Segments{ .input = input, .begin = begin + 4, .end = close };
+                if ((args.count() orelse return false) != 2) return false;
+                const method_argument = args.get(0) orelse return false;
+                const value_argument = args.get(1) orelse return false;
+                if (method_argument.end != method_argument.start + 1 or input.tokens[method_argument.start].kind != .string) return false;
+                const method = (try self.quotedPath(input.text(method_argument.start))) orelse return false;
+                defer self.allocator.free(method);
+                const valid_method = if (deferred_call)
+                    std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("set_name"))
+                else
+                    std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("name"));
+                if (!valid_method) return false;
+                const deferred_string_name = value_argument.start + 1 < value_argument.end and input.is(value_argument.start, "&") and !input.files.godot3;
+                const value_start = value_argument.start + @intFromBool(deferred_string_name);
+                const folded = (try self.staticPathExpression(value_start, value_argument.end, depth + 1)) orelse return false;
+                return self.renameNode(node_index, folded, deferred_call, deferred_property);
             }
             // `child.reparent(new_parent)` keeps the child's own name and only
             // changes its parent path.
@@ -2468,6 +2456,38 @@ const Walk = struct {
         if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, parent, first, depth);
         if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
         return self.attach(end, call, parent, first, depth);
+    }
+
+    fn renameNode(self: *Walk, binding_index: usize, folded: []const u16, name_call: bool, name_assignment: bool) std.mem.Allocator.Error!bool {
+        const result = self.result;
+        const node_index = result.nodes.items[binding_index].alias_of orelse binding_index;
+        const node = &result.nodes.items[node_index];
+        if (node.initializer == null or folded.len == 0 or
+            std.mem.indexOfAny(u16, folded, &.{ '/', '\\', ':', '%', '.', '"', '\'', '@', '\n', '\r' }) != null)
+        {
+            self.allocator.free(folded);
+            return false;
+        }
+        node.name = folded;
+        node.calls_set_name = node.calls_set_name or name_call;
+        node.name_intercepted = node.name_intercepted or name_assignment;
+        if (node.path) |previous| {
+            if (node.path_alias) return false;
+            const parent = if (std.mem.lastIndexOfScalar(u16, previous, '/')) |slash| previous[0..slash] else previous[0..0];
+            const separator: usize = if (parent.len == 0) 0 else 1;
+            const renamed = try self.allocator.alloc(u16, parent.len + separator + folded.len);
+            @memcpy(renamed[0..parent.len], parent);
+            if (separator == 1) renamed[parent.len] = '/';
+            @memcpy(renamed[parent.len + separator ..], folded);
+            for (result.nodes.items, 0..) |other, other_index| {
+                if (other_index == node_index) continue;
+                const path = other.path orelse continue;
+                if (std.mem.eql(u16, path, renamed)) return false;
+                if (std.mem.startsWith(u16, path, previous) and (path.len == previous.len or path[previous.len] == '/')) return false;
+            }
+            node.path = renamed;
+        }
+        return true;
     }
 
     /// Follows an attachment helper such as

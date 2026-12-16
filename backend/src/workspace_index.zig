@@ -6517,6 +6517,8 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             // A rename after attachment only changes the last path segment.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\tadd_child(child)\n\tchild.name = \"Second\"\n", .expression = "$Second.marker", .expected = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.call_deferred(\"set_name\", \"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_deferred(\"name\", \"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
             // Godot 4's StringName literal names the node like a plain string.
             // Godot 3 has no StringName literal: `&` is the bitwise operator,
             // so this case only applies to Godot 4.
@@ -6546,7 +6548,6 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case.expected, result.resolved);
             if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
-            if (godot3) break;
         }
     }
 }
