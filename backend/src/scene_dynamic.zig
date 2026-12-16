@@ -682,13 +682,39 @@ const Walk = struct {
             }
             return try joined.toOwnedSlice(self.allocator);
         }
-        // `%` is left associative and binds tighter than `+`, so the base is
-        // everything to its left and the argument everything to its right.
-        if (self.topLevel(start, stop, "%")) |op| {
-            if (op == start or op + 1 >= stop) return null;
-            const base = (try self.staticPathExpression(start, op, depth + 1)) orelse return null;
-            defer self.allocator.free(base);
-            return self.formatExpression(base, op + 1, stop, depth + 1);
+        // `%` binds tighter than `+` and is left associative. Format each
+        // operand in order so a long chain does not recurse once per operator.
+        if (self.topLevel(start, stop, "%") != null) {
+            var current: ?[]const u16 = null;
+            defer if (current) |value| self.allocator.free(value);
+            const format_depth = depth + 1;
+            var segment_start = start;
+            var nesting: usize = 0;
+            var index = start;
+            while (index <= stop) : (index += 1) {
+                if (index < stop and (input.is(index, "(") or input.is(index, "[") or input.is(index, "{"))) {
+                    nesting += 1;
+                    continue;
+                }
+                if (index < stop and (input.is(index, ")") or input.is(index, "]") or input.is(index, "}"))) {
+                    if (nesting == 0) return null;
+                    nesting -= 1;
+                    continue;
+                }
+                if (index < stop and (nesting != 0 or !input.is(index, "%"))) continue;
+                if (segment_start == index or nesting != 0) return null;
+                if (current) |base| {
+                    const formatted = (try self.formatExpression(base, segment_start, index, format_depth)) orelse return null;
+                    self.allocator.free(base);
+                    current = formatted;
+                } else {
+                    current = (try self.staticPathExpression(segment_start, index, format_depth)) orelse return null;
+                }
+                segment_start = index + 1;
+            }
+            const result = current;
+            current = null;
+            return result;
         }
         // A prefixed NodePath literal such as `^"Panel"` (Godot 4) or
         // `@"Panel"` (Godot 3) is one value built from two tokens, so the
@@ -3034,5 +3060,56 @@ test "dynamic path aliases use one budget step without native recursion" {
                 try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(tokens.len - 2, tokens.len - 1, 0));
             }
         }
+    }
+}
+
+test "dynamic path formatting chains fold iteratively past the lookup budget" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        const substitutions = 100;
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\"%s\""));
+        for (0..substitutions) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" % \"%s\""));
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" % \"Panel\""));
+        const tokens = try lexer.lex(allocator, source.items);
+        defer allocator.free(tokens);
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        var walk = Walk{
+            .allocator = allocator,
+            .input = .{ .source = source.items, .tokens = tokens, .files = files },
+            .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+            .result = &result,
+            .parameters = .empty,
+            .token_budget = 64,
+        };
+        const folded = (try walk.staticPathExpression(0, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
+
+        const left_associative = std.unicode.utf8ToUtf16LeStringLiteral("\"%%s%s\" % \"x%s\" % [\"A\", (\"%s\" % \"B\")]");
+        const left_tokens = try lexer.lex(allocator, left_associative);
+        defer allocator.free(left_tokens);
+        walk.input = .{ .source = left_associative, .tokens = left_tokens, .files = files };
+        const left_folded = (try walk.staticPathExpression(0, left_tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(left_folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("AxB"), left_folded);
+
+        const invalid_source = std.unicode.utf8ToUtf16LeStringLiteral("\"%s\" % \"%s\" % unknown");
+        const invalid_tokens = try lexer.lex(allocator, invalid_source);
+        defer allocator.free(invalid_tokens);
+        walk.input = .{ .source = invalid_source, .tokens = invalid_tokens, .files = files };
+        try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 1, 0));
+        try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 2, 0));
     }
 }
