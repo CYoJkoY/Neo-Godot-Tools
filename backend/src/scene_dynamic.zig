@@ -1043,32 +1043,103 @@ const Walk = struct {
         // higher precedence than `or` (both are left associative). Short
         // circuiting still decides one side: a false `and` operand, or a true
         // `or` operand, fixes the result even when the other side is unknown.
-        if (self.topLevel(begin, end, "or")) |op| {
-            if (op == begin or op + 1 >= end) return null;
-            const left = self.conditionTruth(begin, op);
-            if (left != null and left.?) return true;
-            const right = self.conditionTruth(op + 1, end);
-            if (right != null and right.?) return true;
-            return if (left == null or right == null) null else false;
+        // The split is walked with an explicit frame stack so a long chain is
+        // bounded by its source tokens rather than the native call stack.
+        const ConditionFrame = struct {
+            begin: usize,
+            end: usize,
+            operator: enum { atom, or_, and_, not_, group } = .atom,
+            split: usize = 0,
+            left: ?bool = null,
+            stage: enum { start, after_left, after_right, after_unary } = .start,
+        };
+        var frames: std.ArrayList(ConditionFrame) = .empty;
+        defer frames.deinit(self.allocator);
+        frames.append(self.allocator, .{ .begin = begin, .end = end }) catch return null;
+        var value: ?bool = null;
+        while (frames.items.len > 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (frame.stage == .start) {
+                if (self.topLevel(frame.begin, frame.end, "or")) |op| {
+                    if (op == frame.begin or op + 1 >= frame.end) return null;
+                    frame.operator = .or_;
+                    frame.split = op;
+                    frame.stage = .after_left;
+                    frames.append(self.allocator, .{ .begin = frame.begin, .end = op }) catch return null;
+                    continue;
+                }
+                if (self.topLevel(frame.begin, frame.end, "and")) |op| {
+                    if (op == frame.begin or op + 1 >= frame.end) return null;
+                    frame.operator = .and_;
+                    frame.split = op;
+                    frame.stage = .after_left;
+                    frames.append(self.allocator, .{ .begin = frame.begin, .end = op }) catch return null;
+                    continue;
+                }
+                if (input.is(frame.begin, "not") or input.is(frame.begin, "!")) {
+                    if (input.is(frame.begin, "!") and input.files.godot3) return null;
+                    if (frame.end == frame.begin + 1) return null;
+                    frame.operator = .not_;
+                    frame.stage = .after_unary;
+                    frames.append(self.allocator, .{ .begin = frame.begin + 1, .end = frame.end }) catch return null;
+                    continue;
+                }
+                if (input.is(frame.begin, "(") and input.is(frame.end - 1, ")") and self.wrapped(frame.begin, frame.end)) {
+                    frame.operator = .group;
+                    frame.stage = .after_unary;
+                    frames.append(self.allocator, .{ .begin = frame.begin + 1, .end = frame.end - 1 }) catch return null;
+                    continue;
+                }
+                value = self.conditionAtom(frame.begin, frame.end);
+                _ = frames.pop();
+                continue;
+            }
+            switch (frame.stage) {
+                .after_left => {
+                    frame.left = value;
+                    if (frame.operator == .or_ and value != null and value.?) {
+                        _ = frames.pop();
+                        continue;
+                    }
+                    if (frame.operator == .and_ and value != null and !value.?) {
+                        _ = frames.pop();
+                        continue;
+                    }
+                    frame.stage = .after_right;
+                    frames.append(self.allocator, .{ .begin = frame.split + 1, .end = frame.end }) catch return null;
+                    continue;
+                },
+                .after_right => {
+                    const right = value orelse return null;
+                    if (frame.operator == .and_ and !right) {
+                        value = false;
+                        _ = frames.pop();
+                        continue;
+                    }
+                    if (frame.operator == .or_ and right) {
+                        value = true;
+                        _ = frames.pop();
+                        continue;
+                    }
+                    const left = frame.left orelse return null;
+                    value = if (frame.operator == .or_) left or right else left and right;
+                    _ = frames.pop();
+                },
+                .after_unary => {
+                    const child = value orelse return null;
+                    value = if (frame.operator == .not_) !child else child;
+                    _ = frames.pop();
+                },
+                .start => unreachable,
+            }
         }
-        if (self.topLevel(begin, end, "and")) |op| {
-            if (op == begin or op + 1 >= end) return null;
-            const left = self.conditionTruth(begin, op);
-            if (left != null and !left.?) return false;
-            const right = self.conditionTruth(op + 1, end);
-            if (right != null and !right.?) return false;
-            return if (left == null or right == null) null else true;
-        }
+        return value;
+    }
+
+    fn conditionAtom(self: *const Walk, begin: usize, end: usize) ?bool {
+        const input = self.input;
         if (input.is(begin, "true")) return if (end == begin + 1) true else null;
         if (input.is(begin, "false")) return if (end == begin + 1) false else null;
-        // Godot 4 spells logical negation `!`; Godot 3 has no such operator.
-        if (input.is(begin, "!") and input.files.godot3) return null;
-        if (input.is(begin, "not") or input.is(begin, "!")) {
-            if (end == begin + 1) return null;
-            const value = self.conditionTruth(begin + 1, end) orelse return null;
-            return !value;
-        }
-        if (input.is(begin, "(") and input.is(end - 1, ")") and self.wrapped(begin, end)) return self.conditionTruth(begin + 1, end - 1);
         // A lone name resolves through the provable scalar bindings of the
         // current walk: factory and chain locals, helper parameters, and
         // same-file constants or locals with a literal initializer.
@@ -3228,5 +3299,64 @@ test "dynamic format string atoms do not consume nested lookup depth" {
         const folded = (try walk.staticPathExpression(0, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
         defer allocator.free(folded);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel/Button"), folded);
+    }
+}
+
+test "condition truth folds long logical chains without native recursion" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        // Chains far longer than any native recursion budget. The frames are
+        // heap-allocated, so depth is bounded by the source, not the stack.
+        const operands = 2000;
+        inline for (.{ .{ " and ", "true", true }, .{ " or ", "false", false }, .{ " and ", "false", false }, .{ " or ", "true", true } }) |case| {
+            var source: std.ArrayList(u16) = .empty;
+            defer source.deinit(allocator);
+            for (0..operands) |index| {
+                if (index != 0) try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(case[0]));
+                try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(case[1]));
+            }
+            const tokens = try lexer.lex(allocator, source.items);
+            defer allocator.free(tokens);
+            var walk = Walk{
+                .allocator = allocator,
+                .input = .{ .source = source.items, .tokens = tokens, .files = files },
+                .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+                .result = &result,
+                .parameters = .empty,
+                .token_budget = 64,
+            };
+            try std.testing.expectEqual(@as(?bool, case[2]), walk.conditionTruth(0, tokens.len - 1));
+        }
+        // Deep negation and grouping also fold without native recursion.
+        for ([_]usize{ 1000, 2000 }) |layers| {
+            var nested: std.ArrayList(u16) = .empty;
+            defer nested.deinit(allocator);
+            for (0..layers) |_| try nested.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("not ("));
+            try nested.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("true"));
+            for (0..layers) |_| try nested.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(")"));
+            const nested_tokens = try lexer.lex(allocator, nested.items);
+            defer allocator.free(nested_tokens);
+            var walk = Walk{
+                .allocator = allocator,
+                .input = .{ .source = nested.items, .tokens = nested_tokens, .files = files },
+                .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+                .result = &result,
+                .parameters = .empty,
+                .token_budget = 64,
+            };
+            // An even number of negations keeps `true` true.
+            try std.testing.expectEqual(@as(?bool, true), walk.conditionTruth(0, nested_tokens.len - 1));
+        }
     }
 }

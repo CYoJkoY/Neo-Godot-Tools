@@ -1446,7 +1446,9 @@ receiver. A lone name in a factory condition is decided when it has a provable s
 factory parameter or helper binding folded at the call site (`wrapper(node, false)`), a local
 declared or reassigned from a literal, or a same-file `const` with a literal initializer. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
 tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
-side is a runtime value, while a chain with no deciding literal stays undecided. A lone literal is
+side is a runtime value, while a chain with no deciding literal stays undecided. The chain is folded
+with an explicit heap-allocated frame stack, not native recursion, so a long chain or deeply nested
+`not (...)` grouping is bounded by its source tokens instead of the call stack. A lone literal is
 decided by the engine's truthiness: `null`, an empty string and a zero integer or float are false,
 while every other number or string is true. Comparisons of two literals use their values, not their
 spelling: integers fold through the selected generation's literal rules (`0x10` is `16`, `0b101` is
