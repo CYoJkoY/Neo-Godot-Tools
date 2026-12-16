@@ -5389,6 +5389,35 @@ test "deeply nested static path wrappers fold without recursive calls" {
     }
 }
 
+test "dynamic construction wrappers grow with the source instead of a fixed nesting cap" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\tvar made = "));
+        for (0..5000) |_| try source.append(allocator, '(');
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("preload(\"res://widget.gd\").new()"));
+        for (0..5000) |_| try source.append(allocator, ')');
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\n\tmade.name = \"Deep\"\n\tadd_child(made)\n\t$Deep.marker\n"));
+        try store.put(2, root ++ "/caller.gd", source.items);
+        const offset = std.mem.lastIndexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+    }
+}
+
 test "local path variables fold into static scene paths" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
