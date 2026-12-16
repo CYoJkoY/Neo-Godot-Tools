@@ -1434,7 +1434,8 @@ and its attached descendants: their paths stop resolving, while the bindings kee
 and can be attached again under the same name. A `$Path` receiver must match the child's current
 parent, since the engine returns an error otherwise and the graph stays unchanged. `child.free()`
 destroys the node and its subtree immediately, so a freed binding never produces a path again, even
-when a later `add_child` names it. `queue_free()` is deferred to the end of the frame, so the node
+when a later `add_child` names it; bindings to attached descendants are invalidated as well.
+`queue_free()` is deferred to the end of the frame, so the node
 may still exist afterwards; it stays unmodeled and keeps the analysis conservative.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
