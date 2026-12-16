@@ -1431,8 +1431,10 @@ analysis conservative.
 `$Panel.remove_child(child)`, `call_deferred("remove_child", child)` and
 `$Panel.call_deferred("remove_child", child)`) detaches a proven child
 and its attached descendants: their paths stop resolving, while the bindings keep their identity
-and can be attached again under the same name. A `$Path` receiver must match the child's current
-parent, since the engine returns an error otherwise and the graph stays unchanged. `child.free()`
+and can be attached again under the same name. The dynamic graph retains parent links while a
+subtree is detached, so freeing a detached parent invalidates its descendants too. A `$Path`
+receiver must match the child's current parent, since the engine returns an error otherwise and the
+graph stays unchanged. `child.free()`
 destroys the node and its subtree immediately, so a freed binding never produces a path again, even
 when a later `add_child` names it; bindings to attached descendants are invalidated as well.
 `queue_free()` is deferred to the end of the frame, so the node
