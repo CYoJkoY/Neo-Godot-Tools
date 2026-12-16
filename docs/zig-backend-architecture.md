@@ -1535,7 +1535,9 @@ fold like an untyped one, and a fully parenthesized expression folds like its co
 another function, one declared later, a constant whose branch or loop suite has closed, and any
 reassigned name stay unproven, as do class members and other runtime-computed paths. A function-local
 `var` holding a provable string folds only while it stays in scope and is never reassigned, and the
-nearest declaration of a name wins. Known escapes are
+nearest declaration of a name wins. Redundant grouping parentheses and `NodePath(...)` wrappers are
+peeled iteratively, so their nesting depth does not consume native call stack; a regression test
+checks a 1,000-level path in both Godot profiles. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
