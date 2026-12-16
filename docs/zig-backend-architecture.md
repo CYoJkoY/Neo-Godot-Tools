@@ -1956,8 +1956,9 @@ Godot 3's `Variant::in` accepts only `String` in `String`, any index type in `Ob
 `PoolByteArray`/`PoolIntArray`/`PoolRealArray`, `String` in `PoolStringArray`, and
 `Vector2`/`Vector3`/`Color` in their matching pool arrays. Other pairs stay unresolved.
 Logical `xor` is modeled separately from `^`: Godot 3 booleanizes all Variant operands, while Godot 4
-registers only `Nil`, `bool`, `int`, `float` and `Object` pairs. `^` remains integer bitwise XOR in
-both generations; unsupported Godot 4 `xor` pairs stay unresolved.
+registers `Nil` against `bool`, `int`, `float` and `Object`, plus pairs among `bool`, `int`, `float`
+and `Object` (including statically known engine object classes). `Nil xor Nil` and other unsupported
+Godot 4 pairs stay unresolved. `^` remains integer bitwise XOR in both generations.
 Godot 4's content-test form `x not in y` parses as `not (x in y)`: the `not` token shares `in`'s
 `PREC_CONTENT_TEST` precedence, so a preceding higher-precedence operator (for example the sum in
 `1 + 2 not in items`) is grouped first, and the membership rules above apply unchanged before the
