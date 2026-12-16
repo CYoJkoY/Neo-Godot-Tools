@@ -1428,7 +1428,8 @@ unproven. A `%Unique` parent or a `%Unique` descendant is also unproven, because
 only known once the scene owner is resolved. Godot 3 has no `reparent`, so the call there keeps the
 analysis conservative.
 `remove_child(child)` (also `self.remove_child(child)`,
-`$Panel.remove_child(child)`, `call_deferred("remove_child", child)` and
+`$Panel.remove_child(child)`, `remove_child.call_deferred(child)`,
+`$Panel.remove_child.call_deferred(child)`, `call_deferred("remove_child", child)` and
 `$Panel.call_deferred("remove_child", child)`) detaches a proven child
 and its attached descendants: their paths stop resolving, while the bindings keep their identity
 and can be attached again under the same name; reattaching a named parent restores proven paths for

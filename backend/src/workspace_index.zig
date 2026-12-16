@@ -6847,7 +6847,7 @@ test "dynamic scene helpers stop at a provable return but keep unproven ones unc
 }
 
 test "dynamic scene remove_child detaches a proven subtree and allows reattachment" {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(40000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -6876,6 +6876,11 @@ test "dynamic scene remove_child detaches a proven subtree and allows reattachme
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Outer\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Inner\"\n\tchild.add_child(nested)\n\tremove_child(child)\n\t$Panel.add_child(child)\n", .expression = "$Panel/Outer/Inner.marker", .expected = true },
             // The deferred form behaves the same.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tcall_deferred(\"remove_child\", child)\n", .expression = "$Runtime.marker", .expected = false },
+            // The method-call form defers the same removal.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tremove_child.call_deferred(child)\n", .expression = "$Runtime.marker", .expected = false },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\t$Panel.add_child(child)\n\t$Panel.remove_child.call_deferred(child)\n", .expression = "$Panel/Runtime.marker", .expected = false },
+            // A method-call receiver that is not the current parent leaves the graph unchanged.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\t$Panel.remove_child.call_deferred(child)\n", .expression = "$Runtime.marker", .expected = true },
             // A deferred removal from a different parent is an engine error.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\t$Panel.call_deferred(\"remove_child\", child)\n", .expression = "$Runtime.marker", .expected = true },
             // The binding remains available for a later deferred attachment.
