@@ -6523,11 +6523,12 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
             "extends Control\n" ++
                 "func defer_attach(child):\n\tcall_deferred(\"add_child\", child)\n" ++
                 "func defer_method(child):\n\tadd_child.call_deferred(child)\n" ++
-                "func defer_method_flags(child):\n\tadd_child.call_deferred(child, true)\n" ++
+                "func defer_method_flags(child, readable):\n\tadd_child.call_deferred(child, readable)\n" ++
                 "func defer_method_bad(child, flag):\n\tadd_child.call_deferred(child, flag)\n" ++
                 "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Deferred\"\n\tdefer_attach(made)\n\t$Deferred.marker\n" ++
                 "func run_method():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredMethod\"\n\tdefer_method(made)\n\t$DeferredMethod.marker\n" ++
-                "func run_method_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredFlags\"\n\tdefer_method_flags(made)\n\t$DeferredFlags.marker\n" ++
+                "func run_method_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Panel\"\n\tdefer_method_flags(made, true)\n\t$Panel2.marker\n" ++
+                "func run_method_false_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Panel\"\n\tdefer_method_flags(made, false)\n\t$Panel.marker\n" ++
                 "func run_method_bad():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredBad\"\n\tdefer_method_bad(made, flag)\n\t$DeferredBad.marker\n" ++
                 "func defer_method_parent(child):\n\t$Panel.add_child.call_deferred(child)\n" ++
                 "func run_method_parent():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredParent\"\n\tdefer_method_parent(made)\n\t$Panel/DeferredParent.marker\n" ++
@@ -6539,13 +6540,17 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
         const result = try store.query(store.revision, root ++ "/caller.gd", marker, true, true);
         try std.testing.expect(result.resolved);
         try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
-        inline for (.{ "$DeferredMethod.marker", "$DeferredFlags.marker", "$Panel/DeferredParent.marker" }) |expression| {
+        inline for (.{ "$DeferredMethod.marker", "$Panel2.marker", "$Panel/DeferredParent.marker" }) |expression| {
             const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
             const offset = std.mem.indexOf(u16, source, units).? + units.len;
             const attached = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expect(attached.resolved);
             try std.testing.expectEqualStrings(root ++ "/widget.gd", attached.locations[0].uri);
         }
+        const ambiguous = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel.marker")).? +
+            std.unicode.utf8ToUtf16LeStringLiteral("$Panel.").len;
+        const unresolved = try store.query(store.revision, root ++ "/caller.gd", ambiguous, true, true);
+        try std.testing.expect(!unresolved.resolved);
         const bad = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$DeferredBad.marker")).? +
             std.unicode.utf8ToUtf16LeStringLiteral("$DeferredBad.").len;
         const bad_result = try store.query(store.revision, root ++ "/caller.gd", bad, true, true);
