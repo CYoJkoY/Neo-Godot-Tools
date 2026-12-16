@@ -139,6 +139,14 @@ fn padOwned(allocator: std.mem.Allocator, text: []const u16, width: usize, chara
     return result;
 }
 
+fn padString(allocator: std.mem.Allocator, text: []const u16, spec: Spec, godot3: bool) std.mem.Allocator.Error!?[]const u16 {
+    const length = codePointCount(text);
+    const padding = spec.min_chars -| length;
+    if (godot3 and padding != 0 and length != text.len) return null;
+    const width = std.math.add(usize, text.len, padding) catch return null;
+    return padOwned(allocator, text, width, ' ', spec.left_justified);
+}
+
 /// Inserts a sign at `position`, which is before the digits for a zero-padded
 /// number and right before them for a space-padded one.
 fn withSign(allocator: std.mem.Allocator, text: []const u16, sign: u16, position: usize) std.mem.Allocator.Error![]const u16 {
@@ -167,7 +175,7 @@ fn formattedString(allocator: std.mem.Allocator, argument: Argument, spec: Spec,
         else => {},
     };
     // `%s` pads with spaces only; the `0` flag does not apply.
-    return padOwned(allocator, text, spec.min_chars, ' ', spec.left_justified);
+    return padString(allocator, text, spec, godot3);
 }
 
 /// Folds only float-to-String conversions whose decimal representation is
@@ -309,7 +317,7 @@ fn formattedCharacter(allocator: std.mem.Allocator, argument: Argument, spec: Sp
         },
         .boolean => return null,
     };
-    return padOwned(allocator, text, spec.min_chars, ' ', spec.left_justified);
+    return padString(allocator, text, spec, godot3);
 }
 
 fn encodeCodePoint(code: u21, buffer: *[2]u16) []const u16 {
@@ -545,6 +553,22 @@ test "format expressions apply width, flags and precision like the engine" {
     try expectFormat(false, "A    ", literal("%-5c"), &.{.{ .string = literal("A") }});
     // `%` ignores any width that precedes it.
     try expectFormat(false, "%", literal("%5%"), &.{});
+}
+
+test "format string and character widths count Unicode code points in Godot 4" {
+    const literal = std.unicode.utf8ToUtf16LeStringLiteral;
+    try expectFormat(false, " \u{1f600}", literal("%2s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectFormat(false, "\u{1f600} ", literal("%-2s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectFormat(false, "  A\u{1f600}", literal("%4s"), &.{.{ .string = literal("A\u{1f600}") }});
+    try expectFormat(false, " \u{1f600}", literal("%2c"), &.{.{ .integer = 0x1f600 }});
+    try expectFormat(false, "\u{1f600} ", literal("%-2c"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectFormat(false, "e\u{301}", literal("%2s"), &.{.{ .string = literal("e\u{301}") }});
+    try expectFormat(true, " \u{e9}", literal("%2s"), &.{.{ .string = literal("\u{e9}") }});
+    try expectFormat(true, "\u{1f600}", literal("%s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectFormat(true, "\u{1f600}", literal("%1s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectUnproven(true, literal("%2s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectUnproven(true, literal("%-2s"), &.{.{ .string = literal("\u{1f600}") }});
+    try expectUnproven(true, literal("%2c"), &.{.{ .string = literal("\u{1f600}") }});
 }
 
 test "format expressions print exactly representable floats" {
