@@ -1312,7 +1312,7 @@ paths resolve through a UID registry fed by scene headers and `.gd.uid` sidecars
 fall back to the path. Duplicate UIDs across files are ambiguous and left unresolved. Godot 3 has no
 UID system, so its profile ignores `uid://` literals and resolves only text paths.
 An explicit root script override (including `null` or an unresolved resource) blocks script fallback to a base scene.
-Scene inheritance follows a resolution budget that grows with the indexed source (one step per source unit, with a 64-step floor), so deep inheritance chains in large projects are not truncated at a fixed link count.
+Scene inheritance is expanded dependency-first with an allocator-backed frame stack, avoiding native recursion even for deep instance chains. Its cycle/depth guard still grows with indexed source size (one step per source unit, with a 64-step floor); regression tests cover 1,024 nested scenes in both Godot profiles.
 
 For scripts attached at one or more indexed scene locations, a node-path query must resolve consistently at every attachment before the workspace returns a semantic owner. The workspace resolves relative descendants in
 `$Panel/Label`, `$"Named Node"`, `get_node("Panel/Label")` and `self.get_node_or_null("Panel/Label")`.
