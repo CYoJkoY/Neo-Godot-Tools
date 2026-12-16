@@ -2779,7 +2779,7 @@ const Walk = struct {
         // get_child/get_children skip it, and this graph has no child order.
         const child = result.nodes.items[binding].alias_of orelse binding;
         const name = result.nodes.items[child].name orelse return false;
-        if (result.nodes.items[child].path != null) return false;
+        if (result.nodes.items[child].destroyed or result.nodes.items[child].path != null) return false;
         // The final readable suffix needs the merged scene graph; the
         // workspace index applies it after this analysis.
         result.nodes.items[child].readable_name = force_readable_name;
@@ -2865,8 +2865,20 @@ const Walk = struct {
         const result = self.result;
         const root = result.nodes.items[binding].alias_of orelse binding;
         if (result.nodes.items[root].path_alias) return false;
-        if (result.nodes.items[root].path) |path| self.forgetSubtree(root, path);
-        result.nodes.items[root].destroyed = true;
+        if (result.nodes.items[root].path) |path| {
+            for (result.nodes.items, 0..) |*node, index| {
+                if (index == root) {
+                    node.destroyed = true;
+                    continue;
+                }
+                const own = node.path orelse continue;
+                if (!std.mem.startsWith(u16, own, path) or (own.len != path.len and own[path.len] != '/')) continue;
+                node.destroyed = true;
+            }
+            self.forgetSubtree(root, path);
+        } else {
+            result.nodes.items[root].destroyed = true;
+        }
         return true;
     }
 

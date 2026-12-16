@@ -6882,6 +6882,9 @@ test "dynamic scene remove_child detaches a proven subtree and allows reattachme
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.free()\n", .expression = "$Runtime.marker", .expected = false },
             // A freed node can never be attached again, even under a new parent.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.free()\n\t$Panel.add_child(child)\n", .expression = "$Panel/Runtime.marker", .expected = false },
+            // Freeing a node also frees its attached descendants, so their
+            // bindings can never be attached again either.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Outer\"\n\tadd_child(child)\n\tvar nested = preload(\"res://widget.gd\").new()\n\tnested.name = \"Inner\"\n\tchild.add_child(nested)\n\tchild.free()\n\t$Panel.add_child(nested)\n", .expression = "$Panel/Inner.marker", .expected = false },
             // `queue_free` runs at the end of the frame, so the node may still
             // exist afterwards; the analysis stays conservative instead.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Runtime\"\n\tadd_child(child)\n\tchild.queue_free()\n", .expression = "$Runtime.marker", .expected = false },
