@@ -1956,11 +1956,12 @@ pub const Store = struct {
         const tokens = file.snapshot.tokens;
         if (index >= tokens.len or tokens[index].kind != .identifier) return null;
         const name = text(file, index);
-        for (tokens, 0..) |_, declaration| {
-            if (declaration >= index) break;
-            if (!is(file, declaration, "const") or declaration + 1 >= tokens.len) continue;
+        var declaration = index;
+        while (declaration > 0) {
+            declaration -= 1;
+            if ((!is(file, declaration, "const") and !is(file, declaration, "var")) or declaration + 1 >= tokens.len) continue;
             if (!std.mem.eql(u16, text(file, declaration + 1), name)) continue;
-            if (!visibleConstant(file, declaration, index)) return null;
+            if (!is(file, declaration, "const") or !visibleConstant(file, declaration, index)) return null;
             const end = lineEnd(file, declaration);
             var value_start = declaration + 2;
             if (value_start < end and is(file, value_start, ":")) {
@@ -1968,7 +1969,7 @@ pub const Store = struct {
                 if (value_start >= end or tokens[value_start].kind != .identifier) return null;
                 value_start += 1;
             }
-            if (value_start + 1 >= end or !is(file, value_start, "=")) return null;
+            if (value_start + 1 >= end or (!is(file, value_start, "=") and !is(file, value_start, ":="))) return null;
             if (reassigned(file, name, value_start + 1)) return null;
             return self.staticPathExpression(file, value_start + 1, end, depth);
         }
@@ -5294,6 +5295,47 @@ test "class-level constants fold into static scene paths" {
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "static scene path constants respect the nearest declaration and scope" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/outer.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(2, root ++ "/inner.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: String\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://outer.gd\" id=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://inner.gd\" id=3]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Outer\" type=\"Label\" parent=\".\"]\nscript = ExtResource(2)\n" ++
+            "[node name=\"Inner\" type=\"Label\" parent=\".\"]\nscript = ExtResource(3)\n");
+        inline for (.{
+            .{ "", "\tconst PATH = \"Inner\"\n", true },
+            .{ "", "\tconst PATH: String = \"Inner\"\n", true },
+            .{ "", "\tconst PATH := \"Inner\"\n", true },
+            .{ "", "\tvar PATH = runtime_path\n", false },
+            .{ "", "\tconst PATH = runtime_path\n", false },
+            .{ "func other():\n\tconst PATH = \"Inner\"\n", "", false },
+            .{ "", "\tif flag:\n\t\tconst PATH = \"Inner\"\n", false },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nconst PATH = \"Outer\"\n" ++
+                case[0] ++ "func run():\n" ++ case[1] ++ "\tget_node(PATH).marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(case[2], result.resolved);
+            if (case[2]) {
+                try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+                try std.testing.expectEqualStrings(root ++ "/inner.gd", result.locations[0].uri);
+            }
         }
     }
 }

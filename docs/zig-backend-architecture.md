@@ -1332,7 +1332,12 @@ float arguments may be literals. Their spelling follows the selected Godot gener
 syntax. `%v`, a dynamic width/precision (`*`), unsupported directives, mismatched argument counts and
 unprovable arguments stay unproven. A class constant, or a
 function-local constant declared at the function body indent before the use, is followed when it is in
-the same file and is never reassigned. A function-local `var` holding the same provable string is
+the same file and is never reassigned. Static receiver queries select the nearest preceding
+`const` or `var` declaration before checking its value: a local constant shadows a class constant,
+while an unknown initializer or a local variable blocks fallback to the class constant. Typed and
+`:=` constant initializers use the same rule. Cross-file definition regressions exercise both
+engine profiles and verify the selected script, plus conservative results for unknown values and
+constants outside the query's function or suite. A function-local `var` holding the same provable string is
 followed too, as long as it is still in scope and never reassigned; the nearest declaration of a name
 wins, so a local `var` shadows an outer constant. A constant from another function, one declared inside a branch
 or loop body (whose suite may not run), a constant declared later and any reassigned name stay
