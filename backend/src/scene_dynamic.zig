@@ -674,17 +674,35 @@ const Walk = struct {
             if (input.bindingString(start)) |bound| return try self.allocator.dupe(u16, bound);
         }
         // `+` binds loosest, so the rightmost one is the root of the
-        // expression and each side folds on its own.
+        // expression. Fold every segment iteratively so a long path assembled
+        // from literals does not consume the native call stack.
         if (self.topLevel(start, stop, "+")) |plus| {
             if (plus == start or plus + 1 >= stop) return null;
-            const left = (try self.staticPathExpression(start, plus, depth + 1)) orelse return null;
-            defer self.allocator.free(left);
-            const right = (try self.staticPathExpression(plus + 1, stop, depth + 1)) orelse return null;
-            defer self.allocator.free(right);
-            const joined = try self.allocator.alloc(u16, left.len + right.len);
-            @memcpy(joined[0..left.len], left);
-            @memcpy(joined[left.len..], right);
-            return joined;
+            var joined: std.ArrayList(u16) = .empty;
+            errdefer joined.deinit(self.allocator);
+            var segment_start = start;
+            var nesting: usize = 0;
+            var index = start;
+            while (index <= stop) : (index += 1) {
+                if (index < stop and (input.is(index, "(") or input.is(index, "[") or input.is(index, "{"))) {
+                    nesting += 1;
+                    continue;
+                }
+                if (index < stop and (input.is(index, ")") or input.is(index, "]") or input.is(index, "}"))) {
+                    if (nesting == 0) return null;
+                    nesting -= 1;
+                    continue;
+                }
+                if (index != stop and (nesting != 0 or !input.is(index, "+"))) continue;
+                if (segment_start == index) return null;
+                const segment = (try self.staticPathExpression(segment_start, index, depth + 1)) orelse return null;
+                {
+                    defer self.allocator.free(segment);
+                    try joined.appendSlice(self.allocator, segment);
+                }
+                segment_start = index + 1;
+            }
+            return try joined.toOwnedSlice(self.allocator);
         }
         // `%` is left associative and binds tighter than `+`, so the base is
         // everything to its left and the argument everything to its right.
@@ -2943,5 +2961,42 @@ test "dynamic path wrappers preserve helper bindings without spending lookup dep
         walk.input.bindings = &.{};
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, tokens.len - 1, 0));
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, tokens.len - 2, 0));
+    }
+}
+
+test "dynamic path concatenation folds iteratively past the lookup budget" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        for (0..100) |index| {
+            if (index != 0) try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" + "));
+            try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\"a\""));
+        }
+        const tokens = try lexer.lex(allocator, source.items);
+        defer allocator.free(tokens);
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        var walk = Walk{
+            .allocator = allocator,
+            .input = .{ .source = source.items, .tokens = tokens, .files = files },
+            .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+            .result = &result,
+            .parameters = .empty,
+            .token_budget = 64,
+        };
+        const folded = (try walk.staticPathExpression(0, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        try std.testing.expectEqual(100, folded.len);
+        for (folded) |unit| try std.testing.expectEqual(@as(u16, 'a'), unit);
     }
 }
