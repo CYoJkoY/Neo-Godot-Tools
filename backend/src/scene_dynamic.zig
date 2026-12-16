@@ -100,6 +100,7 @@ pub const Node = struct {
     internal: bool = false,
     path: ?[]const u16 = null,
     path_alias: bool = false,
+    parent: ?usize = null,
     /// `free()` destroys the node; every later use of the binding stays
     /// unproven. `remove_child` only leaves the tree, so the binding can be
     /// attached again.
@@ -119,6 +120,7 @@ pub const Node = struct {
             left.readable_name == right.readable_name and
             left.internal == right.internal and
             left.path_alias == right.path_alias and
+            left.parent == right.parent and
             left.destroyed == right.destroyed and
             std.mem.eql(u16, left.name orelse &.{}, right.name orelse &.{}) and
             std.mem.eql(u16, left.path orelse &.{}, right.path orelse &.{});
@@ -2784,6 +2786,7 @@ const Walk = struct {
         // workspace index applies it after this analysis.
         result.nodes.items[child].readable_name = force_readable_name;
         result.nodes.items[child].internal = internal;
+        result.nodes.items[child].parent = try self.parentBinding(parent);
         result.nodes.items[child].path = if (parent.len == 0)
             name
         else
@@ -2793,6 +2796,20 @@ const Walk = struct {
         result.nodes.items[child].path_alias = false;
         try result.calls.append(self.allocator, .{ .file = self.input.file, .index = call });
         return true;
+    }
+
+    fn parentBinding(self: *Walk, path: []const u16) std.mem.Allocator.Error!?usize {
+        if (path.len == 0) return null;
+        const wanted = try normalizePath(self.allocator, path);
+        defer self.allocator.free(wanted);
+        for (self.result.nodes.items, 0..) |node, index| {
+            const own = node.path orelse continue;
+            if (node.alias_of != null or node.path_alias) continue;
+            const normalized = try normalizePath(self.allocator, own);
+            defer self.allocator.free(normalized);
+            if (std.mem.eql(u16, normalized, wanted)) return index;
+        }
+        return null;
     }
 
     fn joinPath(self: *Walk, parent: []const u16, name: []const u16) std.mem.Allocator.Error![]const u16 {
@@ -2841,6 +2858,7 @@ const Walk = struct {
             self.allocator.free(wanted);
             if (!same_parent) return true;
         }
+        result.nodes.items[child].parent = null;
         self.forgetSubtree(child, path);
         try result.calls.append(self.allocator, .{ .file = input.file, .index = call });
         return true;
@@ -2865,20 +2883,22 @@ const Walk = struct {
         const result = self.result;
         const root = result.nodes.items[binding].alias_of orelse binding;
         if (result.nodes.items[root].path_alias) return false;
-        if (result.nodes.items[root].path) |path| {
-            for (result.nodes.items, 0..) |*node, index| {
-                if (index == root) {
-                    node.destroyed = true;
-                    continue;
+        const path = result.nodes.items[root].path;
+        for (result.nodes.items, 0..) |*node, index| {
+            var ancestor = node.parent;
+            var is_descendant = false;
+            var remaining = result.nodes.items.len;
+            while (ancestor) |parent| : (remaining -= 1) {
+                if (parent == root) {
+                    is_descendant = true;
+                    break;
                 }
-                const own = node.path orelse continue;
-                if (!std.mem.startsWith(u16, own, path) or (own.len != path.len and own[path.len] != '/')) continue;
-                node.destroyed = true;
+                if (remaining == 0 or parent >= result.nodes.items.len) break;
+                ancestor = result.nodes.items[parent].parent;
             }
-            self.forgetSubtree(root, path);
-        } else {
-            result.nodes.items[root].destroyed = true;
+            if (index == root or is_descendant) node.destroyed = true;
         }
+        if (path) |value| self.forgetSubtree(root, value);
         return true;
     }
 
@@ -2947,6 +2967,7 @@ const Walk = struct {
         }
         for (rebased.items) |entry| result.nodes.items[entry.index].path = entry.path;
         node.path = moved;
+        node.parent = try self.parentBinding(target_raw);
         try result.calls.append(self.allocator, .{ .file = input.file, .index = call });
         return true;
     }
