@@ -1628,8 +1628,14 @@ bound as a value too, so `func attach(child, label): child.name = label` called 
 `attach(made, NAME + "Node")` names the node with the caller's `NAME`, and a `%` placeholder in the
 helper body can reuse an integer argument. A parameter shadows a class constant of the same name,
 and the argument expression is folded in the caller's file, not the helper's. Omitted trailing parameters use their declared defaults exactly like factories: a
-provable construction default is bound as a new local, a literal `null` or an unprovable default
-binds nothing, and a parameter without a default leaves the helper unproven. A default evaluated
+provable construction default is bound as a new local, a literal scalar default (such as
+`enabled = true`) keeps its value so it can decide a branch in the helper body, a literal `null`
+or an unprovable default binds nothing, and a parameter without a default leaves the helper unproven.
+Helper bodies follow the same `if`/`elif`/`else` suite tracking as the caller: a proven branch
+is followed, a dead branch is skipped, and an undecidable chain keeps subsequent queries
+unproven. Explicit scalar arguments override defaults; reassignment remains conservative.
+Regression cases cover both Godot generations, boolean and numeric defaults, explicit
+overrides, dead branches, unknown defaults, and reassignment. A default evaluated
 while an enclosing factory is active restores that factory's parameter bindings afterwards. A helper
 declared in an inherited script is
 followed across files; method lookup returns the most derived declaration, so a subclass override is
