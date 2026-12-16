@@ -5411,6 +5411,35 @@ test "static scene path constants respect the nearest declaration and scope" {
     }
 }
 
+test "Unicode padded scene paths resolve the character width of the selected profile" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"X \u{1f600}\" type=\"Label\" parent=\".\"]\nscript = ExtResource(2)\n");
+        inline for (.{ "\"X%2s\" % \"\u{1f600}\"", "\"X%2c\" % 128512" }) |expression| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n\tget_node(" ++ expression ++ ").marker\n");
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(!godot3, result.resolved);
+            if (result.resolved) {
+                try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+                try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+            }
+        }
+    }
+}
+
 test "deeply nested static path wrappers fold without recursive calls" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;

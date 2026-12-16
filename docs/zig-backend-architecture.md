@@ -1542,7 +1542,12 @@ precision; `%d`, `%o`,
 (float only at an exactly representable precision), plus `%u` on Godot 4;
 numeric arguments may be signed or unsigned integer literals, float literals, or visible, unchanged
 constants initialized by one integer literal accepted by the selected generation. Flags, width and
-precision follow the engine's `String::sprintf`; `%c` truncates finite float arguments toward zero
+precision follow the engine's `String::sprintf`. Godot 4 counts Unicode code points for `%s` and
+`%c` field widths, including non-BMP characters represented by two UTF-16 units in the backend;
+combining characters count separately. Godot 3 uses platform-dependent `wchar_t` strings, so a
+non-BMP string needing padding stays unproven, while unpadded strings and BMP padding still fold.
+Regression tests cover left/right padding and workspace definition lookup through a padded path.
+`%c` truncates finite float arguments toward zero
 before applying Godot 3's byte or Godot 4's Unicode scalar range. `%s` float arguments fold only when
 their decimal expansion needs no rounding (six fractional places in Godot 3, fourteen in Godot 4 for
 magnitudes through ten); other values remain unproven. `%v`, a `*` width/precision, other directives,
