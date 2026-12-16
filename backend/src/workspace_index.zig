@@ -6519,15 +6519,18 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
             "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
             "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
             "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n");
+        @setEvalBranchQuota(100_000);
         const source = std.unicode.utf8ToUtf16LeStringLiteral(
             "extends Control\n" ++
                 "func defer_attach(child):\n\tcall_deferred(\"add_child\", child)\n" ++
                 "func defer_method(child):\n\tadd_child.call_deferred(child)\n" ++
+                "func direct_method_flags(child, readable):\n\tadd_child(child, readable)\n" ++
                 "func defer_method_flags(child, readable):\n\tadd_child.call_deferred(child, readable)\n" ++
                 "func defer_method_bad(child, flag):\n\tadd_child.call_deferred(child, flag)\n" ++
                 "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Deferred\"\n\tdefer_attach(made)\n\t$Deferred.marker\n" ++
                 "func run_method():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredMethod\"\n\tdefer_method(made)\n\t$DeferredMethod.marker\n" ++
                 "func run_method_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Panel\"\n\tdefer_method_flags(made, true)\n\t$Panel2.marker\n" ++
+                "func run_direct_method_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Panel\"\n\tdirect_method_flags(made, true)\n\t$Panel2.marker\n" ++
                 "func run_method_false_flags():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Panel\"\n\tdefer_method_flags(made, false)\n\t$Panel.marker\n" ++
                 "func run_method_bad():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredBad\"\n\tdefer_method_bad(made, flag)\n\t$DeferredBad.marker\n" ++
                 "func defer_method_parent(child):\n\t$Panel.add_child.call_deferred(child)\n" ++
@@ -6547,6 +6550,11 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
             try std.testing.expect(attached.resolved);
             try std.testing.expectEqualStrings(root ++ "/widget.gd", attached.locations[0].uri);
         }
+        const direct = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel2.marker")).? +
+            std.unicode.utf8ToUtf16LeStringLiteral("$Panel2.marker").len;
+        const direct_result = try store.query(store.revision, root ++ "/caller.gd", direct, true, true);
+        try std.testing.expect(direct_result.resolved);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", direct_result.locations[0].uri);
         const ambiguous = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel.marker")).? +
             std.unicode.utf8ToUtf16LeStringLiteral("$Panel.").len;
         const unresolved = try store.query(store.revision, root ++ "/caller.gd", ambiguous, true, true);
