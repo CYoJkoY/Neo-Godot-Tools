@@ -6733,6 +6733,8 @@ test "dynamic scene reparent moves an attached child under a provable parent" {
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             // The optional keep_global_transform flag does not change the path.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // The callable method form preserves the same Godot 4 graph update.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent.call_deferred($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             // A parent attached by this walk works as well.
             .{ .statements = "\tvar panel = preload(\"res://widget.gd\").new()\n\tpanel.name = \"Runtime\"\n\tadd_child(panel)\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent(panel)\n", .expression = "$Runtime/Moved.marker", .godot3 = false, .godot4 = true },
             // The old path no longer exists after the move. Godot 3 has no
