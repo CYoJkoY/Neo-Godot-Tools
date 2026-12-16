@@ -1556,9 +1556,12 @@ also follow declaration initializers iteratively, consuming one lookup-budget st
 per alias while preserving visibility, shadowing, reassignment and helper-binding
 checks. Tests cover 1,500-link class-constant and local-variable chains, including
 `NodePath(...)` wrappers, in both Godot profiles; a 100-link chain fits a 128-step
-budget and an exhausted budget returns an unproven path. This removes native
-recursion along plain alias chains; nested compound expressions still use the
-source-derived lookup budget. Known escapes are
+budget and an exhausted budget returns an unproven path. Dynamic-scene `%`
+chains also fold iteratively from left to right; only nested operands consume
+additional lookup depth. Tests cover more than 100 consecutive substitutions
+under a 64-step budget in both profiles, including left associativity with a
+nested format operand and rejection of incomplete or unresolved operands.
+Nested compound expressions still use the source-derived lookup budget. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
