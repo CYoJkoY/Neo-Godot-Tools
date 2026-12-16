@@ -1359,6 +1359,11 @@ direct `get_node` call, a call with no atom starts at the querying script's own 
 that names a script member overriding `get_node` (or a local shadowing it) stays unproven. The
 completion candidate list is filtered against every attachment with each attachment's graph built
 once.
+Path expressions fold literal and constant concatenation plus supported `%` formatting on an
+explicit growable work stack. Intermediate folded strings and format arguments live in a
+request-scoped arena, so deeply nested constant chains do not recurse on the native stack or retain
+per-step allocations after the fold. Resolution still stops at the shared workspace budget, which
+grows with indexed source size to bound cyclic constant and cross-file references.
 For a dynamic `get_children()[0]` or `get_children()[-1]` expression, the index also infers a
 script/native type when the merged scene graph proves exactly one direct child and the analysis
 contains no internal children. With one child both endpoints select it, so the first and last index

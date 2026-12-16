@@ -1790,103 +1790,187 @@ pub const Store = struct {
     /// Returns an owned string.
     fn staticPathExpression(self: *Store, file: *const File, start: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
         if (depth >= self.resolutionDepth()) return null;
-        const tokens = file.snapshot.tokens;
-        var expression_start = start;
-        var expression_end = end;
-        while (expression_start < expression_end) {
-            // Strip redundant wrappers iteratively so deeply nested grouping
-            // consumes heap-independent constant stack space.
-            if (is(file, expression_start, "(") and is(file, expression_end - 1, ")") and
-                wrappedExpression(file, expression_start, expression_end))
-            {
-                expression_start += 1;
-                expression_end -= 1;
-                continue;
-            }
-            if (is(file, expression_start, "NodePath") and expression_start + 1 < expression_end and
-                is(file, expression_start + 1, "(") and wrappedExpression(file, expression_start + 1, expression_end))
-            {
-                expression_start += 2;
-                expression_end -= 1;
-                continue;
-            }
-            break;
-        }
-        if (expression_start >= expression_end) return null;
-        // `+` binds loosest, so the rightmost one is the root of the
-        // expression and each side folds on its own.
-        if (topLevelOperator(file, expression_start, expression_end, "+")) |plus| {
-            if (plus == expression_start or plus + 1 >= expression_end) return null;
-            const left = (try self.staticPathExpression(file, expression_start, plus, depth + 1)) orelse return null;
-            defer self.allocator.free(left);
-            const right = (try self.staticPathExpression(file, plus + 1, expression_end, depth + 1)) orelse return null;
-            defer self.allocator.free(right);
-            const joined = try self.allocator.alloc(u16, left.len + right.len);
-            @memcpy(joined[0..left.len], left);
-            @memcpy(joined[left.len..], right);
-            return joined;
-        }
-        // `%` is left associative and binds tighter than `+`, so the base is
-        // everything to its left and the argument everything to its right.
-        if (topLevelOperator(file, expression_start, expression_end, "%")) |op| {
-            if (op == expression_start or op + 1 >= expression_end) return null;
-            const base = (try self.staticPathExpression(file, expression_start, op, depth + 1)) orelse return null;
-            defer self.allocator.free(base);
-            return self.formatPathExpression(file, base, op + 1, expression_end, depth + 1);
-        }
-        var path: std.ArrayList(u16) = .empty;
-        // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
-        // on success and still releases the buffer on every `null` return.
-        defer path.deinit(self.allocator);
-        var cursor = expression_start;
-        while (cursor < expression_end) {
-            // A prefixed NodePath literal contributes only its string.
-            if (self.pathPrefix(file, cursor)) cursor += 1;
-            if (tokens[cursor].kind == .string) {
-                const segment = quotedScenePath(text(file, cursor)) orelse return null;
-                try path.appendSlice(self.allocator, segment);
-            } else {
-                const value = (try self.constantStringPath(file, cursor, depth + 1)) orelse return null;
-                defer self.allocator.free(value);
-                try path.appendSlice(self.allocator, value);
-            }
-            cursor += 1;
-            if (cursor == expression_end) break;
-            if (!is(file, cursor, "+") or cursor + 1 >= expression_end) return null;
-            cursor += 1;
-        }
-        return try path.toOwnedSlice(self.allocator);
-    }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const work_allocator = arena.allocator();
+        const EvalFrame = struct { start: usize, end: usize, depth: usize };
+        const AtomFrame = struct {
+            path: std.ArrayList(u16),
+            cursor: usize,
+            end: usize,
+            depth: usize,
+        };
+        const FormatFrame = struct {
+            base: []const u16,
+            arguments: std.ArrayList(format_expression.Argument),
+            cursor: usize,
+            argument_end: usize,
+            depth: usize,
+        };
+        const PathTask = union(enum) {
+            eval: EvalFrame,
+            atom: AtomFrame,
+            atom_append: AtomFrame,
+            concat: void,
+            format_start: struct { begin: usize, end: usize, depth: usize },
+            format: FormatFrame,
+            format_append: struct { frame: FormatFrame, next_cursor: usize },
+        };
+        var tasks: std.ArrayList(PathTask) = .empty;
+        defer tasks.deinit(work_allocator);
+        var values: std.ArrayList([]const u16) = .empty;
+        defer values.deinit(work_allocator);
+        try tasks.append(work_allocator, .{ .eval = .{ .start = start, .end = end, .depth = depth } });
 
-    /// Folds one `%` argument into a string or an integer. An integer literal
-    /// (optionally signed) is a number; any other expression must fold to a
-    /// string through `staticPathExpression`. The string is owned.
-    fn formatArgument(self: *Store, file: *const File, begin: usize, end: usize, depth: usize) Allocator.Error!?format_expression.Argument {
-        var sign: ?bool = null;
-        var start = begin;
-        if (end > begin + 1 and (is(file, begin, "-") or is(file, begin, "+"))) {
-            sign = is(file, begin, "-");
-            start += 1;
-        }
-        if (end == start + 1 and file.snapshot.tokens[start].kind == .number) {
-            const spelling = text(file, start);
-            if (container_literal.integerLiteral(spelling, self.godot3)) |value| {
-                if (sign == null) return .{ .integer = value };
-                if (value == 0) return .{ .integer = 0 };
-                // A signed literal must not wrap around i64.
-                if (sign.? and value == std.math.minInt(i64)) return null;
-                return .{ .integer = if (sign.?) -value else value };
+        while (tasks.pop()) |task| {
+            switch (task) {
+                .eval => |frame| {
+                    if (frame.depth >= self.resolutionDepth()) return null;
+                    var expression_start = frame.start;
+                    var expression_end = frame.end;
+                    while (expression_start < expression_end) {
+                        if (is(file, expression_start, "(") and is(file, expression_end - 1, ")") and
+                            wrappedExpression(file, expression_start, expression_end))
+                        {
+                            expression_start += 1;
+                            expression_end -= 1;
+                            continue;
+                        }
+                        if (is(file, expression_start, "NodePath") and expression_start + 1 < expression_end and
+                            is(file, expression_start + 1, "(") and wrappedExpression(file, expression_start + 1, expression_end))
+                        {
+                            expression_start += 2;
+                            expression_end -= 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (expression_start >= expression_end) return null;
+                    if (topLevelOperator(file, expression_start, expression_end, "+")) |plus| {
+                        if (plus == expression_start or plus + 1 >= expression_end) return null;
+                        try tasks.append(work_allocator, .concat);
+                        try tasks.append(work_allocator, .{ .eval = .{ .start = plus + 1, .end = expression_end, .depth = frame.depth + 1 } });
+                        try tasks.append(work_allocator, .{ .eval = .{ .start = expression_start, .end = plus, .depth = frame.depth + 1 } });
+                        continue;
+                    }
+                    if (topLevelOperator(file, expression_start, expression_end, "%")) |operator| {
+                        if (operator == expression_start or operator + 1 >= expression_end) return null;
+                        try tasks.append(work_allocator, .{ .format_start = .{ .begin = operator + 1, .end = expression_end, .depth = frame.depth + 1 } });
+                        try tasks.append(work_allocator, .{ .eval = .{ .start = expression_start, .end = operator, .depth = frame.depth + 1 } });
+                        continue;
+                    }
+                    try tasks.append(work_allocator, .{ .atom = .{
+                        .path = .empty,
+                        .cursor = expression_start,
+                        .end = expression_end,
+                        .depth = frame.depth,
+                    } });
+                },
+                .atom => |frame| {
+                    var atom = frame;
+                    const tokens = file.snapshot.tokens;
+                    if (atom.cursor >= atom.end) {
+                        try values.append(work_allocator, try atom.path.toOwnedSlice(work_allocator));
+                        continue;
+                    }
+                    if (self.pathPrefix(file, atom.cursor)) atom.cursor += 1;
+                    if (atom.cursor >= atom.end) return null;
+                    if (tokens[atom.cursor].kind == .string) {
+                        const segment = quotedScenePath(text(file, atom.cursor)) orelse return null;
+                        try atom.path.appendSlice(work_allocator, segment);
+                    } else {
+                        const bounds = self.constantStringBounds(file, atom.cursor) orelse return null;
+                        const next = atom.cursor + 1;
+                        if (next < atom.end and (!is(file, next, "+") or next + 1 >= atom.end)) return null;
+                        try tasks.append(work_allocator, .{ .atom_append = .{ .path = atom.path, .cursor = if (next == atom.end) next else next + 1, .end = atom.end, .depth = atom.depth } });
+                        try tasks.append(work_allocator, .{ .eval = .{ .start = bounds.start, .end = bounds.end, .depth = atom.depth + 1 } });
+                        continue;
+                    }
+                    atom.cursor += 1;
+                    if (atom.cursor < atom.end) {
+                        if (!is(file, atom.cursor, "+") or atom.cursor + 1 >= atom.end) return null;
+                        atom.cursor += 1;
+                        try tasks.append(work_allocator, .{ .atom = atom });
+                    } else {
+                        try values.append(work_allocator, try atom.path.toOwnedSlice(work_allocator));
+                    }
+                },
+                .atom_append => |frame| {
+                    var atom = frame;
+                    const value = values.pop() orelse return null;
+                    try atom.path.appendSlice(work_allocator, value);
+                    try tasks.append(work_allocator, .{ .atom = atom });
+                },
+                .concat => {
+                    const right = values.pop() orelse return null;
+                    const left = values.pop() orelse return null;
+                    const joined = try work_allocator.alloc(u16, left.len + right.len);
+                    @memcpy(joined[0..left.len], left);
+                    @memcpy(joined[left.len..], right);
+                    try values.append(work_allocator, joined);
+                },
+                .format_start => |frame| {
+                    const base = values.pop() orelse return null;
+                    const array = frame.end > frame.begin + 1 and is(file, frame.begin, "[") and is(file, frame.end - 1, "]");
+                    try tasks.append(work_allocator, .{ .format = .{
+                        .base = base,
+                        .arguments = .empty,
+                        .cursor = if (array) frame.begin + 1 else frame.begin,
+                        .argument_end = if (array) frame.end - 1 else frame.end,
+                        .depth = frame.depth,
+                    } });
+                },
+                .format => |frame| {
+                    var format_frame = frame;
+                    if (format_frame.cursor >= format_frame.argument_end) {
+                        const formatted = (try format_expression.format(work_allocator, format_frame.base, format_frame.arguments.items, self.godot3)) orelse return null;
+                        try values.append(work_allocator, formatted);
+                        continue;
+                    }
+                    const bounds = nextSegment(file, format_frame.cursor, format_frame.argument_end) orelse return null;
+                    var argument_start = bounds.start;
+                    var sign: ?bool = null;
+                    if (bounds.end > argument_start + 1 and (is(file, argument_start, "-") or is(file, argument_start, "+"))) {
+                        sign = is(file, argument_start, "-");
+                        argument_start += 1;
+                    }
+                    const next_cursor = if (bounds.end < format_frame.argument_end) bounds.end + 1 else bounds.end;
+                    if (bounds.end == argument_start + 1 and file.snapshot.tokens[argument_start].kind == .number) {
+                        const spelling = text(file, argument_start);
+                        if (container_literal.integerLiteral(spelling, self.godot3)) |value| {
+                            const signed = if (sign == null or value == 0) value else if (sign.? and value == std.math.minInt(i64)) return null else if (sign.?) -value else value;
+                            try format_frame.arguments.append(work_allocator, .{ .integer = signed });
+                        } else {
+                            const value = container_literal.floatLiteral(work_allocator, spelling, self.godot3) orelse return null;
+                            try format_frame.arguments.append(work_allocator, .{ .float = if (sign != null and sign.?) -value else value });
+                        }
+                        format_frame.cursor = next_cursor;
+                        try tasks.append(work_allocator, .{ .format = format_frame });
+                        continue;
+                    }
+                    if (sign != null) return null;
+                    if (bounds.end == bounds.start + 1) {
+                        if (try self.constantIntegerValue(file, bounds.start)) |value| {
+                            try format_frame.arguments.append(work_allocator, .{ .integer = value });
+                            format_frame.cursor = next_cursor;
+                            try tasks.append(work_allocator, .{ .format = format_frame });
+                            continue;
+                        }
+                    }
+                    try tasks.append(work_allocator, .{ .format_append = .{ .frame = format_frame, .next_cursor = next_cursor } });
+                    try tasks.append(work_allocator, .{ .eval = .{ .start = bounds.start, .end = bounds.end, .depth = format_frame.depth + 1 } });
+                },
+                .format_append => |frame| {
+                    var format_frame = frame.frame;
+                    const value = values.pop() orelse return null;
+                    try format_frame.arguments.append(work_allocator, .{ .string = value });
+                    format_frame.cursor = frame.next_cursor;
+                    try tasks.append(work_allocator, .{ .format = format_frame });
+                },
             }
-            const value = container_literal.floatLiteral(self.allocator, spelling, self.godot3) orelse return null;
-            if (sign == null) return .{ .float = value };
-            return .{ .float = if (sign.?) -value else value };
         }
-        if (sign != null) return null;
-        if (end == begin + 1) {
-            if (try self.constantIntegerValue(file, begin)) |value| return .{ .integer = value };
-        }
-        const value = (try self.staticPathExpression(file, begin, end, depth + 1)) orelse return null;
-        return .{ .string = value };
+        if (values.items.len != 1) return null;
+        return try self.allocator.dupe(u16, values.items[0]);
     }
 
     fn constantIntegerValue(self: *Store, file: *const File, index: usize) Allocator.Error!?i64 {
@@ -1925,46 +2009,7 @@ pub const Store = struct {
         return -value;
     }
 
-    /// Substitutes the supported directives of Godot's `String::sprintf` in an
-    /// already folded base string with the provable arguments. A non-array
-    /// argument fills exactly one placeholder; an array literal fills one
-    /// placeholder per provable element. A flag, width, precision, an
-    /// unsupported directive, a placeholder count mismatch or an unprovable
-    /// element stays unproven. The result is owned.
-    fn formatPathExpression(self: *Store, file: *const File, base: []const u16, begin: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
-        if (depth >= self.resolutionDepth()) return null;
-        var arguments: std.ArrayList(format_expression.Argument) = .empty;
-        defer {
-            for (arguments.items) |argument| switch (argument) {
-                .string => |value| self.allocator.free(value),
-                .integer, .float => {},
-            };
-            arguments.deinit(self.allocator);
-        }
-        if (end > begin + 1 and is(file, begin, "[") and is(file, end - 1, "]")) {
-            var cursor = begin + 1;
-            while (cursor < end - 1) {
-                const bounds = nextSegment(file, cursor, end - 1) orelse return null;
-                const value = (try self.formatArgument(file, bounds.start, bounds.end, depth + 1)) orelse return null;
-                try arguments.append(self.allocator, value);
-                cursor = bounds.end;
-                if (cursor < end - 1) cursor += 1;
-            }
-        } else {
-            const value = (try self.formatArgument(file, begin, end, depth + 1)) orelse return null;
-            try arguments.append(self.allocator, value);
-        }
-        return format_expression.format(self.allocator, base, arguments.items, self.godot3);
-    }
-
-    /// Resolves an identifier used as a path segment to a same-file
-    /// `const NAME = <string expression>` declared before the use. A class
-    /// constant or a function-local constant at the function body indent is
-    /// followed; a constant from another function or suite does not carry
-    /// across scopes. A declaration after the use or a reassigned name stays
-    /// unproven.
-    fn constantStringPath(self: *Store, file: *const File, index: usize, depth: usize) Allocator.Error!?[]const u16 {
-        if (depth >= self.resolutionDepth()) return null;
+    fn constantStringBounds(_: *Store, file: *const File, index: usize) ?struct { start: usize, end: usize } {
         const tokens = file.snapshot.tokens;
         if (index >= tokens.len or tokens[index].kind != .identifier) return null;
         const name = text(file, index);
@@ -1983,7 +2028,7 @@ pub const Store = struct {
             }
             if (value_start + 1 >= end or (!is(file, value_start, "=") and !is(file, value_start, ":="))) return null;
             if (reassigned(file, name, value_start + 1)) return null;
-            return self.staticPathExpression(file, value_start + 1, end, depth);
+            return .{ .start = value_start + 1, .end = end };
         }
         return null;
     }
@@ -5386,6 +5431,52 @@ test "deeply nested static path wrappers fold without recursive calls" {
             return error.TestUnexpectedResult;
         defer allocator.free(folded);
         try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
+    }
+}
+
+test "deeply nested path formatting folds without recursive calls" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const layers = 200;
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, "const PATH0 = \"Panel\"\n");
+        for (1..layers + 1) |layer| {
+            const layer_text = try std.fmt.allocPrint(allocator, "{d}", .{layer});
+            defer allocator.free(layer_text);
+            const previous_text = try std.fmt.allocPrint(allocator, "{d}\n", .{layer - 1});
+            defer allocator.free(previous_text);
+            try source.appendSlice(allocator, "const PATH");
+            try source.appendSlice(allocator, layer_text);
+            try source.appendSlice(allocator, " = \"Panel%s\" % PATH");
+            try source.appendSlice(allocator, previous_text);
+        }
+        try source.appendSlice(allocator, "const QUERY = PATH200\n");
+        const wide = try std.unicode.utf8ToUtf16LeAlloc(allocator, source.items);
+        defer allocator.free(wide);
+        const revision = store.revision + 1;
+        try store.put(revision, root ++ "/caller.gd", wide);
+        const file = store.files.getPtr(root ++ "/caller.gd").?;
+        const query_index = for (file.snapshot.tokens, 0..) |token, index| {
+            if (token.kind == .identifier and std.mem.eql(u16, file.document.source[@min(token.start, file.document.source.len)..@min(token.end, file.document.source.len)], std.unicode.utf8ToUtf16LeStringLiteral("QUERY"))) break index;
+        } else return error.TestUnexpectedResult;
+        var expression_end = query_index + 1;
+        while (expression_end < file.snapshot.tokens.len and file.snapshot.tokens[expression_end].kind != .newline and
+            file.snapshot.tokens[expression_end].kind != .eof) : (expression_end += 1)
+        {}
+        const folded = (try store.staticPathExpression(file, query_index + 2, expression_end, 0)) orelse
+            return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        var expected: std.ArrayList(u16) = .empty;
+        defer expected.deinit(allocator);
+        for (0..layers + 1) |_| try expected.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Panel"));
+        try std.testing.expectEqualSlices(u16, expected.items, folded);
     }
 }
 
