@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// One provable argument of a `%` format expression. A `string` is owned by
 /// the caller; an `integer` and a `float` are plain values.
-pub const Argument = union(enum) { string: []const u16, integer: i64, float: f64 };
+pub const Argument = union(enum) { string: []const u16, integer: i64, float: f64, boolean: bool };
 
 /// A conservative cap on the folded output. The engine would build the padded
 /// string in memory, so a format that asks for more is left unproven rather
@@ -155,6 +155,7 @@ fn formattedString(allocator: std.mem.Allocator, argument: Argument, spec: Spec,
         .string => |value| value,
         .integer => |value| signedText(&buffer, value, 10, false),
         .float => |value| try variantFloatString(allocator, value, godot3),
+        .boolean => |value| if (value) std.unicode.utf8ToUtf16LeStringLiteral("true") else std.unicode.utf8ToUtf16LeStringLiteral("false"),
     };
     const text = owned orelse return null;
     defer switch (argument) {
@@ -231,7 +232,7 @@ fn formattedFloat(allocator: std.mem.Allocator, argument: Argument, spec: Spec, 
     const value: f64 = switch (argument) {
         .integer => |number| @floatFromInt(number),
         .float => |number| number,
-        .string => return null,
+        else => return null,
     };
     if (!std.math.isFinite(value)) return null;
     // `String::num` caps the decimals it prints, but `pad_decimals` then
@@ -302,6 +303,7 @@ fn formattedCharacter(allocator: std.mem.Allocator, argument: Argument, spec: Sp
             if (!godot3 and code >= 0xd800 and code <= 0xdfff) return null;
             break :blk encodeCodePoint(code, &buffer);
         },
+        .boolean => return null,
     };
     return padOwned(allocator, text, spec.min_chars, ' ', spec.left_justified);
 }
@@ -502,6 +504,8 @@ test "format expressions substitute the exactly reproducible directives" {
     try expectFormat(false, "FF", literal("%X"), &.{.{ .integer = 255 }});
     // `%s` prints an integer in decimal, like Variant-to-String conversion.
     try expectFormat(false, "1", literal("%s"), &.{.{ .integer = 1 }});
+    try expectFormat(false, "true", literal("%s"), &.{.{ .boolean = true }});
+    try expectFormat(true, "false", literal("%s"), &.{.{ .boolean = false }});
     try expectFormat(false, "1.5", literal("%s"), &.{.{ .float = 1.5 }});
     try expectFormat(true, "0.125", literal("%s"), &.{.{ .float = 0.125 }});
     try expectUnproven(false, literal("%s"), &.{.{ .float = 0.1 }});
