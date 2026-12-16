@@ -752,13 +752,30 @@ const Walk = struct {
     /// string through `staticPathExpression`. The string is owned.
     fn formatArgument(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?format_expression.Argument {
         const input = self.input;
+        var argument_start = begin;
+        var argument_end = end;
+        while (argument_start < argument_end) {
+            if (input.is(argument_start, "(") and input.is(argument_end - 1, ")") and self.wrapped(argument_start, argument_end)) {
+                argument_start += 1;
+                argument_end -= 1;
+                continue;
+            }
+            if (input.is(argument_start, "NodePath") and argument_start + 1 < argument_end and input.is(argument_start + 1, "(") and
+                self.matching(argument_start + 1, argument_end) == argument_end - 1)
+            {
+                argument_start += 2;
+                argument_end -= 1;
+                continue;
+            }
+            break;
+        }
         var sign: ?bool = null;
-        var start = begin;
-        if (end > begin + 1 and (input.is(begin, "-") or input.is(begin, "+"))) {
-            sign = input.is(begin, "-");
+        var start = argument_start;
+        if (argument_end > argument_start + 1 and (input.is(argument_start, "-") or input.is(argument_start, "+"))) {
+            sign = input.is(argument_start, "-");
             start += 1;
         }
-        if (end == start + 1 and input.tokens[start].kind == .number) {
+        if (argument_end == start + 1 and input.tokens[start].kind == .number) {
             const spelling = input.text(start);
             if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| {
                 if (sign == null) return .{ .integer = value };
@@ -772,10 +789,26 @@ const Walk = struct {
             return .{ .float = if (sign.?) -value else value };
         }
         if (sign != null) return null;
-        if (end == begin + 1) {
-            if (try self.constantIntegerValue(begin)) |value| return .{ .integer = value };
+        if (argument_end == argument_start + 1) {
+            if (try self.constantIntegerValue(argument_start)) |value| return .{ .integer = value };
+            // A lone string atom, alias or path-prefixed literal folds here
+            // directly. Its value needs no lookup-budget step, so a nested
+            // `"%s" % ("%s" % ...)` argument does not recurse per level.
+            if (input.tokens[argument_start].kind == .string) {
+                return .{ .string = (try self.quotedPath(input.text(argument_start))) orelse return null };
+            }
+            if (input.prefixedPathLiteral(argument_start)) {
+                return .{ .string = (try self.quotedPath(input.text(argument_start + 1))) orelse return null };
+            }
+            if (input.bindingString(argument_start)) |bound| return .{ .string = try self.allocator.dupe(u16, bound) };
+            if (self.pathValueBounds(argument_start)) |bounds| {
+                if (bounds.start < bounds.end) {
+                    const value = (try self.staticPathExpression(bounds.start, bounds.end, depth + 1)) orelse return null;
+                    return .{ .string = value };
+                }
+            }
         }
-        const value = (try self.staticPathExpression(begin, end, depth + 1)) orelse return null;
+        const value = (try self.staticPathExpression(argument_start, argument_end, depth + 1)) orelse return null;
         return .{ .string = value };
     }
 
@@ -3111,5 +3144,36 @@ test "dynamic path formatting chains fold iteratively past the lookup budget" {
         walk.input = .{ .source = invalid_source, .tokens = invalid_tokens, .files = files };
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 1, 0));
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 2, 0));
+    }
+}
+
+test "dynamic format string atoms do not consume nested lookup depth" {
+    const allocator = std.testing.allocator;
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("\"Panel/%s\" % \"Button\"");
+    const tokens = try lexer.lex(allocator, source);
+    defer allocator.free(tokens);
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        var walk = Walk{
+            .allocator = allocator,
+            .input = .{ .source = source, .tokens = tokens, .files = files },
+            .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+            .result = &result,
+            .parameters = .empty,
+            .token_budget = 3,
+        };
+        const folded = (try walk.staticPathExpression(0, tokens.len - 1, 0)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel/Button"), folded);
     }
 }
