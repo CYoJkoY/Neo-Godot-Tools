@@ -182,11 +182,12 @@ pub fn unary(context: Context, operation: Unary) ?[]const u8 {
 }
 
 pub const Binary = struct { index: usize, left: []const u8, right: []const u8, godot3: bool };
-const Kind = enum { logical, membership, equality, comparison, arithmetic, integer, power, addition, modulo };
+const Kind = enum { logical, xor, membership, equality, comparison, arithmetic, integer, power, addition, modulo };
 const Rule = struct { text: []const u8, kind: Kind };
 const rules = [_]Rule{
     .{ .text = "or", .kind = .logical },    .{ .text = "||", .kind = .logical },
     .{ .text = "and", .kind = .logical },   .{ .text = "&&", .kind = .logical },
+    .{ .text = "xor", .kind = .xor },
     .{ .text = "==", .kind = .equality },   .{ .text = "!=", .kind = .equality },
     .{ .text = "<", .kind = .comparison },  .{ .text = "<=", .kind = .comparison },
     .{ .text = ">", .kind = .comparison },  .{ .text = ">=", .kind = .comparison },
@@ -353,6 +354,16 @@ fn result(context: Context, kind: Kind, operation: Binary) ?[]const u8 {
     const integers = same and std.mem.eql(u8, operation.left, "int");
     switch (kind) {
         .logical => return "bool",
+        .xor => {
+            if (operation.godot3) return "bool";
+            const supported = [_][]const u8{ "Nil", "bool", "int", "float", "Object" };
+            for (supported) |name| {
+                if (std.mem.eql(u8, operation.left, name)) {
+                    for (supported) |other| if (std.mem.eql(u8, operation.right, other)) return "bool";
+                }
+            }
+            return null;
+        },
         .membership => return if (contains(operation)) "bool" else null,
         .equality => return if (equality(operation)) "bool" else null,
         .comparison => return if (comparison(context, operation)) "bool" else null,
@@ -405,6 +416,39 @@ test "scalar result rules distinguish integer division mixed arithmetic and Godo
             try std.testing.expect(actual == null);
         }
     }
+}
+
+test "logical xor follows each generation's registered Variant signatures" {
+    const Case = struct { left: []const u8, right: []const u8, godot3: bool, expected: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .left = "String", .right = "Dictionary", .godot3 = true, .expected = "bool" },
+        .{ .left = "NodePath", .right = "Vector3", .godot3 = true, .expected = "bool" },
+        .{ .left = "Nil", .right = "Object", .godot3 = true, .expected = "bool" },
+        .{ .left = "Nil", .right = "Object", .godot3 = false, .expected = "bool" },
+        .{ .left = "bool", .right = "float", .godot3 = false, .expected = "bool" },
+        .{ .left = "int", .right = "Object", .godot3 = false, .expected = "bool" },
+        .{ .left = "String", .right = "String", .godot3 = false, .expected = null },
+        .{ .left = "NodePath", .right = "Vector3", .godot3 = false, .expected = null },
+    };
+    const source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, "xor");
+    defer std.testing.allocator.free(source);
+    const tokens = try lexer.lex(std.testing.allocator, source);
+    defer std.testing.allocator.free(tokens);
+    for (cases) |case| {
+        const actual = binary(.{ .source = source, .tokens = tokens }, .{ .index = 0, .left = case.left, .right = case.right, .godot3 = case.godot3 });
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, actual orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(actual == null);
+        }
+    }
+
+    const bit_xor_source = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, "^");
+    defer std.testing.allocator.free(bit_xor_source);
+    const bit_xor_tokens = try lexer.lex(std.testing.allocator, bit_xor_source);
+    defer std.testing.allocator.free(bit_xor_tokens);
+    const bit_xor = binary(.{ .source = bit_xor_source, .tokens = bit_xor_tokens }, .{ .index = 0, .left = "int", .right = "int", .godot3 = false });
+    try std.testing.expectEqualStrings("int", bit_xor orelse return error.TestUnexpectedResult);
 }
 
 test "compound operators use generation specific Variant signatures" {
