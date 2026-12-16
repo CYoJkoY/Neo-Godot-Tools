@@ -1791,18 +1791,35 @@ pub const Store = struct {
     fn staticPathExpression(self: *Store, file: *const File, start: usize, end: usize, depth: usize) Allocator.Error!?[]const u16 {
         if (depth >= self.resolutionDepth()) return null;
         const tokens = file.snapshot.tokens;
-        if (start >= end) return null;
-        // A fully parenthesized expression folds like its content.
-        if (is(file, start, "(") and is(file, end - 1, ")") and wrappedExpression(file, start, end)) {
-            return self.staticPathExpression(file, start + 1, end - 1, depth + 1);
+        var expression_start = start;
+        var expression_end = end;
+        while (expression_start < expression_end) {
+            // Strip redundant wrappers iteratively so deeply nested grouping
+            // consumes heap-independent constant stack space.
+            if (is(file, expression_start, "(") and is(file, expression_end - 1, ")") and
+                wrappedExpression(file, expression_start, expression_end))
+            {
+                expression_start += 1;
+                expression_end -= 1;
+                continue;
+            }
+            if (is(file, expression_start, "NodePath") and expression_start + 1 < expression_end and
+                is(file, expression_start + 1, "(") and wrappedExpression(file, expression_start + 1, expression_end))
+            {
+                expression_start += 2;
+                expression_end -= 1;
+                continue;
+            }
+            break;
         }
+        if (expression_start >= expression_end) return null;
         // `+` binds loosest, so the rightmost one is the root of the
         // expression and each side folds on its own.
-        if (topLevelOperator(file, start, end, "+")) |plus| {
-            if (plus == start or plus + 1 >= end) return null;
-            const left = (try self.staticPathExpression(file, start, plus, depth + 1)) orelse return null;
+        if (topLevelOperator(file, expression_start, expression_end, "+")) |plus| {
+            if (plus == expression_start or plus + 1 >= expression_end) return null;
+            const left = (try self.staticPathExpression(file, expression_start, plus, depth + 1)) orelse return null;
             defer self.allocator.free(left);
-            const right = (try self.staticPathExpression(file, plus + 1, end, depth + 1)) orelse return null;
+            const right = (try self.staticPathExpression(file, plus + 1, expression_end, depth + 1)) orelse return null;
             defer self.allocator.free(right);
             const joined = try self.allocator.alloc(u16, left.len + right.len);
             @memcpy(joined[0..left.len], left);
@@ -1811,23 +1828,18 @@ pub const Store = struct {
         }
         // `%` is left associative and binds tighter than `+`, so the base is
         // everything to its left and the argument everything to its right.
-        if (topLevelOperator(file, start, end, "%")) |op| {
-            if (op == start or op + 1 >= end) return null;
-            const base = (try self.staticPathExpression(file, start, op, depth + 1)) orelse return null;
+        if (topLevelOperator(file, expression_start, expression_end, "%")) |op| {
+            if (op == expression_start or op + 1 >= expression_end) return null;
+            const base = (try self.staticPathExpression(file, expression_start, op, depth + 1)) orelse return null;
             defer self.allocator.free(base);
-            return self.formatPathExpression(file, base, op + 1, end, depth + 1);
-        }
-        if (is(file, start, "NodePath") and start + 1 < end and is(file, start + 1, "(") and
-            wrappedExpression(file, start + 1, end))
-        {
-            return self.staticPathExpression(file, start + 2, end - 1, depth + 1);
+            return self.formatPathExpression(file, base, op + 1, expression_end, depth + 1);
         }
         var path: std.ArrayList(u16) = .empty;
         // `toOwnedSlice` empties the list, so the deferred deinit is a no-op
         // on success and still releases the buffer on every `null` return.
         defer path.deinit(self.allocator);
-        var cursor = start;
-        while (cursor < end) {
+        var cursor = expression_start;
+        while (cursor < expression_end) {
             // A prefixed NodePath literal contributes only its string.
             if (self.pathPrefix(file, cursor)) cursor += 1;
             if (tokens[cursor].kind == .string) {
@@ -1839,8 +1851,8 @@ pub const Store = struct {
                 try path.appendSlice(self.allocator, value);
             }
             cursor += 1;
-            if (cursor == end) break;
-            if (!is(file, cursor, "+") or cursor + 1 >= end) return null;
+            if (cursor == expression_end) break;
+            if (!is(file, cursor, "+") or cursor + 1 >= expression_end) return null;
             cursor += 1;
         }
         return try path.toOwnedSlice(self.allocator);
@@ -5337,6 +5349,43 @@ test "static scene path constants respect the nearest declaration and scope" {
                 try std.testing.expectEqualStrings(root ++ "/inner.gd", result.locations[0].uri);
             }
         }
+    }
+}
+
+test "deeply nested static path wrappers fold without recursive calls" {
+    @setEvalBranchQuota(100000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const layers = 1000;
+        var path: std.ArrayList(u8) = .empty;
+        defer path.deinit(allocator);
+        try path.appendSlice(allocator, "\"Panel\"");
+        for (0..layers) |_| {
+            try path.insertSlice(allocator, 0, "(");
+            try path.append(allocator, ')');
+        }
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, "const PATH = ");
+        try source.appendSlice(allocator, path.items);
+        try source.append(allocator, '\n');
+        const wide = try std.unicode.utf8ToUtf16LeAlloc(allocator, source.items);
+        defer allocator.free(wide);
+        const revision = store.revision + 1;
+        try store.put(revision, root ++ "/caller.gd", wide);
+        const file = store.files.getPtr(root ++ "/caller.gd").?;
+        const string_index = for (file.snapshot.tokens, 0..) |token, index| {
+            if (token.kind == .string) break index;
+        } else return error.TestUnexpectedResult;
+        const folded = (try store.staticPathExpression(file, string_index - layers, string_index + layers + 1, 0)) orelse
+            return error.TestUnexpectedResult;
+        defer allocator.free(folded);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), folded);
     }
 }
 
