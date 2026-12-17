@@ -1651,8 +1651,10 @@ parameter may have a default; when the argument is omitted, the default is evalu
 declaring file as a constant and bound like an argument. A default that is a `const` name declared
 earlier in the same file and never reassigned is evaluated at its declaration, so
 `const WIDGET = preload("res://widget.gd").new()` works as a default; a constant declared later, a
-constant hidden in another scope or a reassigned name binds nothing. A literal `null` default, or any default
-that is not a provable construction, binds no constructor, so the factory stays provable only when
+constant hidden in another scope or a reassigned name binds nothing. A supported scalar default expression
+(for example `enabled = 1 + 1`) is folded in the declaring file and is available to branch conditions,
+while a literal `null` default, or any default
+that is not a provable construction or scalar, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
 defaults never see the caller's parameter bindings. An argument after an omitted parameter,
 literals and side effects stay unproven, and extra arguments stay unproven without a rest parameter.
@@ -1702,12 +1704,12 @@ bound as a value too, so `func attach(child, label): child.name = label` called 
 helper body can reuse an integer argument. A parameter shadows a class constant of the same name,
 and the argument expression is folded in the caller's file, not the helper's. Omitted trailing parameters use their declared defaults exactly like factories: a
 provable construction default is bound as a new local, a literal scalar default (such as
-`enabled = true`) keeps its value so it can decide a branch in the helper body, a literal `null`
+`enabled = true`) or a supported scalar expression such as `enabled = 1 + 1` keeps its value so it can decide a branch in the helper body, a literal `null`
 or an unprovable default binds nothing, and a parameter without a default leaves the helper unproven.
 Helper bodies follow the same `if`/`elif`/`else` suite tracking as the caller: a proven branch
 is followed, a dead branch is skipped, and an undecidable chain keeps subsequent queries
 unproven. Explicit scalar arguments override defaults; reassignment remains conservative.
-Regression cases cover both Godot generations, boolean and numeric defaults, explicit
+Regression cases cover both Godot generations, boolean and numeric defaults, folded arithmetic defaults, explicit
 overrides, dead branches, unknown defaults, and reassignment. A default evaluated
 while an enclosing factory is active restores that factory's parameter bindings afterwards. A helper
 declared in an inherited script is

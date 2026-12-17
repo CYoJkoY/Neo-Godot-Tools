@@ -1730,6 +1730,23 @@ const Walk = struct {
         return self.construction(default.start, default.end, depth + 1);
     }
 
+    /// Folds a scalar default in its declaring file without inheriting caller
+    /// bindings. Defaults are constant expressions, so factory and helper
+    /// parameters from an enclosing call must not affect their value.
+    fn defaultScalar(self: *Walk, input: Input, bounds: receiver.Bounds) ?Value {
+        const saved_input = self.input;
+        const saved_parameter_count = self.parameters.items.len;
+        var isolated_input = input;
+        isolated_input.bindings = &.{};
+        self.input = isolated_input;
+        self.parameters.clearRetainingCapacity();
+        defer {
+            self.parameters.items.len = saved_parameter_count;
+            self.input = saved_input;
+        }
+        return self.scalarExpression(bounds.start, bounds.end);
+    }
+
     /// Bounds of a class-level `const NAME = <value>` declared before `index`
     /// in the same file and never reassigned. Function-local constants and
     /// constants declared later do not carry across scopes.
@@ -1890,7 +1907,7 @@ const Walk = struct {
                 // default, so such a call is not a valid construction.
                 const default = self.defaultExpression(target_input, declaration) orelse return null;
                 values[index] = try self.defaultValue(target_input, declaration, depth);
-                scalars[index] = literalValue(target_input, default.start, default.end, self.allocator);
+                scalars[index] = self.defaultScalar(target_input, default);
                 continue;
             }
             const argument = arguments.get(index) orelse return null;
@@ -2867,6 +2884,10 @@ const Walk = struct {
                     continue;
                 }
                 if (literalValue(self.input, default.start, default.end, self.allocator)) |value| {
+                    bindings[index].value = value;
+                    continue;
+                }
+                if (self.defaultScalar(self.input, default)) |value| {
                     bindings[index].value = value;
                     continue;
                 }
