@@ -40,7 +40,8 @@ pub fn relativeScript(arena: Allocator, root_uri: []const u8, uri: []const u8) !
 }
 
 pub fn relativeScene(arena: Allocator, root_uri: []const u8, uri: []const u8) ![]const u8 {
-    return relativeIndexedFile(arena, root_uri, uri, if (std.mem.endsWith(u8, uri, ".scn")) ".scn" else ".tscn");
+    const extension: []const u8 = if (std.mem.endsWith(u8, uri, ".scn")) ".scn" else if (std.mem.endsWith(u8, uri, ".escn")) ".escn" else ".tscn";
+    return relativeIndexedFile(arena, root_uri, uri, extension);
 }
 
 pub fn relativeResource(arena: Allocator, root_uri: []const u8, uri: []const u8) ![]const u8 {
@@ -381,9 +382,39 @@ test "scene URI scan enforces root boundaries and excludes hidden paths" {
     const allocator = arena.allocator();
     const root = if (builtin.os.tag == .windows) "file:///E:/project" else "file:///project";
     try std.testing.expectEqualStrings("scenes/main.tscn", try relativeScene(allocator, root, try allocator.print("{s}/scenes/main.tscn", .{root})));
+    // Godot 3 exports text scenes as `.escn`; it is indexed like `.tscn`.
+    try std.testing.expectEqualStrings("scenes/exported.escn", try relativeScene(allocator, root, try allocator.print("{s}/scenes/exported.escn", .{root})));
     for ([_][]const u8{ "/../escape.tscn", "/.godot/cache.tscn", "/scenes%2f..%2fescape.tscn", "/main.tscn.bak" }) |suffix| {
         try std.testing.expectError(error.InvalidUri, relativeScene(allocator, root, try allocator.print("{s}{s}", .{ root, suffix })));
     }
+}
+
+test "workspace scan indexes escn text scenes as scenes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scenes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "scenes/actor.gd", .data = "extends Node\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "scenes/main.escn", .data =
+        "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://scenes/actor.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Node\"]\n" ++
+        "script = ExtResource(1)\n" });
+    const absolute = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(absolute);
+    var root_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer root_arena.deinit();
+    const root = try fileUri(root_arena.allocator(), absolute);
+    var index = @import("workspace_index.zig").Store.init(std.testing.allocator);
+    defer index.deinit();
+    try index.setRoot(root);
+    var opened = documents.Store.init(std.testing.allocator);
+    defer opened.deinit();
+    _ = try scan(io, std.testing.allocator, root, &index, &opened, false);
+    var scene_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scene_arena.deinit();
+    const scene_uri = try root_arena.allocator().print("{s}/scenes/main.escn", .{root});
+    try std.testing.expect(index.scenes.contains(scene_uri));
 }
 
 test "resource links resolve relative paths and res paths inside the project" {
