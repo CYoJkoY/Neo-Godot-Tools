@@ -1043,15 +1043,74 @@ pub const Store = struct {
     fn sceneGraph(self: *Store, uri: []const u8, depth: usize) Allocator.Error!?SceneNodes {
         if (self.scene_graphs.get(uri)) |graph| return graph;
         if (depth >= self.resolutionDepth()) return null;
-        const scene = self.scenes.getPtr(uri) orelse return null;
+        const Frame = struct {
+            uri: []const u8,
+            depth: usize,
+            dependencies: []const []const u8,
+            next: usize = 0,
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(scratch);
+
+        const root_scene = self.scenes.getPtr(uri) orelse return null;
         try self.scene_graphs.put(uri, null);
+        try frames.append(scratch, .{
+            .uri = uri,
+            .depth = depth,
+            .dependencies = try self.sceneDependencies(scratch, root_scene),
+        });
+        while (frames.items.len != 0) {
+            const frame_index = frames.items.len - 1;
+            if (frames.items[frame_index].next < frames.items[frame_index].dependencies.len) {
+                const dependency = frames.items[frame_index].dependencies[frames.items[frame_index].next];
+                const dependency_depth = frames.items[frame_index].depth + 1;
+                frames.items[frame_index].next += 1;
+                if (self.scene_graphs.contains(dependency) or dependency_depth >= self.resolutionDepth()) continue;
+                const dependency_scene = self.scenes.getPtr(dependency) orelse continue;
+                try self.scene_graphs.put(dependency, null);
+                try frames.append(scratch, .{
+                    .uri = dependency,
+                    .depth = dependency_depth,
+                    .dependencies = try self.sceneDependencies(scratch, dependency_scene),
+                });
+                continue;
+            }
+
+            const completed = frames.pop().?;
+            const scene = self.scenes.getPtr(completed.uri) orelse continue;
+            const graph = try self.buildSceneGraph(scene);
+            self.scene_graphs.getPtr(completed.uri).?.* = graph;
+        }
+        return self.scene_graphs.get(uri) orelse null;
+    }
+
+    fn sceneDependencies(self: *Store, allocator: Allocator, scene: *const SceneTarget) Allocator.Error![]const []const u8 {
+        var dependencies: std.ArrayList([]const u8) = .empty;
+        try self.appendSceneDependency(&dependencies, allocator, scene.root);
+        var nodes = scene.nodes.iterator();
+        while (nodes.next()) |entry| {
+            if (entry.value_ptr.*) |node| try self.appendSceneDependency(&dependencies, allocator, node);
+        }
+        return try dependencies.toOwnedSlice(allocator);
+    }
+
+    fn appendSceneDependency(self: *Store, dependencies: *std.ArrayList([]const u8), allocator: Allocator, node: SceneNode) Allocator.Error!void {
+        const uri = self.sceneUri(node.base_uid, node.base_uri) orelse return;
+        try dependencies.append(allocator, uri);
+    }
+
+    fn buildSceneGraph(self: *Store, scene: *const SceneTarget) Allocator.Error!SceneNodes {
         var graph: SceneNodes = .empty;
-        try self.expandSceneNode(&graph, .{ .path = "", .node = scene.root, .depth = depth });
+        try self.copySceneBranch(&graph, "", scene.root);
+        try self.overlaySceneNode(&graph, "", scene.root);
         var nodes = scene.nodes.iterator();
         while (nodes.next()) |entry| {
             const path = entry.key_ptr.*;
             const node = entry.value_ptr.* orelse continue;
-            if (node.base_uri != null or node.base_uid != null) try self.copySceneBranch(&graph, path, node, depth);
+            if (node.base_uri != null or node.base_uid != null) try self.copySceneBranch(&graph, path, node);
         }
         nodes = scene.nodes.iterator();
         while (nodes.next()) |entry| {
@@ -1060,18 +1119,12 @@ pub const Store = struct {
                 try self.overlaySceneNode(&graph, path, node);
             } else try graph.put(self.scene_links.allocator(), path, null);
         }
-        self.scene_graphs.getPtr(uri).?.* = graph;
         return graph;
     }
 
-    fn expandSceneNode(self: *Store, graph: *SceneNodes, input: struct { path: []const u8, node: SceneNode, depth: usize }) Allocator.Error!void {
-        try self.copySceneBranch(graph, input.path, input.node, input.depth);
-        try self.overlaySceneNode(graph, input.path, input.node);
-    }
-
-    fn copySceneBranch(self: *Store, graph: *SceneNodes, path: []const u8, node: SceneNode, depth: usize) Allocator.Error!void {
+    fn copySceneBranch(self: *Store, graph: *SceneNodes, path: []const u8, node: SceneNode) Allocator.Error!void {
         const uri = self.sceneUri(node.base_uid, node.base_uri) orelse return;
-        const base = (try self.sceneGraph(uri, depth + 1)) orelse return;
+        const base = (self.scene_graphs.get(uri) orelse null) orelse return;
         const arena = self.scene_links.allocator();
         var children = base.iterator();
         while (children.next()) |entry| {
@@ -4354,6 +4407,63 @@ test "scene paths resolve parent traversal unique names instances and embedded s
             const result = try store.query(2, caller_uri, offset + 1, true, true);
             try std.testing.expectEqual(resolves, result.resolved);
         }
+    }
+}
+
+test "scene inheritance expansion uses heap frames beyond the small-workspace depth floor" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const widget_uri = root ++ "/widget.gd";
+    const caller_source = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nfunc inspect():\n\t$Leaf.marker\n");
+    const filler_source = try allocator.alloc(u16, 2048);
+    defer allocator.free(filler_source);
+    @memset(filler_source, ' ');
+    const chain_length = 1024;
+
+    inline for (.{ true, false }) |godot3| {
+        const format = if (godot3) "2" else "3";
+        const caller_id = if (godot3) "1" else "\"1_caller\"";
+        const packed_id = if (godot3) "2" else "\"2_packed\"";
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, caller_uri, caller_source);
+        try store.put(2, widget_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.put(3, root ++ "/filler.gd", filler_source);
+
+        for (0..chain_length) |index| {
+            const scene_uri = try allocator.print("{s}/scene-{d}.tscn", .{ root, index });
+            defer allocator.free(scene_uri);
+            const next_index = index + 1;
+            const scene_text = if (next_index < chain_length)
+                try allocator.print(
+                    "[gd_scene format={s}]\n[ext_resource type=\"PackedScene\" path=\"res://scene-{d}.tscn\" id={s}]\n[node name=\"Root\" instance=ExtResource({s})]\n",
+                    .{ format, next_index, packed_id, packed_id },
+                )
+            else
+                try allocator.print(
+                    "[gd_scene format={s}]\n[ext_resource type=\"Script\" path=\"res://widget.gd\" id={s}]\n[node name=\"Root\" type=\"Node\"]\n[node name=\"Leaf\" type=\"Label\" parent=\".\"]\nscript = ExtResource({s})\n",
+                    .{ format, packed_id, packed_id },
+                );
+            defer allocator.free(scene_text);
+            try store.setScene(scene_uri, scene_text);
+        }
+
+        const main_scene = try allocator.print(
+            "[gd_scene format={s}]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id={s}]\n" ++
+                "[ext_resource type=\"PackedScene\" path=\"res://scene-0.tscn\" id={s}]\n" ++
+                "[node name=\"Root\" instance=ExtResource({s})]\nscript = ExtResource({s})\n",
+            .{ format, caller_id, packed_id, packed_id, caller_id },
+        );
+        defer allocator.free(main_scene);
+        try store.setScene(root ++ "/main.tscn", main_scene);
+
+        const offset = std.mem.indexOf(u16, caller_source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(3, caller_uri, offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqualStrings(widget_uri, result.locations[0].uri);
     }
 }
 
