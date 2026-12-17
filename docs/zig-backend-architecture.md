@@ -1652,7 +1652,8 @@ declaring file as a constant and bound like an argument. A default that is a `co
 earlier in the same file and never reassigned is evaluated at its declaration, so
 `const WIDGET = preload("res://widget.gd").new()` works as a default; a constant declared later, a
 constant hidden in another scope or a reassigned name binds nothing. A supported scalar default expression
-(for example `enabled = 1 + 1`) is folded in the declaring file and is available to branch conditions,
+(for example `enabled = 1 + 1`) or a statically folded string default is evaluated in the declaring file;
+the scalar can decide a branch, and a string can provide a helper's dynamic node name,
 while a literal `null` default, or any default
 that is not a provable construction or scalar, binds no constructor, so the factory stays provable only when
 its return path does not depend on it. Passing a literal `null` also binds no constructor, and
@@ -1704,7 +1705,7 @@ bound as a value too, so `func attach(child, label): child.name = label` called 
 helper body can reuse an integer argument. A parameter shadows a class constant of the same name,
 and the argument expression is folded in the caller's file, not the helper's. Omitted trailing parameters use their declared defaults exactly like factories: a
 provable construction default is bound as a new local, a literal scalar default (such as
-`enabled = true`) or a supported scalar expression such as `enabled = 1 + 1` keeps its value so it can decide a branch in the helper body, a literal `null`
+`enabled = true`), a supported scalar expression such as `enabled = 1 + 1`, or a statically folded string default keeps its value for the helper body; strings can name attached nodes, and scalar values can decide branches. A literal `null`
 or an unprovable default binds nothing, and a parameter without a default leaves the helper unproven.
 Helper bodies follow the same `if`/`elif`/`else` suite tracking as the caller: a proven branch
 is followed, a dead branch is skipped, and an undecidable chain keeps subsequent queries
