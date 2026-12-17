@@ -1312,11 +1312,13 @@ pub const Store = struct {
         if (token.kind != .string or token.end <= token.start + 2 or token.end > file.document.source.len) return null;
         const literal = file.document.source[token.start..token.end];
         if ((literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
-        if (std.mem.indexOfAny(u16, literal, &.{ '\\', '\r', '\n' }) != null) return null;
+        if (std.mem.indexOfAny(u16, literal, &.{ '\r', '\n' }) != null) return null;
+        const path_units = (try self.decodeScenePath(literal)) orelse return null;
+        defer self.allocator.free(path_units);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const allocator = scratch.allocator();
-        const path = std.unicode.utf16LeToUtf8Alloc(allocator, literal[1 .. literal.len - 1]) catch |err| switch (err) {
+        const path = std.unicode.utf16LeToUtf8Alloc(allocator, path_units) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
@@ -6422,6 +6424,36 @@ test "dynamic scene constructors accept arguments without evaluating them" {
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case[1], result.resolved);
         }
+    }
+}
+
+test "scene constructors decode escaped resource paths in both generations" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const member_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/child_scene.tscn";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, member_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(scene_uri, "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=1]\n" ++
+            "[node name=\"Child\" type=\"Label\"]\nscript = ExtResource(1)\n");
+        const source_text = try std.fmt.allocPrint(allocator,
+            "extends Control\nfunc run():\n\tpreload(\"res://child\\u005fscene.tscn\").{s}().marker\n",
+            .{if (godot3) "instance" else "instantiate"},
+        );
+        defer allocator.free(source_text);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, source_text);
+        defer allocator.free(source);
+        try store.put(2, caller_uri, source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, caller_uri, offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
     }
 }
 
