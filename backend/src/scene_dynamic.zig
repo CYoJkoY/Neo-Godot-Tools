@@ -1269,6 +1269,7 @@ const Walk = struct {
         const Task = union(enum) {
             eval: struct { start: usize, end: usize },
             apply: usize,
+            unary,
         };
         var tasks: std.ArrayList(Task) = .empty;
         defer tasks.deinit(self.allocator);
@@ -1294,17 +1295,32 @@ const Walk = struct {
                         stop -= 1;
                     }
                     if (start >= stop) return null;
+                    if (self.input.is(start, "~")) {
+                        if (start + 1 >= stop) return null;
+                        tasks.append(self.allocator, .unary) catch return null;
+                        tasks.append(self.allocator, .{ .eval = .{ .start = start + 1, .end = stop } }) catch return null;
+                        continue;
+                    }
                     const addition = self.topLevel(start, stop, "+");
                     const subtraction = self.topLevel(start, stop, "-");
                     const additive = if (addition != null and subtraction != null)
                         @max(addition.?, subtraction.?)
                     else
                         addition orelse subtraction;
+                    const bitwise_or = self.topLevel(start, stop, "|");
+                    const bitwise_xor = self.topLevel(start, stop, "^");
+                    const bitwise_and = self.topLevel(start, stop, "&");
+                    const left_shift = self.topLevel(start, stop, "<<");
+                    const right_shift = self.topLevel(start, stop, ">>");
                     const multiplication = self.topLevel(start, stop, "*");
                     const division = self.topLevel(start, stop, "/");
                     const remainder = self.topLevel(start, stop, "%");
-                    const multiplicative = rightmost(multiplication, division, remainder);
-                    const operator = additive orelse multiplicative orelse return null;
+                    const operator = bitwise_or orelse
+                        bitwise_xor orelse
+                        bitwise_and orelse
+                        additive orelse
+                        rightmostTwo(left_shift, right_shift) orelse
+                        rightmost(multiplication, division, remainder) orelse return null;
                     if (operator == start or operator + 1 >= stop) return null;
                     tasks.append(self.allocator, .{ .apply = operator }) catch return null;
                     tasks.append(self.allocator, .{ .eval = .{ .start = operator + 1, .end = stop } }) catch return null;
@@ -1315,6 +1331,13 @@ const Walk = struct {
                     const left = values.pop() orelse return null;
                     const value = self.binaryScalar(left, right, operator) orelse return null;
                     values.append(self.allocator, value) catch return null;
+                },
+                .unary => {
+                    const value = values.pop() orelse return null;
+                    switch (value) {
+                        .integer => |integer| values.append(self.allocator, .{ .integer = ~integer }) catch return null,
+                        else => return null,
+                    }
                 },
             }
         }
@@ -1327,6 +1350,11 @@ const Walk = struct {
         const is_multiply = self.input.is(operator, "*");
         const is_divide = self.input.is(operator, "/");
         const is_remainder = self.input.is(operator, "%");
+        const is_bitwise_or = self.input.is(operator, "|");
+        const is_bitwise_xor = self.input.is(operator, "^");
+        const is_bitwise_and = self.input.is(operator, "&");
+        const is_left_shift = self.input.is(operator, "<<");
+        const is_right_shift = self.input.is(operator, ">>");
         if (left == .integer and right == .integer) {
             const left_integer = left.integer;
             const right_integer = right.integer;
@@ -1340,6 +1368,14 @@ const Walk = struct {
             if (is_remainder) {
                 if (right_integer == 0 or (left_integer == std.math.minInt(i64) and right_integer == -1)) return null;
                 return .{ .integer = @rem(left_integer, right_integer) };
+            }
+            if (is_bitwise_or) return .{ .integer = left_integer | right_integer };
+            if (is_bitwise_xor) return .{ .integer = left_integer ^ right_integer };
+            if (is_bitwise_and) return .{ .integer = left_integer & right_integer };
+            if (is_left_shift or is_right_shift) {
+                if (left_integer < 0 or right_integer < 0 or right_integer >= 64) return null;
+                const shift: u6 = @intCast(right_integer);
+                return .{ .integer = if (is_left_shift) left_integer << shift else left_integer >> shift };
             }
             return null;
         }
@@ -1368,6 +1404,10 @@ const Walk = struct {
             return null;
         if (!std.math.isFinite(result)) return null;
         return .{ .float = result };
+    }
+
+    fn rightmostTwo(first: ?usize, second: ?usize) ?usize {
+        return if (first) |left| if (second) |right| @max(left, right) else left else second;
     }
 
     fn rightmost(first: ?usize, second: ?usize, third: ?usize) ?usize {

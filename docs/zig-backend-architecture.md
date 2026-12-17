@@ -1472,7 +1472,10 @@ signed integer divided or reduced modulo `-1`, and non-finite float results rema
 arithmetic fold runs on an explicit task stack, so a long operand chain is bounded by its source
 tokens rather than a fixed nesting budget or the native call stack. The same fold decides a
 condition's numeric truthiness (`if 1 + 1:`) and the operands of numeric comparisons
-(`1 + 2 == 3`); an overflowing or non-finite result stays undecided. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
+(`1 + 2 == 3`). Integer bitwise `&`, `|`, `^`, shifts `<<`, `>>` and unary `~` also fold when
+their operands are integers; shifts require a non-negative left operand and a count in `0..63`.
+Unsupported operands or shift values stay undecided. `and` / `or` chains are decided with
+short-circuiting and GDScript precedence (`and` binds
 tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
 side is a runtime value, while a chain with no deciding literal stays undecided. The chain is folded
 with an explicit heap-allocated frame stack, not native recursion, so a long chain or deeply nested
