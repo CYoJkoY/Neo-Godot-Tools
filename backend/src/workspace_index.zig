@@ -1698,11 +1698,19 @@ pub const Store = struct {
         return result;
     }
 
-    fn quotedScenePath(literal: []const u16) ?[]const u16 {
-        if (literal.len < 3 or (literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0]) return null;
-        const path = literal[1 .. literal.len - 1];
-        if (std.mem.indexOfAny(u16, path, &.{ '\\', '\n', '\r', literal[0] }) != null) return null;
-        return path;
+    fn decodeScenePath(self: *Store, literal: []const u16) Allocator.Error!?[]const u16 {
+        if (literal.len < 2 or (literal[0] != '"' and literal[0] != '\'')) return null;
+        const token = lexer.Token{
+            .kind = .string,
+            .start = 0,
+            .end = literal.len,
+            .line = 0,
+            .character = 0,
+            .indent = 0,
+        };
+        const decoded = (try container_literal.decodeString(self.allocator, literal, token, self.godot3)) orelse return null;
+        defer self.allocator.free(decoded.text);
+        return try self.allocator.dupe(u16, decoded.slice());
     }
 
     fn staticScenePath(self: *Store, file: *const File, start: usize, end: usize) Allocator.Error!?[]const u16 {
@@ -1714,13 +1722,13 @@ pub const Store = struct {
         const raw = file.document.source[bounds.start..bounds.end];
         if (raw.len > 2 and (raw[0] == '^' or raw[0] == '@')) {
             if (!self.pathPrefix(file, tokenAt(file, bounds.start) orelse return null)) return null;
-            const path = quotedScenePath(raw[1..]) orelse return null;
-            return try self.allocator.dupe(u16, path);
+            return self.decodeScenePath(raw[1..]);
         }
         if (raw[0] == '%') {
             if (self.godot3) return null;
             if (raw.len > 2 and (raw[1] == '"' or raw[1] == '\'')) {
-                const unique = quotedScenePath(raw[1..]) orelse return null;
+                const unique = (try self.decodeScenePath(raw[1..])) orelse return null;
+                defer self.allocator.free(unique);
                 const path = try self.allocator.alloc(u16, unique.len + 1);
                 path[0] = '%';
                 @memcpy(path[1..], unique);
@@ -1729,8 +1737,7 @@ pub const Store = struct {
             return try self.allocator.dupe(u16, raw);
         }
         if (raw[0] == '"' or raw[0] == '\'') {
-            const path = quotedScenePath(raw) orelse return null;
-            return try self.allocator.dupe(u16, path);
+            return self.decodeScenePath(raw);
         }
         return try self.allocator.dupe(u16, raw);
     }
@@ -1929,7 +1936,8 @@ pub const Store = struct {
                     if (self.pathPrefix(file, atom.cursor)) atom.cursor += 1;
                     if (atom.cursor >= atom.end) return null;
                     if (tokens[atom.cursor].kind == .string) {
-                        const segment = quotedScenePath(text(file, atom.cursor)) orelse return null;
+                        const segment = (try self.decodeScenePath(text(file, atom.cursor))) orelse return null;
+                        defer self.allocator.free(segment);
                         try atom.path.appendSlice(work_allocator, segment);
                     } else {
                         const bounds = self.constantStringBounds(file, atom.cursor) orelse return null;
@@ -7757,6 +7765,48 @@ test "node path literals accept the generation's prefix in receiver, alias and p
             } else {
                 try std.testing.expect(!result.resolved);
             }
+        }
+    }
+}
+
+test "quoted node path literals resolve through the scene graph" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const member_uri = root ++ "/widget.gd";
+    const scene_uri = root ++ "/main.tscn";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, member_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(scene_uri,
+        "[gd_scene format=3]\n[ext_resource type=\"Script\" path=\"res://caller.gd\" id=\"1_caller\"]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=\"2_widget\"]\n[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(\"1_caller\")\n" ++
+            "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n[node name=\"My Node\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(\"2_widget\")\n[node name=\"Café\" type=\"Label\" parent=\"Panel\"]\nscript = ExtResource(\"2_widget\")\n");
+    inline for (.{
+        // The whole NodePath literal may contain spaces in a node name.
+        .{ "\tget_node(\"Panel/My Node\").marker\n", true },
+        .{ "\t$\"Panel/My Node\".marker\n", true },
+        // Godot string escapes are decoded before NodePath resolution.
+        .{ "\tget_node(\"Panel/Caf\\u00e9\").marker\n", true },
+        .{ "\tget_node(\"Panel/My\\\\ Node\").marker\n", false },
+        // An unknown GDScript escape must remain conservative.
+        .{ "\tget_node(\"Panel/My\\qNode\").marker\n", false },
+    }, 0..) |case, index| {
+        const godot3 = index == 3 or index == 4;
+        store.setGodot3(godot3);
+        const text = try std.fmt.allocPrint(allocator, "extends Control\nfunc run():\n{s}", .{case[0]});
+        defer allocator.free(text);
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, text);
+        defer allocator.free(source);
+        try store.put(store.revision + 1, caller_uri, source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, caller_uri, offset, true, true);
+        if (case[1]) {
+            try std.testing.expect(result.resolved);
+            try std.testing.expectEqualStrings(member_uri, result.locations[0].uri);
+        } else {
+            try std.testing.expect(!result.resolved);
         }
     }
 }

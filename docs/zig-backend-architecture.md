@@ -1344,8 +1344,12 @@ constants outside the query's function or suite. A function-local `var` holding 
 followed too, as long as it is still in scope and never reassigned; the nearest declaration of a name
 wins, so a local `var` shadows an outer constant. A constant from another function, one declared inside a branch
 or loop body (whose suite may not run), a constant declared later and any reassigned name stay
-unproven, as do class members and other runtime-computed paths. The common escapes (`\n`, `\t`,
-`\r`, `\\`, `\"`, `\'` and a line continuation) are decoded; an unknown escape stays unproven.
+unproven, as do class members and other runtime-computed paths. NodePath string literals are decoded
+with the same escape rules as ordinary GDScript strings (the common single-character escapes,
+`\u`/`\U` scalars, raw strings and a line continuation), so a node named `Café` resolves from
+`get_node("Panel/Caf\u00e9")`; an unknown escape, a lone surrogate or an unrepresentable character
+stays unproven instead of being guessed. The quotes themselves are not NodePath syntax: the engine
+splits the decoded string on `/`, so a segment keeps any quotes that survive in the string.
 String decoding also handles a literal at source offset zero without reading a nonexistent prefix;
 this matters for standalone condition and expression analysis as well as ordinary document queries.
 Simple and compound assignments, including `%=` string formatting assignment, invalidate a folded
