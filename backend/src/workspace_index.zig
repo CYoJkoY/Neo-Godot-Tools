@@ -5069,7 +5069,7 @@ test "dynamic factory branch frames grow past the former nesting limit" {
 }
 
 test "dynamic scene factories forward parameters and require matching return origins" {
-    @setEvalBranchQuota(100000);
+    @setEvalBranchQuota(200000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -5159,6 +5159,11 @@ test "dynamic scene factories forward parameters and require matching return ori
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 1.5)\n", .helper = "func wrapper(node, scale):\n\tif scale == 1:\n\t\treturn node\n\treturn null\n", .expected = false },
             // A float local decides a later condition like an integer one.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar scale = -0.0\n\tif scale:\n\t\treturn null\n\treturn node\n", .expected = true },
+            // Simple scalar arithmetic in factory arguments and conditions is
+            // folded with GDScript precedence, while overflow remains unknown.
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 1 + 2 * 3)\n", .helper = "func wrapper(node, count):\n\tif count == 7:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 1 + 2)\n", .helper = "func wrapper(node, count):\n\tif count == 4:\n\t\treturn node\n\treturn null\n", .expected = false },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node):\n\tvar count = 9223372036854775807 + 1\n\tif count:\n\t\treturn node\n\treturn null\n", .expected = false },
             // An integer an f64 cannot represent exactly never compares equal,
             // so the comparison stays undecided instead of picking a branch.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 9007199254740993)\n", .helper = "func wrapper(node, big):\n\tif big == 9007199254740992.0:\n\t\treturn node\n\telse:\n\t\treturn null\n", .expected = false },
