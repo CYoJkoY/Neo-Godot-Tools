@@ -1423,7 +1423,8 @@ already attached, explicitly named child: the child keeps its name and only its 
 changes, so `$Panel/Name` resolves after the call. The new parent follows the same rules as an
 `add_child` parent (a literal `$Path` or `get_node(...)` expression, a local attached by this walk,
 or a helper parameter bound to a scene path); `keep_global_transform` only affects the transform and
-is accepted as a literal `true` or `false`. Parent and child paths are normalized (`./` and `../`)
+is accepted when it is a literal or another statically provable boolean local/helper binding.
+An unresolved or non-boolean expression stays conservative. Parent and child paths are normalized (`./` and `../`)
 before they are compared. Descendants attached earlier move with the subtree and are rebased, a move
 onto an existing sibling path, under the node itself or under one of its descendants is rejected,
 and a node that is not attached, has no explicit name, or carries a readable-name suffix stays

@@ -3167,7 +3167,10 @@ const Walk = struct {
         if (total == 1) return true;
         // `keep_global_transform` only moves the transform, never the path.
         const flag = args.get(1) orelse return false;
-        return flag.end == flag.start + 1 and (self.input.is(flag.start, "true") or self.input.is(flag.start, "false"));
+        return switch (self.scalarExpression(flag.start, flag.end) orelse return false) {
+            .boolean => true,
+            else => false,
+        };
     }
 
     fn reparentTo(self: *Walk, parent: receiver.Bounds, call: usize, child_index: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
