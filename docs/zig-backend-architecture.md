@@ -1594,11 +1594,11 @@ Grouping parentheses and `NodePath(...)` around a format operand are peeled
 iteratively, and a lone string, helper binding, path-prefixed literal or
 constant alias folds without spending an extra lookup step, so a nested
 `"%s" % ("%s" % ...)` argument chain is limited by the source-derived budget
-rather than by one recursion per level. Nested compound expressions still use
-the source-derived lookup budget and the dynamic-scene path folder additionally
-stops at 128 recursive frames; deeper formatting operands remain unproven rather
-than risking native stack exhaustion. Tests verify both a foldable nested path
-and safe rejection beyond this limit. Known escapes are
+rather than by one recursion per level. The dynamic-scene path folder walks its
+tasks on an explicit stack, so nested `+`, `%` and formatting operands do not
+consume native call stack: their depth is bounded by the source-derived lookup
+budget and by memory, not by a fixed frame count. Tests verify a 256-level
+nested formatting argument chain in both Godot profiles. Known escapes are
 decoded and an unknown escape stays unproven. The method name
 must be a quoted `add_child` literal and the child a plain local node or a provable inline
 construction; a computed method name, a computed argument or any other deferred method stays
