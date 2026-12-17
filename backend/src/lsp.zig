@@ -118,6 +118,10 @@ pub fn initializeResult(allocator: Allocator, id: std.json.Value, generation: Go
             .foldingRangeProvider = true,
             .documentLinkProvider = .{ .resolveProvider = false },
             .documentFormattingProvider = true,
+            .semanticTokensProvider = .{
+                .legend = .{ .tokenTypes = [_][]const u8{ "nodePath", "parameter" }, .tokenModifiers = [_][]const u8{} },
+                .full = true,
+            },
             .experimental = .{ .nativeSymbolProvider = true, .embeddedScriptProvider = true },
         },
         .serverInfo = .{ .name = "Neo Godot Zig LSP", .version = @import("protocol.zig").backend_version },
@@ -197,6 +201,61 @@ test "Godot capabilities publish the selected catalog with the official notifica
         try std.testing.expect(engine_api.findClass(api, if (generation == .godot3) "Spatial" else "Node3D") != null);
         try std.testing.expect(engine_api.findClass(api, if (generation == .godot3) "Node3D" else "Spatial") == null);
     }
+}
+
+test "initialize advertises semantic tokens with the node path and parameter legend" {
+    const body = try initializeResult(std.testing.allocator, .{ .integer = 7 }, .godot4);
+    defer std.testing.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const provider = parsed.value.object.get("result").?.object.get("capabilities").?.object.get("semanticTokensProvider").?.object;
+    const legend = provider.get("legend").?.object;
+    const types = legend.get("tokenTypes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), types.len);
+    try std.testing.expectEqualStrings("nodePath", types[0].string);
+    try std.testing.expectEqualStrings("parameter", types[1].string);
+    try std.testing.expectEqual(@as(usize, 0), legend.get("tokenModifiers").?.array.items.len);
+    try std.testing.expect(provider.get("full").?.bool);
+}
+
+test "semantic tokens encode node path literals and parameter bindings relative to the previous token" {
+    const Decoded = struct { line: usize, start: usize, length: usize, kind: usize };
+    var store = documents.Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = "func heal(health: int) -> void:\n\tvar other = health\n\thealth += 1\n\tget_node(\"Player/Camera\")\n";
+    _ = try store.put("file:///tokens.gd", std.unicode.utf8ToUtf16LeStringLiteral(source), 1);
+
+    var session: Session = .{ .initialized = true };
+    defer session.deinit();
+    var request_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer request_arena.deinit();
+    const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"textDocument\":{\"uri\":\"file:///tokens.gd\"}}", .{});
+    defer params.deinit();
+    const response = try request(std.Io.Threaded.global_single_threaded.io(), std.testing.allocator, request_arena.allocator(), .{ .integer = 3 }, "textDocument/semanticTokens/full", params.value, &store, null, &session);
+    defer std.testing.allocator.free(response);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, response, .{});
+    defer parsed.deinit();
+    const data = parsed.value.object.get("result").?.object.get("data").?.array.items;
+    try std.testing.expectEqual(@as(usize, 20), data.len);
+
+    var decoded: std.ArrayList(Decoded) = .empty;
+    defer decoded.deinit(std.testing.allocator);
+    var line: usize = 0;
+    var character: usize = 0;
+    var index: usize = 0;
+    while (index < data.len) : (index += 5) {
+        const delta_line: usize = @intCast(data[index].integer);
+        const delta_character: usize = @intCast(data[index + 1].integer);
+        line += delta_line;
+        character = if (delta_line == 0) character + delta_character else delta_character;
+        try decoded.append(std.testing.allocator, .{ .line = line, .start = character, .length = @intCast(data[index + 2].integer), .kind = @intCast(data[index + 3].integer) });
+        try std.testing.expectEqual(@as(i64, 0), data[index + 4].integer);
+    }
+    try std.testing.expectEqual(@as(usize, 4), decoded.items.len);
+    try std.testing.expectEqual(Decoded{ .line = 0, .start = 10, .length = 6, .kind = 1 }, decoded.items[0]);
+    try std.testing.expectEqual(Decoded{ .line = 1, .start = 13, .length = 6, .kind = 1 }, decoded.items[1]);
+    try std.testing.expectEqual(Decoded{ .line = 2, .start = 1, .length = 6, .kind = 1 }, decoded.items[2]);
+    try std.testing.expectEqual(Decoded{ .line = 3, .start = 10, .length = 15, .kind = 0 }, decoded.items[3]);
 }
 
 fn parseNativeSymbol(allocator: Allocator, api: engine_api.Api, owner: []const u8, name: []const u8) Error!std.json.Parsed(std.json.Value) {
@@ -429,6 +488,76 @@ fn symbolSelectionRange(source: []const u16, symbol: documents.Symbol) parser.Ra
     return .{ .start = start, .end = end };
 }
 
+const SemanticToken = struct { start: usize, end: usize, kind: u32 };
+
+fn isNodePathCall(source: []const u16, tokens: []const lexer.Token, string_index: usize) bool {
+    if (string_index < 2 or tokens[string_index - 1].kind != .punctuation or source[tokens[string_index - 1].start] != '(') return false;
+    const callee = tokens[string_index - 2];
+    if (callee.kind != .identifier) return false;
+    const names = [_][]const u8{ "get_node", "has_node", "find_node", "get_node_or_null", "has_node_and_resource" };
+    for (names) |name| {
+        if (callee.end - callee.start != name.len) continue;
+        var matches = true;
+        for (source[callee.start..callee.end], name) |unit, byte| if (unit != byte) {
+            matches = false;
+            break;
+        };
+        if (matches) return true;
+    }
+    return false;
+}
+
+fn semanticTokens(json: *std.json.Stringify, allocator: Allocator, document: *const documents.Document) Error!void {
+    const tokens = try lexer.lex(allocator, document.source);
+    var semantic: std.ArrayList(SemanticToken) = .empty;
+    const snapshot = try references.bindingSnapshot(allocator, document);
+    const parameter_offsets = try allocator.alloc(bool, document.source.len);
+    @memset(parameter_offsets, false);
+    collectParameterOffsets(document.parsed.script.declarations, parameter_offsets);
+    for (snapshot.tokens, snapshot.declarations) |token, declaration| {
+        if (token.kind != .identifier or declaration == null or declaration.? >= parameter_offsets.len) continue;
+        if (!parameter_offsets[declaration.?]) continue;
+        try semantic.append(allocator, .{ .start = token.start, .end = @min(token.end, document.source.len), .kind = 1 });
+    }
+    for (tokens, 0..) |token, index| {
+        if (token.kind == .string and isNodePathCall(document.source, tokens, index))
+            try semantic.append(allocator, .{ .start = token.start, .end = token.end, .kind = 0 });
+    }
+    std.mem.sort(SemanticToken, semantic.items, {}, struct {
+        fn lessThan(_: void, left: SemanticToken, right: SemanticToken) bool {
+            return left.start < right.start;
+        }
+    }.lessThan);
+    try json.beginObject();
+    try json.objectField("data");
+    try json.beginArray();
+    var previous_line: usize = 0;
+    var previous_character: usize = 0;
+    for (semantic.items) |token| {
+        const position = positionAt(document.source, token.start);
+        const delta_line = position.line - previous_line;
+        const delta_character = if (delta_line == 0) position.character - previous_character else position.character;
+        try json.write(delta_line);
+        try json.write(delta_character);
+        try json.write(token.end - token.start);
+        try json.write(token.kind);
+        try json.write(@as(u32, 0));
+        previous_line = position.line;
+        previous_character = position.character;
+    }
+    try json.endArray();
+    try json.endObject();
+}
+
+fn collectParameterOffsets(declarations: []const parser.Declaration, offsets: []bool) void {
+    for (declarations) |declaration| {
+        for (declaration.parameters) |parameter| {
+            if (parameter.range.start.offset < offsets.len) offsets[parameter.range.start.offset] = true;
+        }
+        collectParameterOffsets(declaration.declarations, offsets);
+    }
+}
+
 fn writeHierarchicalSymbol(json: *std.json.Stringify, arena: Allocator, source: []const u16, symbols: []const documents.Symbol, index: usize) Error!void {
     const symbol = symbols[index];
     try json.beginObject();
@@ -492,7 +621,8 @@ pub fn request(
         "textDocument/foldingRange",      "textDocument/definition",   "textDocument/declaration",       "textDocument/references",
         "textDocument/documentHighlight", "textDocument/hover",        "textDocument/completion",        "textDocument/signatureHelp",
         "textDocument/prepareRename",     "textDocument/rename",       "completionItem/resolve",         "textDocument/willSaveWaitUntil",
-        "textDocument/formatting",        "textDocument/codeLens",     "textDocument/colorPresentation", "gdscript/embeddedScript",
+        "textDocument/formatting",        "textDocument/codeLens",     "textDocument/colorPresentation", "textDocument/semanticTokens/full",
+        "gdscript/embeddedScript",
     };
     var recognized = false;
     for (supported) |name| if (std.mem.eql(u8, method, name)) {
@@ -555,6 +685,11 @@ pub fn request(
             return output.toOwnedSlice();
         }
         const document = store.documents.getPtr(uri) orelse if (indexed) |file| &file.document else return error.InvalidParams;
+        if (std.mem.eql(u8, method, "textDocument/semanticTokens/full")) {
+            try semanticTokens(&json, arena, document);
+            try json.endObject();
+            return output.toOwnedSlice();
+        }
         if (std.mem.eql(u8, method, "textDocument/formatting")) {
             const options = try formattingOptions(params);
             try json.beginArray();
