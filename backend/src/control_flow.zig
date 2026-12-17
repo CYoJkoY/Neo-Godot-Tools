@@ -182,7 +182,7 @@ const Walker = struct {
         return wildcard or (limit == start + 1 and self.is(start, "_"));
     }
 
-    const Context = struct { indent: usize, loop_depth: usize = 0 };
+    const Context = struct { indent: usize, loop_depth: usize = 0, in_match: bool = false };
 
     const Chain = enum { none, conditional, matching };
 
@@ -302,7 +302,7 @@ const Walker = struct {
             return false;
         };
         parent.exhaustive = parent.exhaustive or wildcard;
-        const context: Context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth };
+        const context: Context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth, .in_match = true };
         if (limit + 1 == pattern.end) {
             try frames.append(self.allocator, .{ .context = context, .awaiting = context.indent });
             return true;
@@ -360,6 +360,9 @@ const Walker = struct {
             return flow;
         }
         if (self.is(header.start, "break") or self.is(header.start, "continue")) {
+            // Godot 3 gives every match branch `can_continue`, so a match-level
+            // `continue` resumes the next branch instead of an enclosing loop.
+            if (frame.context.in_match and self.input.generation == .godot3 and self.is(header.start, "continue")) self.analysis.complete = false;
             if (frame.context.loop_depth == 0) self.analysis.complete = false;
             return .{ .falls_through = false, .exits = true };
         }
@@ -528,7 +531,7 @@ test "match flow rejects malformed branches and keeps loop continue distinct" {
     try check("match value:\n    _ when:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("for value in values:\n    match value:\n        1:\n            continue\n        _:\n            return Node.new()\nreturn Node.new()\n", .{ .count = 2, .always_returns = true });
     try check("match value:\n    _ when flag:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false, .generation = .godot3 });
-    try check("for value in values:\n    match value:\n        1:\n            if flag:\n                continue\n        _:\n            return Node.new()\nreturn Resource.new()\n", .{ .count = 2, .always_returns = true, .generation = .godot3 });
+    try check("match value:\n    1:\n        if flag:\n            continue\n    _:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false, .generation = .godot3 });
     try check("match value:\n    _:\n        for item in items:\n            continue\n        return Node.new()\n", .{ .count = 1, .always_returns = true, .generation = .godot3 });
 }
 
