@@ -1460,7 +1460,10 @@ decided by the engine's truthiness: `null`, an empty string and a zero integer o
 while every other number or string is true. Comparisons of two literals use their values, not their
 spelling: integers fold through the selected generation's literal rules (`0x10` is `16`, `0b101` is
 `5`), an int/float pair compares by numeric value (`1 == 1.0`), and strings compare after escape
-decoding (`"a" == "\u0061"`). Equality across an int/float pair is only claimed when the integer is
+decoding (`"a" == "\u0061"`). Literal string membership (`"anel" in "Panel"`) and membership in
+literal arrays of comparable strings, booleans and numbers can also decide a condition; an array
+containing an unprovable element remains undecided. `not in` negates a proven membership result.
+Equality across an int/float pair is only claimed when the integer is
 exactly representable as an `f64`, and a number compared with a string stays undecided, since the
 engine's cross-type ordering is not modeled. A bound name participates on both sides: a factory
 parameter, helper binding or local holding an integer or float compares like the literal it holds.

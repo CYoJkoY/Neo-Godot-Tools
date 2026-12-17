@@ -1087,6 +1087,11 @@ const Walk = struct {
                     frames.append(self.allocator, .{ .begin = frame.begin, .end = op }) catch return null;
                     continue;
                 }
+                if (self.membershipCondition(frame.begin, frame.end)) |membership| {
+                    value = membership;
+                    _ = frames.pop();
+                    continue;
+                }
                 if (input.is(frame.begin, "not") or input.is(frame.begin, "!")) {
                     if (input.is(frame.begin, "!") and input.files.godot3) return null;
                     if (frame.end == frame.begin + 1) return null;
@@ -1164,6 +1169,56 @@ const Walk = struct {
         }
         if (self.literalTruth(begin, end)) |truth| return truth;
         return self.literalComparison(begin, end);
+    }
+
+    fn membershipCondition(self: *const Walk, begin: usize, end: usize) ?bool {
+        const input = self.input;
+        const operator = self.topLevel(begin, end, "in") orelse return null;
+        if (operator == begin or operator + 1 >= end) return null;
+        const negated = operator > begin and input.is(operator - 1, "not");
+        const left_end = if (negated) operator - 1 else operator;
+        const member = self.literalMember(begin, left_end, operator + 1, end) orelse return null;
+        return if (negated) !member else member;
+    }
+
+    fn literalMember(self: *const Walk, left_begin: usize, left_end: usize, right_begin: usize, right_end: usize) ?bool {
+        const input = self.input;
+        if (right_end == right_begin + 1 and input.tokens[right_begin].kind == .string) {
+            const right = (self.decodedString(right_begin) catch return null) orelse return null;
+            defer self.allocator.free(right.text);
+            if (self.stringOperand(left_begin, left_end)) |token| {
+                const left = (self.decodedString(token) catch return null) orelse return null;
+                defer self.allocator.free(left.text);
+                return std.mem.indexOf(u16, right.slice(), left.slice()) != null;
+            }
+            return null;
+        }
+        if (right_end <= right_begin + 1 or !input.is(right_begin, "[") or !input.is(right_end - 1, "]")) return null;
+        const segments = Segments{ .input = input, .begin = right_begin + 1, .end = right_end - 1 };
+        var cursor = right_begin + 1;
+        while (cursor < right_end - 1) {
+            const bounds = segments.next(cursor) orelse return null;
+            if (self.literalValuesEqual(left_begin, left_end, bounds.start, bounds.end)) |equal| {
+                if (equal) return true;
+            } else return null;
+            cursor = bounds.end;
+            if (cursor < right_end - 1) cursor += 1;
+        }
+        return false;
+    }
+
+    fn literalValuesEqual(self: *const Walk, left_begin: usize, left_end: usize, right_begin: usize, right_end: usize) ?bool {
+        if (self.stringOperand(left_begin, left_end)) |left_token| {
+            const right_token = self.stringOperand(right_begin, right_end) orelse return null;
+            const left = (self.decodedString(left_token) catch return null) orelse return null;
+            defer self.allocator.free(left.text);
+            const right = (self.decodedString(right_token) catch return null) orelse return null;
+            defer self.allocator.free(right.text);
+            return std.mem.eql(u16, left.slice(), right.slice());
+        }
+        const left = self.scalarExpression(left_begin, left_end) orelse return null;
+        const right = self.scalarExpression(right_begin, right_end) orelse return null;
+        return sameScalar(left, right);
     }
 
     /// Equality of two optional scalar values, used when several bindings of
@@ -3465,6 +3520,46 @@ test "condition truth folds long logical chains without native recursion" {
             };
             // An even number of negations keeps `true` true.
             try std.testing.expectEqual(@as(?bool, true), walk.conditionTruth(0, nested_tokens.len - 1));
+        }
+    }
+}
+
+test "condition truth folds literal membership in strings and arrays" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+        var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+        inline for (.{
+            .{ "\"Panel\" in [\"Panel\", \"Other\"]", true },
+            .{ "\"Panel\" not in [\"Other\"]", true },
+            .{ "\"Panel\" in [\"Other\"]", false },
+            .{ "\"anel\" in \"Panel\"", true },
+            .{ "\"Missing\" in \"Panel\"", false },
+            .{ "\"Panel\" in [unknown]", null },
+        }) |case| {
+            const source = try std.mem.concat(allocator, u16, &.{ std.unicode.utf8ToUtf16LeStringLiteral("true and "), std.unicode.utf8ToUtf16LeStringLiteral(case[0]) });
+            defer allocator.free(source);
+            const tokens = try lexer.lex(allocator, source);
+            defer allocator.free(tokens);
+            var walk = Walk{
+                .allocator = allocator,
+                .input = .{ .source = source, .tokens = tokens, .files = files },
+                .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+                .result = &result,
+                .parameters = .empty,
+                .token_budget = tokens.len,
+            };
+            try std.testing.expectEqual(@as(?bool, case[1]), walk.conditionTruth(0, tokens.len - 1));
         }
     }
 }
