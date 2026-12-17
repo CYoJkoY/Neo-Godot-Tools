@@ -6817,6 +6817,7 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = -1.5):\n\tif enabled:\n\t\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1 + 1):\n\tif enabled == 2:\n\t\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1 + 1):\n\tif enabled == 3:\n\t\tadd_child(child)\n", false },
+            .{ "\tattach_named(made)\n\t$Defaulted.marker\n", "func attach_named(child, node_name = \"Defaulted\"):\n\tchild.name = node_name\n\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = missing):\n\tif enabled:\n\t\tadd_child(child)\n", false },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = false):\n\tif enabled:\n\t\tunknown_call()\n\telse:\n\t\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = true):\n\tenabled = false\n\tif enabled:\n\t\tadd_child(child)\n", false },
