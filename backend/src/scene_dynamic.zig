@@ -1423,6 +1423,11 @@ const Walk = struct {
             .integer => |value| .{ .integer = value },
             .float => |value| .{ .float = value },
         };
+        if (self.scalarExpression(begin, end)) |value| return switch (value) {
+            .integer => |number| .{ .integer = number },
+            .float => |number| .{ .float = number },
+            .boolean, .string => null,
+        };
         if (end != begin + 1 or self.input.tokens[begin].kind != .identifier) return null;
         const value = self.scalarBinding(self.input.text(begin), begin) orelse return null;
         return switch (value) {
@@ -1461,6 +1466,12 @@ const Walk = struct {
         if (self.numberOperand(begin, end)) |value| return switch (value) {
             .integer => |number| number != 0,
             .float => |number| number != 0,
+        };
+        if (self.scalarExpression(begin, end)) |value| return switch (value) {
+            .integer => |number| number != 0,
+            .float => |number| number != 0,
+            .boolean => |flag| flag,
+            .string => |text| text.len != 0,
         };
         const token = self.stringOperand(begin, end) orelse return null;
         const decoded = (self.decodedString(token) catch return null) orelse return null;

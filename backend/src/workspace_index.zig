@@ -6142,6 +6142,10 @@ test "provably false branches do not contribute dynamic scene nodes" {
             .{ "-0", @as(?[]const u8, null) },
             .{ "1", "Label" },
             .{ "0.5", "Label" },
+            // Supported arithmetic folds to its numeric truthiness.
+            .{ "1 + 1", "Label" },
+            .{ "1 - 1", @as(?[]const u8, null) },
+            .{ "2 * 3", "Label" },
             .{ "\"\"", @as(?[]const u8, null) },
             .{ "\"x\"", "Label" },
             .{ "null", @as(?[]const u8, null) },
@@ -6154,6 +6158,9 @@ test "provably false branches do not contribute dynamic scene nodes" {
             .{ "1 < 2", "Label" },
             .{ "2 <= 1", @as(?[]const u8, null) },
             .{ "1.5 > 1", "Label" },
+            .{ "1 + 2 == 3", "Label" },
+            .{ "2 * 3 < 5", @as(?[]const u8, null) },
+            .{ "1 + 2 == 4", @as(?[]const u8, null) },
             .{ "-1 < 0", "Label" },
             // An integer an f64 cannot represent exactly is not compared.
             .{ "9007199254740993 == 9007199254740992.0", "Label" },
