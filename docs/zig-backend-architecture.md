@@ -1925,7 +1925,9 @@ type independently of the index or literal contents.
 Explicit `as` expressions also contribute their target type: `(value as Control).show()` and
 `var typed := value as Result` feed the same query model as annotations. Targets can be indexed
 global script classes, native catalog types, literal `const Alias = preload(...)` script aliases,
-constant aliases of those types, or the supported 4.5 container annotations. Type names resolve in
+constant aliases of those types, or the supported 4.5 container annotations. Constant type alias
+chains are followed iteratively, so long chains do not consume the native call stack; a 200-link
+script alias chain is covered by the workspace regression suite. Type names resolve in
 the declaring file; local bindings, autoload instances and constants initialized with `.new()` are
 not accepted as type names. Script edits and removal invalidate cast member links. This type-name
 distinction also applies to annotations and container elements. Casts propagate the declared target
