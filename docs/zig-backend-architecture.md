@@ -1343,6 +1343,8 @@ wins, so a local `var` shadows an outer constant. A constant from another functi
 or loop body (whose suite may not run), a constant declared later and any reassigned name stay
 unproven, as do class members and other runtime-computed paths. The common escapes (`\n`, `\t`,
 `\r`, `\\`, `\"`, `\'` and a line continuation) are decoded; an unknown escape stays unproven.
+String decoding also handles a literal at source offset zero without reading a nonexistent prefix;
+this matters for standalone condition and expression analysis as well as ordinary document queries.
 Simple and compound assignments, including `%=` string formatting assignment, invalidate a folded
 value so later path queries do not reuse its earlier value.
 Godot 4 resolves the bare `%UniqueName` shorthand against unique nodes in the current owner scope.
