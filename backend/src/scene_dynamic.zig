@@ -267,6 +267,13 @@ const Input = struct {
     /// Godot 3 has no such parameter.
     fn internalMode(self: Input, start: usize, end: usize) ?bool {
         if (self.files.godot3) return null;
+        if (end == start + 1 and self.tokens[start].kind == .identifier) {
+            if (self.bindingInteger(start)) |value| return switch (value) {
+                0 => false,
+                1, 2 => true,
+                else => null,
+            };
+        }
         if (end == start + 1 and self.tokens[start].kind == .number) {
             if (self.is(start, "0")) return false;
             if (self.is(start, "1") or self.is(start, "2")) return true;
