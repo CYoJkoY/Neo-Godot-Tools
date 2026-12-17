@@ -4,9 +4,10 @@ const receiver = @import("receiver_expression.zig");
 const language = @import("language_completions.zig");
 
 /// A container key. `string` is already-decoded text (an identifier used as a
-/// dictionary key); `string_token` names a string-literal token that `select`
-/// decodes on demand, so escape handling never leaks allocations into a `Key`.
-pub const Key = union(enum) { nil, integer: i64, float: f64, string: []const u16, boolean: bool, string_token: usize };
+/// dictionary key); `string_token` and `string_expression` name string source
+/// that `select` decodes on demand, so escape handling never leaks allocations
+/// into a `Key`.
+pub const Key = union(enum) { nil, integer: i64, float: f64, string: []const u16, boolean: bool, string_token: usize, string_expression: usize };
 
 pub const Query = struct {
     source: []const u16,
@@ -26,7 +27,7 @@ pub const Query = struct {
             .group => |child| self.key(child),
             .literal => |token| self.literalKey(token),
             .unary => |operation| self.signedKey(operation),
-            .binary => |operation| self.binaryKey(operation),
+            .binary => |operation| self.binaryKey(operation) orelse if (self.is(operation.operator, "+")) .{ .string_expression = index } else null,
             else => null,
         };
     }
@@ -89,11 +90,63 @@ pub const Query = struct {
     fn plainKey(self: Query, literal_key: Key, scratch: *?Decoded) std.mem.Allocator.Error!?Key {
         const token = switch (literal_key) {
             .string_token => |index| index,
+            .string_expression => |index| {
+                const decoded = try self.decodeStringExpression(index) orelse return null;
+                scratch.* = decoded;
+                return .{ .string = decoded.slice() };
+            },
             else => return literal_key,
         };
         const decoded = try decodeString(self.allocator, self.source, self.tokens[token], self.godot3) orelse return null;
         scratch.* = decoded;
         return .{ .string = decoded.slice() };
+    }
+
+    pub fn decodeStringKey(self: Query, literal_key: Key) std.mem.Allocator.Error!?Decoded {
+        return switch (literal_key) {
+            .string_token => |index| try decodeString(self.allocator, self.source, self.tokens[index], self.godot3),
+            .string_expression => |index| try self.decodeStringExpression(index),
+            else => null,
+        };
+    }
+
+    fn decodeStringExpression(self: Query, index: usize) std.mem.Allocator.Error!?Decoded {
+        var pending: std.ArrayList(usize) = .empty;
+        defer pending.deinit(self.allocator);
+        var output: std.ArrayList(u16) = .empty;
+        var keep_output = false;
+        defer if (!keep_output) output.deinit(self.allocator);
+        try pending.append(self.allocator, index);
+        while (pending.pop()) |current| {
+            switch (self.tree.nodes.items[current].value) {
+                .group => |child| try pending.append(self.allocator, child),
+                .binary => |operation| {
+                    if (!self.is(operation.operator, "+")) return null;
+                    try pending.append(self.allocator, operation.right);
+                    try pending.append(self.allocator, operation.left);
+                },
+                .literal => |token| {
+                    if (self.tokens[token].kind != .string) return null;
+                    const decoded = try decodeString(self.allocator, self.source, self.tokens[token], self.godot3) orelse return null;
+                    defer self.allocator.free(decoded.text);
+                    try output.appendSlice(self.allocator, decoded.slice());
+                },
+                else => return null,
+            }
+        }
+        const combined = try output.toOwnedSlice(self.allocator);
+        keep_output = true;
+        return .{ .text = combined, .length = combined.len };
+    }
+
+    fn is(self: Query, index: usize, expected: []const u8) bool {
+        if (index >= self.tokens.len) return false;
+        const token = self.tokens[index];
+        if (token.start > token.end or token.end > self.source.len) return false;
+        const spelling = self.source[token.start..token.end];
+        if (spelling.len != expected.len) return false;
+        for (spelling, expected) |unit, byte| if (unit != byte) return false;
+        return true;
     }
 
     pub fn select(self: Query, index: usize, target: Key) std.mem.Allocator.Error!?usize {
@@ -466,6 +519,7 @@ fn equal(left: Key, right: Key) bool {
         .boolean => |value| value == right.boolean,
         .string => |value| std.mem.eql(u16, value, right.string),
         .string_token => unreachable,
+        .string_expression => unreachable,
     };
 }
 
