@@ -1523,7 +1523,8 @@ and Godot 4's `%Unique.add_child(child)` attach to that path when the whole stat
 The second `add_child` argument is accepted only as a literal `true` or `false` for the readable-name
 flag, and Godot 4's third argument only as a literal internal mode (`0`/`1`/`2`,
 `INTERNAL_MODE_DISABLED`/`_FRONT`/`_BACK`, optionally qualified as `Node.…`); a dynamic boolean or
-mode is not modeled. An internal child is still reachable by name through `get_node`/`$`, since the
+mode is not modeled unless a helper parameter is bound to a statically known integer value (or a
+statically known default); only `0`, `1` and `2` are accepted. An internal child is still reachable by name through `get_node`/`$`, since the
 engine keeps every child in the node's name table and only `get_child`/`get_children` skip internal
 ones, so the internal mode does not change the provable path; Godot 3 has no such parameter.
 PackedScene does not serialize the internal flag, so static scene graphs cannot and need not

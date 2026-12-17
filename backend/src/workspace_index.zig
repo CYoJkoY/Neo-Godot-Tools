@@ -6737,6 +6737,8 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
                 "func defer_method(child):\n\tadd_child.call_deferred(child)\n" ++
                 "func direct_method_flags(child, readable):\n\tadd_child(child, readable)\n" ++
                 "func defer_method_flags(child, readable):\n\tadd_child.call_deferred(child, readable)\n" ++
+                "func defer_internal(child, mode):\n\tcall_deferred(\"add_child\", child, false, mode)\n" ++
+                "func defer_internal_default(child, mode = 1):\n\tcall_deferred(\"add_child\", child, false, mode)\n" ++
                 "func defer_method_bad(child, flag):\n\tadd_child.call_deferred(child, flag)\n" ++
                 "func run():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Deferred\"\n\tdefer_attach(made)\n\t$Deferred.marker\n" ++
                 "func run_method():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredMethod\"\n\tdefer_method(made)\n\t$DeferredMethod.marker\n" ++
@@ -6746,6 +6748,8 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
                 "func run_method_bad():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredBad\"\n\tdefer_method_bad(made, flag)\n\t$DeferredBad.marker\n" ++
                 "func defer_method_parent(child):\n\t$Panel.add_child.call_deferred(child)\n" ++
                 "func run_method_parent():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredParent\"\n\tdefer_method_parent(made)\n\t$Panel/DeferredParent.marker\n" ++
+                "func run_internal():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredInternal\"\n\tdefer_internal(made, 2)\n\t$DeferredInternal.marker\n" ++
+                "func run_internal_default():\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"DeferredInternalDefault\"\n\tdefer_internal_default(made)\n\t$DeferredInternalDefault.marker\n" ++
                 "func uncertain(flag):\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Unknown\"\n\tcall_deferred(flag, made)\n\t$Unknown.marker\n",
         );
         try store.put(2, root ++ "/caller.gd", source);
@@ -6760,6 +6764,13 @@ test "dynamic scene analysis follows explicit deferred add_child calls" {
             const attached = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expect(attached.resolved);
             try std.testing.expectEqualStrings(root ++ "/widget.gd", attached.locations[0].uri);
+        }
+        inline for (.{ "$DeferredInternal.marker", "$DeferredInternalDefault.marker" }) |expression| {
+            const units = std.unicode.utf8ToUtf16LeStringLiteral(expression);
+            const offset = std.mem.indexOf(u16, source, units).? + units.len;
+            const attached = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            try std.testing.expectEqual(!godot3, attached.resolved);
+            if (!godot3) try std.testing.expectEqualStrings(root ++ "/widget.gd", attached.locations[0].uri);
         }
         const direct = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("$Panel2.marker")).? +
             std.unicode.utf8ToUtf16LeStringLiteral("$Panel2.marker").len;
