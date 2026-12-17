@@ -1511,7 +1511,10 @@ Godot 4 and `.instance()` in Godot 3 resolve the preloaded scene's root node, so
 attached script become the dynamic node's type. A static literal
 `load("res://child.tscn").instantiate()` / `.instance()` is accepted the same way; computed
 `load(path)` receivers, unresolved or missing scene roots and roots without a known native type
-remain unproven. The same static `preload(...)` / `load(...)` instantiation expression also types an
+remain unproven. The scene path literal is decoded like any other string literal before lookup, so
+escapes such as `preload("res://child\u0020scene.tscn")` name the same file as their plain spelling;
+an unknown escape or a lone surrogate still leaves the path unproven. The same static
+`preload(...)` / `load(...)` instantiation expression also types an
 ordinary assignment such as `var node = preload("res://child.tscn").instantiate()`, so member
 queries on `node` resolve against the scene root's script and native type without requiring an
 `add_child`.
