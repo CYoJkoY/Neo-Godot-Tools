@@ -334,6 +334,7 @@ pub fn analyze(allocator: std.mem.Allocator, file: u32, source: []const u16, tok
 }
 
 const Walk = struct {
+    const max_path_expression_depth = 128;
     allocator: std.mem.Allocator,
     input: Input,
     resolver: ResolveHelper,
@@ -630,6 +631,7 @@ const Walk = struct {
     /// likewise provable strings (or an array literal of them). Returns an
     /// owned string.
     fn staticPathExpression(self: *Walk, begin: usize, end: usize, depth: usize) std.mem.Allocator.Error!?[]const u16 {
+        if (depth >= max_path_expression_depth) return null;
         const input = self.input;
         var start = begin;
         var stop = end;
@@ -3458,6 +3460,52 @@ test "dynamic path formatting chains fold iteratively past the lookup budget" {
         walk.input = .{ .source = invalid_source, .tokens = invalid_tokens, .files = files };
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 1, 0));
         try std.testing.expectEqual(@as(?[]const u16, null), try walk.staticPathExpression(0, invalid_tokens.len - 2, 0));
+    }
+}
+
+test "nested path formatting arguments stop safely at the recursion budget" {
+    const allocator = std.testing.allocator;
+    const Unused = struct {
+        fn get(_: *const anyopaque, _: u32) ?FileData {
+            return null;
+        }
+
+        fn find(_: *const anyopaque, _: Origin) ?Origin {
+            return null;
+        }
+    };
+    inline for (.{ true, false }) |godot3| {
+        inline for (.{ 32, 5000 }) |layers| {
+            var source: std.ArrayList(u16) = .empty;
+            defer source.deinit(allocator);
+            try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\"Panel%s\""));
+            for (0..layers) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" % (\"Panel%s\""));
+            try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(" % \"Panel\""));
+            for (0..layers) |_| try source.append(allocator, ')');
+            const tokens = try lexer.lex(allocator, source.items);
+            defer allocator.free(tokens);
+            const files = FileSet{ .context = &godot3, .get = Unused.get, .godot3 = godot3 };
+            var result = Analysis{ .nodes = .empty, .members = .empty, .calls = .empty };
+            var walk = Walk{
+                .allocator = allocator,
+                .input = .{ .source = source.items, .tokens = tokens, .files = files },
+                .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
+                .result = &result,
+                .parameters = .empty,
+                .token_budget = tokens.len,
+            };
+            const folded = try walk.staticPathExpression(0, tokens.len - 1, 0);
+            if (layers > Walk.max_path_expression_depth / 4) {
+                try std.testing.expect(folded == null);
+                continue;
+            }
+            const path = folded orelse return error.TestUnexpectedResult;
+            defer allocator.free(path);
+            var expected: std.ArrayList(u16) = .empty;
+            defer expected.deinit(allocator);
+            for (0..layers + 2) |_| try expected.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Panel"));
+            try std.testing.expectEqualSlices(u16, expected.items, path);
+        }
     }
 }
 
