@@ -581,7 +581,9 @@ fn externalResource(resources: std.StringHashMap(Resource), value: Value, kind: 
 }
 
 pub fn isScenePath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".tscn") or std.mem.endsWith(u8, path, ".scn");
+    // Godot 3 exports text scenes as `.escn`; the header is the same
+    // `[gd_scene ...]` text format, so it shares the text reader.
+    return std.mem.endsWith(u8, path, ".tscn") or std.mem.endsWith(u8, path, ".scn") or std.mem.endsWith(u8, path, ".escn");
 }
 
 fn indexedPath(path: []const u8, extension: []const u8) ?[]const u8 {

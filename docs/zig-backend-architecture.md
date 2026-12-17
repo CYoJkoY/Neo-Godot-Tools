@@ -1246,7 +1246,7 @@ The process now accepts standard LSP 3.17 JSON-RPC lifecycle messages (`initiali
 `shutdown`, `exit`), tracks signed 32-bit document versions without confusing them with the private
 adapter's monotonic revisions, negotiates UTF-16 positions and incremental sync notifications, and
 returns protocol-shaped standard locations, edits, symbols and diagnostics. A project root supplied as
-`rootUri`/`workspaceFolders` is scanned for `.gd` scripts, `.tscn`/`.scn` scenes and `.tres`/`.res`
+`rootUri`/`workspaceFolders` is scanned for `.gd` scripts, `.tscn`/`.escn`/`.scn` scenes and `.tres`/`.res`
 resource metadata at `initialized`;
 hidden directories, `node_modules` and directories containing a `.gdignore` file are skipped. Open script buffers replace disk snapshots and
 closing a buffer reloads its disk version. Local file URIs only are accepted for scanning; the sidecar
@@ -1297,7 +1297,7 @@ engine-equivalent expression analyzer. Definitions, references, rename, completi
 help share resolved ownership, including for `factory.make().health`, grouped results and variables
 initialized from a supported method call. Return aliases resolve in the method's declaring file.
 Unsupported initializer expressions and locally shadowed callable names do not acquire an owner.
-The scanner also reads the root `project.godot` `[autoload]` section and project-contained `.tscn`/`.scn`
+The scanner also reads the root `project.godot` `[autoload]` section and project-contained `.tscn`/`.escn`/`.scn`
 node metadata. Entries whose value starts with
 `*` contribute global singleton names in both profiles; entries without `*` do not. Script autoloads
 resolve members, completion, hover and signature help through the same native script index, including
@@ -2106,7 +2106,7 @@ references, prepare-rename and registers
 both profiles. It refreshes the workspace index from `workspace/didDeleteFiles` and
 `workspace/didChangeWatchedFiles` when a client sends them. When the client advertises
 `workspace.didChangeWatchedFiles.dynamicRegistration` and provides a valid local workspace root,
-the standalone server registers `project.godot`, `.gd`, `.tscn`, `.scn`, `.tres` and `.res` watchers.
+the standalone server registers `project.godot`, `.gd`, `.tscn`, `.escn`, `.scn`, `.tres` and `.res` watchers.
 Godot 4 additionally registers `.gd.uid` changes. This registration is a standalone-server extension. Neither pinned Godot
 server actively registers watched files. The server consumes only the matching registration response,
 including client rejection, and duplicate `initialized` notifications do not register twice. Godot 3

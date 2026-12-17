@@ -157,6 +157,7 @@ pub fn registerFileWatchers(allocator: Allocator, generation: GodotGeneration) E
         .{ .globPattern = "**/project.godot" },
         .{ .globPattern = "**/*.gd" },
         .{ .globPattern = "**/*.tscn" },
+        .{ .globPattern = "**/*.escn" },
         .{ .globPattern = "**/*.scn" },
         .{ .globPattern = "**/*.tres" },
         .{ .globPattern = "**/*.res" },
