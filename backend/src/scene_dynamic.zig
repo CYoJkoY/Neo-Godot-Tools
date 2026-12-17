@@ -3547,13 +3547,14 @@ test "condition truth folds literal membership in strings and arrays" {
             .{ "\"Missing\" in \"Panel\"", false },
             .{ "\"Panel\" in [unknown]", null },
         }) |case| {
-            const source = try std.mem.concat(allocator, u16, &.{ std.unicode.utf8ToUtf16LeStringLiteral("true and "), std.unicode.utf8ToUtf16LeStringLiteral(case[0]) });
-            defer allocator.free(source);
-            const tokens = try lexer.lex(allocator, source);
+            const source = std.unicode.utf8ToUtf16LeStringLiteral(case[0]);
+            const owned_source = try allocator.dupe(u16, source);
+            defer allocator.free(owned_source);
+            const tokens = try lexer.lex(allocator, owned_source);
             defer allocator.free(tokens);
             var walk = Walk{
                 .allocator = allocator,
-                .input = .{ .source = source, .tokens = tokens, .files = files },
+                .input = .{ .source = owned_source, .tokens = tokens, .files = files },
                 .resolver = .{ .context = &godot3, .files = files, .find = Unused.find },
                 .result = &result,
                 .parameters = .empty,

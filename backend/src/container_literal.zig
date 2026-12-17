@@ -222,8 +222,10 @@ pub fn decodeString(allocator: std.mem.Allocator, source: []const u16, token: le
     if (literal.len < delimiter * 2) return null;
     const raw = token.start > 0 and source[token.start - 1] == 'r';
     // `&"..."` (StringName), `^"..."` (NodePath) and `@"..."` are not plain String keys.
-    const prefix = if (raw) token.start - 2 else token.start - 1;
-    if (token.start > 0 and prefix < source.len and (source[prefix] == '&' or source[prefix] == '^' or source[prefix] == '@')) return null;
+    if (token.start > 0) {
+        const prefix = if (raw) token.start -| 2 else token.start - 1;
+        if (prefix < source.len and (source[prefix] == '&' or source[prefix] == '^' or source[prefix] == '@')) return null;
+    }
     const decoded = try allocator.alloc(u16, literal.len - delimiter * 2);
     var keep = false;
     defer if (!keep) allocator.free(decoded);
@@ -662,6 +664,18 @@ test "string keys follow each Godot generation's escape rules" {
     try expectSelectionFor("{'line\\\ncontinued': 1}['linecontinued']", "1", false);
     try expectSelectionFor("{'line\\\ncontinued': 1}['linecontinued']", null, true);
     try expectSelectionFor("{'''line\ncontinued''': 1}['line\\ncontinued']", "1", true);
+}
+
+test "string decoder accepts source-start literals without prefix underflow" {
+    const allocator = std.testing.allocator;
+    inline for (.{ false, true }) |godot3| {
+        const source = std.unicode.utf8ToUtf16LeStringLiteral("\"Panel\"");
+        const tokens = try lexer.lex(allocator, source);
+        defer allocator.free(tokens);
+        const decoded = (try decodeString(allocator, source, tokens[0], godot3)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(decoded.text);
+        try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Panel"), decoded.slice());
+    }
 }
 
 test "container keys follow each Godot generation's integer prefix casing" {
