@@ -5184,6 +5184,8 @@ test "dynamic scene factories forward parameters and require matching return ori
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 9007199254740992)\n", .helper = "func wrapper(node, big):\n\tif big == 9007199254740992.0:\n\t\treturn node\n\telse:\n\t\treturn null\n", .expected = true },
             // A factory default literal carries a float through the body.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, scale = 0.0):\n\tif scale:\n\t\treturn null\n\treturn node\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, enabled = 1 + 1):\n\tif enabled == 2:\n\t\treturn node\n\treturn null\n", .expected = true },
+            .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new())\n", .helper = "func wrapper(node, enabled = 1 + 1):\n\tif enabled == 3:\n\t\treturn node\n\treturn null\n", .expected = false },
             // A float larger than 0.5 keeps a `>` comparison true.
             .{ .statement = "\tvar child = wrapper(preload(\"res://widget.gd\").new(), 0.75)\n", .helper = "func wrapper(node, scale):\n\tif scale > 0.5:\n\t\treturn node\n\treturn null\n", .expected = true },
             // An unknown runtime value never decides the branch.
@@ -6813,6 +6815,8 @@ test "helper parameters accept literal parent paths while runtime parents stay u
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1):\n\tif enabled:\n\t\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 0.0):\n\tif enabled:\n\t\tadd_child(child)\n", false },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = -1.5):\n\tif enabled:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1 + 1):\n\tif enabled == 2:\n\t\tadd_child(child)\n", true },
+            .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = 1 + 1):\n\tif enabled == 3:\n\t\tadd_child(child)\n", false },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = missing):\n\tif enabled:\n\t\tadd_child(child)\n", false },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = false):\n\tif enabled:\n\t\tunknown_call()\n\telse:\n\t\tadd_child(child)\n", true },
             .{ "\tattach_default(made)\n\t$Helper.marker\n", "func attach_default(child, enabled = true):\n\tenabled = false\n\tif enabled:\n\t\tadd_child(child)\n", false },
