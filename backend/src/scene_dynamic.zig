@@ -1296,10 +1296,15 @@ const Walk = struct {
                     if (start >= stop) return null;
                     const addition = self.topLevel(start, stop, "+");
                     const subtraction = self.topLevel(start, stop, "-");
-                    const operator = if (addition != null and subtraction != null)
+                    const additive = if (addition != null and subtraction != null)
                         @max(addition.?, subtraction.?)
                     else
-                        addition orelse subtraction orelse self.topLevel(start, stop, "*") orelse return null;
+                        addition orelse subtraction;
+                    const multiplication = self.topLevel(start, stop, "*");
+                    const division = self.topLevel(start, stop, "/");
+                    const remainder = self.topLevel(start, stop, "%");
+                    const multiplicative = rightmost(multiplication, division, remainder);
+                    const operator = additive orelse multiplicative orelse return null;
                     if (operator == start or operator + 1 >= stop) return null;
                     tasks.append(self.allocator, .{ .apply = operator }) catch return null;
                     tasks.append(self.allocator, .{ .eval = .{ .start = operator + 1, .end = stop } }) catch return null;
@@ -1308,43 +1313,68 @@ const Walk = struct {
                 .apply => |operator| {
                     const right = values.pop() orelse return null;
                     const left = values.pop() orelse return null;
-                    const value: Value = switch (left) {
-                        .integer => |left_integer| switch (right) {
-                            .integer => |right_integer| .{ .integer = if (self.input.is(operator, "+"))
-                                std.math.add(i64, left_integer, right_integer) catch return null
-                            else if (self.input.is(operator, "-"))
-                                std.math.sub(i64, left_integer, right_integer) catch return null
-                            else
-                                std.math.mul(i64, left_integer, right_integer) catch return null },
-                            .float => |right_float| blk: {
-                                const left_float: f64 = @floatFromInt(left_integer);
-                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
-                                if (!std.math.isFinite(result)) return null;
-                                break :blk .{ .float = result };
-                            },
-                            else => return null,
-                        },
-                        .float => |left_float| switch (right) {
-                            .integer => |right_integer| blk: {
-                                const right_float: f64 = @floatFromInt(right_integer);
-                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
-                                if (!std.math.isFinite(result)) return null;
-                                break :blk .{ .float = result };
-                            },
-                            .float => |right_float| blk: {
-                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
-                                if (!std.math.isFinite(result)) return null;
-                                break :blk .{ .float = result };
-                            },
-                            else => return null,
-                        },
-                        else => return null,
-                    };
+                    const value = self.binaryScalar(left, right, operator) orelse return null;
                     values.append(self.allocator, value) catch return null;
                 },
             }
         }
         return if (values.items.len == 1) values.items[0] else null;
+    }
+
+    fn binaryScalar(self: *const Walk, left: Value, right: Value, operator: usize) ?Value {
+        const is_add = self.input.is(operator, "+");
+        const is_subtract = self.input.is(operator, "-");
+        const is_multiply = self.input.is(operator, "*");
+        const is_divide = self.input.is(operator, "/");
+        const is_remainder = self.input.is(operator, "%");
+        if (left == .integer and right == .integer) {
+            const left_integer = left.integer;
+            const right_integer = right.integer;
+            if (is_add) return .{ .integer = std.math.add(i64, left_integer, right_integer) catch return null };
+            if (is_subtract) return .{ .integer = std.math.sub(i64, left_integer, right_integer) catch return null };
+            if (is_multiply) return .{ .integer = std.math.mul(i64, left_integer, right_integer) catch return null };
+            if (is_divide) {
+                if (right_integer == 0 or (left_integer == std.math.minInt(i64) and right_integer == -1)) return null;
+                return .{ .integer = @divTrunc(left_integer, right_integer) };
+            }
+            if (is_remainder) {
+                if (right_integer == 0 or (left_integer == std.math.minInt(i64) and right_integer == -1)) return null;
+                return .{ .integer = @rem(left_integer, right_integer) };
+            }
+            return null;
+        }
+        const left_float: f64 = switch (left) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return null,
+        };
+        const right_float: f64 = switch (right) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return null,
+        };
+        if ((is_divide or is_remainder) and right_float == 0) return null;
+        const result = if (is_add)
+            left_float + right_float
+        else if (is_subtract)
+            left_float - right_float
+        else if (is_multiply)
+            left_float * right_float
+        else if (is_divide)
+            left_float / right_float
+        else if (is_remainder)
+            @rem(left_float, right_float)
+        else
+            return null;
+        if (!std.math.isFinite(result)) return null;
+        return .{ .float = result };
+    }
+
+    fn rightmost(first: ?usize, second: ?usize, third: ?usize) ?usize {
+        var result = first;
+        if (second) |index| result = if (result) |current| @max(current, index) else index;
+        if (third) |index| result = if (result) |current| @max(current, index) else index;
+        return result;
     }
 
     const Numeric = union(enum) {
