@@ -4966,6 +4966,42 @@ test "dynamic scene factories merge only continuing paths and isolate each call"
     }
 }
 
+test "Godot 4 dynamic add_sibling preserves the proven parent path" {
+    @setEvalBranchQuota(10000);
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        const widget = root ++ "/widget.gd";
+        const caller = root ++ "/caller.gd";
+        try store.put(1, widget, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        inline for (.{
+            .{ "\tadd_sibling(child)\n", true },
+            .{ "\tadd_sibling(child, true)\n", true },
+            .{ "\tadd_sibling(child, flag)\n", false },
+            .{ "\tanchor.add_sibling(child)\n", true },
+        }) |case| {
+            const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
+                "\tvar anchor = Node.new()\n\tanchor.name = \"Anchor\"\n\tadd_child(anchor)\n" ++
+                "\tvar child = preload(\"res://widget.gd\").new()\n" ++
+                "\tchild.name = \"Runtime\"\n" ++ case[0] ++
+                "\t$Runtime.marker\n");
+            try store.put(store.revision + 1, caller, source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, caller, offset, true, true);
+            errdefer std.debug.print("add_sibling godot3={} case={s}\n", .{ godot3, case[0] });
+            try std.testing.expectEqual(case[1] and !godot3, result.resolved);
+            if (case[1] and !godot3) try std.testing.expectEqualStrings(widget, result.locations[0].uri);
+        }
+    }
+}
+
 test "dynamic factory branch frames grow past the former nesting limit" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
