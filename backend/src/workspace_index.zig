@@ -2341,7 +2341,7 @@ pub const Store = struct {
                 var tree = try receiver_expression.initializer(self.allocator, declaring.document.source, declaring.snapshot.tokens, start) orelse return null;
                 defer tree.deinit();
                 switch (tree.nodes.items[tree.root].value) {
-                    .name => |alias| return try self.simpleTypeValue(declaring, alias, api, depth + 1),
+                    .name => |alias| return try self.constantTypeAliasValue(declaring, alias, api, depth + 1),
                     .member => return try self.typeNameValue(declaring, start, api, depth + 1),
                     .call => |callee| {
                         if (tree.nodes.items[callee].value != .name or !is(declaring, tree.nodes.items[callee].value.name, "preload") or tree.nodes.items[tree.root].end != start + 4) return null;
@@ -2359,6 +2359,56 @@ pub const Store = struct {
         if (self.classes.contains(key) or equalName(name, "Variant")) return null;
         const catalog = api orelse return null;
         for (catalog.classes) |class| if (equalName(name, class.name)) return .{ .native = class.name };
+        return null;
+    }
+
+    fn constantTypeAliasValue(self: *Store, initial_file: *const File, initial_index: usize, api: ?engine_api.Api, initial_depth: usize) Allocator.Error!?Value {
+        var file = initial_file;
+        var index = initial_index;
+        var depth = initial_depth;
+        while (depth < self.resolutionDepth() and index < file.snapshot.tokens.len and file.snapshot.tokens[index].kind == .identifier) : (depth += 1) {
+            const name = text(file, index);
+            const binding: ?Key = if (file.snapshot.declarations[index]) |offset|
+                .{ .file = file.id, .offset = offset }
+            else
+                self.member(enclosingClass(file, file.snapshot.tokens[index].start), name, 0) orelse
+                    self.member(rootClass(file), name, 0);
+            const target = binding orelse {
+                if (self.autoloads.contains(std.mem.sliceAsBytes(name))) return null;
+                if (self.namedClass(name)) |owner| return self.valueForScript(owner, api, depth + 1);
+                if (self.classes.contains(std.mem.sliceAsBytes(name)) or equalName(name, "Variant")) return null;
+                const catalog = api orelse return null;
+                for (catalog.classes) |class| if (equalName(name, class.name)) return .{ .native = class.name };
+                return null;
+            };
+            const declaring = self.fileFor(target.file) orelse return null;
+            if (classScope(declaring, target) != null) return self.valueForScript(target, api, depth + 1);
+            var found = false;
+            for (declaring.snapshot.tokens, 0..) |token, declaration_index| {
+                if (token.start != target.offset) continue;
+                if (declaration_index == 0 or !is(declaring, declaration_index - 1, "const")) return null;
+                if (!is(declaring, declaration_index + 1, "=") and !is(declaring, declaration_index + 1, ":=")) return null;
+                const start = declaration_index + 2;
+                var tree = try receiver_expression.initializer(self.allocator, declaring.document.source, declaring.snapshot.tokens, start) orelse return null;
+                defer tree.deinit();
+                switch (tree.nodes.items[tree.root].value) {
+                    .name => |alias| {
+                        file = declaring;
+                        index = alias;
+                        found = true;
+                    },
+                    .member => return try self.typeNameValue(declaring, start, api, depth + 1),
+                    .call => |callee| {
+                        if (tree.nodes.items[callee].value != .name or !is(declaring, tree.nodes.items[callee].value.name, "preload") or tree.nodes.items[tree.root].end != start + 4) return null;
+                        const owner = self.scripts.get(.{ .file = declaring.id, .offset = declaring.snapshot.tokens[start + 2].start }) orelse return null;
+                        return self.valueForScript(owner, api, depth + 1);
+                    },
+                    else => return null,
+                }
+                break;
+            }
+            if (!found) return null;
+        }
         return null;
     }
 
@@ -4009,6 +4059,34 @@ test "script cast targets follow constant type aliases and invalidate across fil
         try store.remove(5, target_uri);
         try std.testing.expect(!(try store.query(5, caller_uri, offset, true, true)).resolved);
     }
+}
+
+test "constant script type aliases resolve through long chains without recursive alias walks" {
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    try store.setRoot(root);
+    const target_uri = if (@import("builtin").os.tag == .windows) "file:///E:/project/target.gd" else "file:///project/target.gd";
+    const caller_uri = if (@import("builtin").os.tag == .windows) "file:///E:/project/caller.gd" else "file:///project/caller.gd";
+    try store.put(1, target_uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Result\nextends Control\nvar health: int\n"));
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, std.unicode.utf8ToUtf16LeStringLiteral("const Alias0 = preload(\"res://target.gd\")\n"));
+    for (1..201) |alias| {
+        const line = try std.fmt.allocPrint(std.testing.allocator, "const Alias{d} = Alias{d}\n", .{ alias, alias - 1 });
+        defer std.testing.allocator.free(line);
+        const units = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, line);
+        defer std.testing.allocator.free(units);
+        try source.appendSlice(std.testing.allocator, units);
+    }
+    try source.appendSlice(std.testing.allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run(value):\n\t(value as Alias200).health\n"));
+    try store.put(2, caller_uri, source.items);
+    const expression = std.unicode.utf8ToUtf16LeStringLiteral("(value as Alias200).health");
+    const offset = std.mem.indexOf(u16, source.items, expression).? + expression.len;
+    const definition = try store.query(2, caller_uri, offset, true, true);
+    try std.testing.expect(definition.resolved);
+    try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
+    try std.testing.expectEqualStrings(target_uri, definition.locations[0].uri);
 }
 
 test "typed containers retain element types across annotations native returns and inferred aliases" {
