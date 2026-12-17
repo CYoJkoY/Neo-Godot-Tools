@@ -181,8 +181,8 @@ for (const version of ["3.6.2", "4.5.1"]) {
 			assert.ok(registration);
 			const watchers = ((registration.params as { readonly registrations: readonly { readonly registerOptions: { readonly watchers: readonly { readonly globPattern: string }[] } }[] }).registrations[0].registerOptions.watchers);
 			assert.deepEqual(watchers.map((watcher) => watcher.globPattern), version.startsWith("3.")
-				? ["**/project.godot", "**/*.gd", "**/*.tscn", "**/*.scn", "**/*.tres", "**/*.res"]
-				: ["**/project.godot", "**/*.gd", "**/*.tscn", "**/*.scn", "**/*.tres", "**/*.res", "**/*.gd.uid"]);
+				? ["**/project.godot", "**/*.gd", "**/*.tscn", "**/*.escn", "**/*.scn", "**/*.tres", "**/*.res"]
+				: ["**/project.godot", "**/*.gd", "**/*.tscn", "**/*.escn", "**/*.scn", "**/*.tres", "**/*.res", "**/*.gd.uid"]);
 			client.notify("initialized");
 			await client.request("workspace/symbol", { query: "" });
 			assert.equal(client.serverRequests.filter((message) => message.method === "client/registerCapability").length, 1);
