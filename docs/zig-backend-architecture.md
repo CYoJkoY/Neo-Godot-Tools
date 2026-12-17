@@ -1417,8 +1417,9 @@ container such as `Array[Node]` or `Dictionary[String, Array[Control]]` is parse
 stopping the walk; a container annotation is still a mismatch for an attached node, but unrelated
 statements after it stay analyzable. Within a directly enclosing `if` suite, the walk can follow
 earlier statements when each condition is `true`.
-Godot 4's `child.reparent(new_parent)`, `child.reparent(new_parent, <literal bool>)` and
-`child.reparent.call_deferred(new_parent)` move an
+Godot 4's `child.reparent(new_parent)`, `child.reparent(new_parent, <literal bool>)`,
+`child.reparent.call_deferred(new_parent)` and
+`child.call_deferred("reparent", new_parent[, <proven bool>])` move an
 already attached, explicitly named child: the child keeps its name and only its parent path
 changes, so `$Panel/Name` resolves after the call. The new parent follows the same rules as an
 `add_child` parent (a literal `$Path` or `get_node(...)` expression, a local attached by this walk,

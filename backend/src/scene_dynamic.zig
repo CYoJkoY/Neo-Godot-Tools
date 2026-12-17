@@ -2584,17 +2584,24 @@ const Walk = struct {
                 const close = self.matching(begin + 3, end) orelse return false;
                 if (close != end - 1) return false;
                 const args = Segments{ .input = input, .begin = begin + 4, .end = close };
-                if ((args.count() orelse return false) != 2) return false;
+                const argument_count = args.count() orelse return false;
+                if (argument_count != 2 and !(deferred_call and argument_count == 3)) return false;
                 const method_argument = args.get(0) orelse return false;
                 const value_argument = args.get(1) orelse return false;
                 if (method_argument.end != method_argument.start + 1 or input.tokens[method_argument.start].kind != .string) return false;
                 const method = (try self.quotedPath(input.text(method_argument.start))) orelse return false;
                 defer self.allocator.free(method);
                 const valid_method = if (deferred_call)
-                    std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("set_name"))
+                    std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("set_name")) or
+                        std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("reparent"))
                 else
                     std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("name"));
                 if (!valid_method) return false;
+                // `child.call_deferred("reparent", parent)` is a deferred graph
+                // mutation, not a rename: it keeps the child's name.
+                if (deferred_call and std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("reparent"))) {
+                    return self.deferredAttach(end, begin + 2, begin, &.{}, first, depth);
+                }
                 const deferred_string_name = value_argument.start + 1 < value_argument.end and input.is(value_argument.start, "&") and !input.files.godot3;
                 const value_start = value_argument.start + @intFromBool(deferred_string_name);
                 const folded = (try self.staticPathExpression(value_start, value_argument.end, depth + 1)) orelse return false;
@@ -2683,7 +2690,7 @@ const Walk = struct {
             }
         }
         if (input.is(call, "remove_child")) return self.detach(end, call, parent, first, depth);
-        if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, parent, first, depth);
+        if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, begin, parent, first, depth);
         if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
         return self.attach(end, call, parent, first, depth);
     }
@@ -2912,13 +2919,23 @@ const Walk = struct {
         return result.nodes.items.len - 1;
     }
 
-    fn deferredAttach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+    fn deferredAttach(self: *Walk, end: usize, call: usize, dispatch: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
         if (!input.is(call + 1, "(") or !input.is(call + 3, ",")) return false;
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
         const method = (try self.quotedPath(input.text(call + 2))) orelse return false;
         defer self.allocator.free(method);
+        if (std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("reparent"))) {
+            if (input.files.godot3) return false;
+            const args = Segments{ .input = input, .begin = call + 4, .end = close };
+            const total = args.count() orelse return false;
+            if (total != 1 and total != 2) return false;
+            if (!try self.validReparentFlag(args, total)) return false;
+            const new_parent = args.get(0) orelse return false;
+            const child = input.localOnly(self.result, first, depth, dispatch) orelse return false;
+            return self.reparentTo(new_parent, call, child, first, depth);
+        }
         if (std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("remove_child"))) {
             return self.detachArguments(close, call, parent, first, depth, call + 4);
         }
