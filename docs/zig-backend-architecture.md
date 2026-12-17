@@ -1458,7 +1458,9 @@ An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. A lone name in a factory condition is decided when it has a provable scalar value: a
 factory parameter or helper binding folded at the call site (`wrapper(node, false)`), a local
-declared or reassigned from a literal, or a same-file `const` with a literal initializer. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
+declared or reassigned from a literal, or a same-file `const` with a literal initializer. Scalar
+arguments and local values also fold `+`, `-` and `*` arithmetic over proven integers/floats using
+GDScript precedence; integer overflow and non-finite float results remain unknown. `and` / `or` chains are decided with short-circuiting and GDScript precedence (`and` binds
 tighter than `or`): a false `and` operand or a true `or` operand fixes the result even when the other
 side is a runtime value, while a chain with no deciding literal stays undecided. The chain is folded
 with an explicit heap-allocated frame stack, not native recursion, so a long chain or deeply nested
