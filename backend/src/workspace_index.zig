@@ -6997,6 +6997,11 @@ test "dynamic scene reparent moves an attached child under a provable parent" {
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             // The optional keep_global_transform flag does not change the path.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // A statically known local flag has the same path behavior as a
+            // boolean literal.
+            .{ .statements = "\tconst keep_global = false\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, keep_global)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // An unresolved flag keeps the reparent conservative.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, keep_global)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
             // The callable method form preserves the same Godot 4 graph update.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent.call_deferred($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             // A parent attached by this walk works as well.
