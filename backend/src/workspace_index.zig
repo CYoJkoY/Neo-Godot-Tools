@@ -6977,7 +6977,7 @@ test "get_child infers the sole proven child for literal endpoint indexes" {
 }
 
 test "dynamic scene reparent moves an attached child under a provable parent" {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(40000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -7004,6 +7004,12 @@ test "dynamic scene reparent moves an attached child under a provable parent" {
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent($Panel, keep_global)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
             // The callable method form preserves the same Godot 4 graph update.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent.call_deferred($Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // The string-dispatched deferred form has the same final graph.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            // An unresolved flag or method name keeps it conservative.
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel, keep_global)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(method, $Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
             // A parent attached by this walk works as well.
             .{ .statements = "\tvar panel = preload(\"res://widget.gd\").new()\n\tpanel.name = \"Runtime\"\n\tadd_child(panel)\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.reparent(panel)\n", .expression = "$Runtime/Moved.marker", .godot3 = false, .godot4 = true },
             // The old path no longer exists after the move. Godot 3 has no
