@@ -1429,10 +1429,10 @@ unproven. A `%Unique` parent or a `%Unique` descendant is also unproven, because
 only known once the scene owner is resolved. Godot 3 has no `reparent`, so the call there keeps the
 analysis conservative.
 Godot 4's `add_sibling(child)` and `receiver.add_sibling(child)` are also tracked when the
-receiver is the script's current node or a locally proven dynamic node. The new node keeps its
-explicit name and is attached under the receiver's proven parent path; the optional readable-name
-flag must be a literal boolean. This proves path lookup only and does not model sibling order or
-`get_child(index)`. Godot 3 and unresolved receivers remain conservative.
+receiver is the script's current node, a literal `$NodePath`, or a locally proven dynamic node.
+The new node keeps its explicit name and is attached under the receiver's proven parent path; the
+optional readable-name flag must be a literal boolean. This proves path lookup only and does not
+model sibling order or `get_child(index)`. Godot 3 and unresolved receivers remain conservative.
 `remove_child(child)` (also `self.remove_child(child)`,
 `$Panel.remove_child(child)`, `remove_child.call_deferred(child)`,
 `$Panel.remove_child.call_deferred(child)`, `call_deferred("remove_child", child)` and

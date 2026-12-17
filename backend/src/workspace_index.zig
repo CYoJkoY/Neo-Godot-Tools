@@ -4967,7 +4967,7 @@ test "dynamic scene factories merge only continuing paths and isolate each call"
 }
 
 test "Godot 4 dynamic add_sibling preserves the proven parent path" {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(30000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -4980,12 +4980,17 @@ test "Godot 4 dynamic add_sibling preserves the proven parent path" {
         try store.put(1, widget, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
         try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
             "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
-            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"Panel\" type=\"Node\" parent=\".\"]\n" ++
+            "[node name=\"Anchor\" type=\"Node\" parent=\"Panel\"]\n");
         inline for (.{
             .{ "\tadd_sibling(child)\n", true },
             .{ "\tadd_sibling(child, true)\n", true },
             .{ "\tadd_sibling(child, flag)\n", false },
             .{ "\tanchor.add_sibling(child)\n", true },
+            .{ "\t$Anchor.add_sibling(child)\n", true },
+            .{ "\t$Anchor.add_sibling(child, true)\n", true },
+            .{ "\t$Anchor.add_sibling(child, flag)\n", false },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(flag):\n" ++
                 "\tvar anchor = Node.new()\n\tanchor.name = \"Anchor\"\n\tadd_child(anchor)\n" ++
@@ -4999,6 +5004,16 @@ test "Godot 4 dynamic add_sibling preserves the proven parent path" {
             try std.testing.expectEqual(case[1] and !godot3, result.resolved);
             if (case[1] and !godot3) try std.testing.expectEqualStrings(widget, result.locations[0].uri);
         }
+        const nested_source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run():\n" ++
+            "\tvar child = preload(\"res://widget.gd\").new()\n" ++
+            "\tchild.name = \"Runtime\"\n\t$Panel/Anchor.add_sibling(child)\n" ++
+            "\t$Panel/Runtime.marker\n");
+        try store.put(store.revision + 1, caller, nested_source);
+        const nested_offset = std.mem.lastIndexOf(u16, nested_source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const nested_result = try store.query(store.revision, caller, nested_offset, true, true);
+        errdefer std.debug.print("nested add_sibling godot3={} resolved={}\n", .{ godot3, nested_result.resolved });
+        try std.testing.expectEqual(!godot3, nested_result.resolved);
+        if (!godot3) try std.testing.expectEqualStrings(widget, nested_result.locations[0].uri);
     }
 }
 
