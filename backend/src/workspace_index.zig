@@ -6224,6 +6224,34 @@ test "uncertain dynamic scene nodes fall back to a conservative Node receiver" {
     }
 }
 
+test "scalar arithmetic in factory arguments is not capped at a fixed depth" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "extends Control\nfunc wrapper(node, flag):\n\tif flag:\n\t\tadd_child(node)\nfunc run():\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Made\"\n\twrapper(child, ");
+    // 200 operands is well past the old 64-level recursive budget.
+    for (0..200) |index| {
+        if (index != 0) try source.appendSlice(allocator, " + ");
+        try source.append(allocator, '1');
+    }
+    try source.appendSlice(allocator, ")\n\t$Made.marker\n");
+    const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, source.items);
+    defer allocator.free(units);
+    try store.put(2, root ++ "/caller.gd", units);
+    const marker = std.unicode.utf8ToUtf16LeStringLiteral("marker");
+    const result = try store.query(2, root ++ "/caller.gd", std.mem.lastIndexOf(u16, units, marker).? + marker.len, true, true);
+    try std.testing.expect(result.resolved);
+    try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+}
+
 test "elif and else suites follow only provable branches" {
     @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;

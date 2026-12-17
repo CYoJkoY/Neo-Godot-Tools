@@ -1266,66 +1266,85 @@ const Walk = struct {
     /// A single literal or a name with a provable scalar binding, used to
     /// decide conditions and to carry values through a factory body.
     fn scalarExpression(self: *const Walk, begin: usize, end: usize) ?Value {
-        return self.scalarExpressionDepth(begin, end, 0);
-    }
-
-    fn scalarExpressionDepth(self: *const Walk, begin: usize, end: usize, depth: usize) ?Value {
-        if (depth >= 64 or begin >= end) return null;
-        if (literalValue(self.input, begin, end, self.allocator)) |value| return value;
-        if (end == begin + 1 and self.input.tokens[begin].kind == .identifier) return self.scalarBinding(self.input.text(begin), begin);
-        var start = begin;
-        var stop = end;
-        while (stop > start + 2 and self.input.is(start, "(") and self.input.is(stop - 1, ")") and self.wrapped(start, stop)) {
-            start += 1;
-            stop -= 1;
-        }
-        if (start >= stop) return null;
-        const addition = self.topLevel(start, stop, "+");
-        const subtraction = self.topLevel(start, stop, "-");
-        const operator = if (addition != null and subtraction != null)
-            @max(addition.?, subtraction.?)
-        else
-            addition orelse subtraction orelse self.topLevel(start, stop, "*") orelse return null;
-        if (operator == start or operator + 1 >= stop) return null;
-        const left = self.scalarExpressionDepth(start, operator, depth + 1) orelse return null;
-        const right = self.scalarExpressionDepth(operator + 1, stop, depth + 1) orelse return null;
-        return switch (left) {
-            .integer => |left_integer| switch (right) {
-                .integer => |right_integer| blk: {
-                    const result = if (self.input.is(operator, "+"))
-                        std.math.add(i64, left_integer, right_integer) catch return null
-                    else if (self.input.is(operator, "-"))
-                        std.math.sub(i64, left_integer, right_integer) catch return null
-                    else if (self.input.is(operator, "*"))
-                        std.math.mul(i64, left_integer, right_integer) catch return null
-                    else
-                        return null;
-                    break :blk .{ .integer = result };
-                },
-                .float => |right_float| blk: {
-                    const left_float: f64 = @floatFromInt(left_integer);
-                    const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else if (self.input.is(operator, "*")) left_float * right_float else return null;
-                    if (!std.math.isFinite(result)) return null;
-                    break :blk .{ .float = result };
-                },
-                else => return null,
-            },
-            .float => |left_float| switch (right) {
-                .integer => |right_integer| blk: {
-                    const right_float: f64 = @floatFromInt(right_integer);
-                    const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else if (self.input.is(operator, "*")) left_float * right_float else return null;
-                    if (!std.math.isFinite(result)) return null;
-                    break :blk .{ .float = result };
-                },
-                .float => |right_float| blk: {
-                    const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else if (self.input.is(operator, "*")) left_float * right_float else return null;
-                    if (!std.math.isFinite(result)) return null;
-                    break :blk .{ .float = result };
-                },
-                else => return null,
-            },
-            else => null,
+        const Task = union(enum) {
+            eval: struct { start: usize, end: usize },
+            apply: usize,
         };
+        var tasks: std.ArrayList(Task) = .empty;
+        defer tasks.deinit(self.allocator);
+        var values: std.ArrayList(Value) = .empty;
+        defer values.deinit(self.allocator);
+        tasks.append(self.allocator, .{ .eval = .{ .start = begin, .end = end } }) catch return null;
+        while (tasks.pop()) |task| {
+            switch (task) {
+                .eval => |frame| {
+                    if (frame.start >= frame.end) return null;
+                    if (literalValue(self.input, frame.start, frame.end, self.allocator)) |value| {
+                        values.append(self.allocator, value) catch return null;
+                        continue;
+                    }
+                    if (frame.end == frame.start + 1 and self.input.tokens[frame.start].kind == .identifier) {
+                        values.append(self.allocator, self.scalarBinding(self.input.text(frame.start), frame.start) orelse return null) catch return null;
+                        continue;
+                    }
+                    var start = frame.start;
+                    var stop = frame.end;
+                    while (stop > start + 2 and self.input.is(start, "(") and self.input.is(stop - 1, ")") and self.wrapped(start, stop)) {
+                        start += 1;
+                        stop -= 1;
+                    }
+                    if (start >= stop) return null;
+                    const addition = self.topLevel(start, stop, "+");
+                    const subtraction = self.topLevel(start, stop, "-");
+                    const operator = if (addition != null and subtraction != null)
+                        @max(addition.?, subtraction.?)
+                    else
+                        addition orelse subtraction orelse self.topLevel(start, stop, "*") orelse return null;
+                    if (operator == start or operator + 1 >= stop) return null;
+                    tasks.append(self.allocator, .{ .apply = operator }) catch return null;
+                    tasks.append(self.allocator, .{ .eval = .{ .start = operator + 1, .end = stop } }) catch return null;
+                    tasks.append(self.allocator, .{ .eval = .{ .start = start, .end = operator } }) catch return null;
+                },
+                .apply => |operator| {
+                    const right = values.pop() orelse return null;
+                    const left = values.pop() orelse return null;
+                    const value: Value = switch (left) {
+                        .integer => |left_integer| switch (right) {
+                            .integer => |right_integer| .{ .integer = if (self.input.is(operator, "+"))
+                                std.math.add(i64, left_integer, right_integer) catch return null
+                            else if (self.input.is(operator, "-"))
+                                std.math.sub(i64, left_integer, right_integer) catch return null
+                            else
+                                std.math.mul(i64, left_integer, right_integer) catch return null },
+                            .float => |right_float| blk: {
+                                const left_float: f64 = @floatFromInt(left_integer);
+                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
+                                if (!std.math.isFinite(result)) return null;
+                                break :blk .{ .float = result };
+                            },
+                            else => return null,
+                        },
+                        .float => |left_float| switch (right) {
+                            .integer => |right_integer| blk: {
+                                const right_float: f64 = @floatFromInt(right_integer);
+                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
+                                if (!std.math.isFinite(result)) return null;
+                                break :blk .{ .float = result };
+                            },
+                            .float => |right_float| blk: {
+                                const result = if (self.input.is(operator, "+")) left_float + right_float else if (self.input.is(operator, "-")) left_float - right_float else left_float * right_float;
+                                if (!std.math.isFinite(result)) return null;
+                                break :blk .{ .float = result };
+                            },
+                            else => return null,
+                        },
+                        else => return null,
+                    };
+                    values.append(self.allocator, value) catch return null;
+                },
+            }
+        }
+        return if (values.items.len == 1) values.items[0] else null;
     }
 
     const Numeric = union(enum) {
