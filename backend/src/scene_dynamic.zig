@@ -72,6 +72,10 @@ fn normalizePath(allocator: std.mem.Allocator, path: []const u16) std.mem.Alloca
     return if (output.items.len == 0) try allocator.alloc(u16, 0) else output.toOwnedSlice(allocator);
 }
 
+fn parentPath(path: []const u16) []const u16 {
+    return if (std.mem.lastIndexOfScalar(u16, path, '/')) |slash| path[0..slash] else path[0..0];
+}
+
 /// A token range together with the file that owns it. Bounds recorded while
 /// walking an inherited helper body point into that helper's script, not the
 /// queried one.
@@ -2542,6 +2546,14 @@ const Walk = struct {
                 }
                 return self.reparent(end, begin + 2, node_index, first, depth);
             }
+            if (input.is(begin + 1, ".") and input.is(begin + 2, "add_sibling")) {
+                if (input.files.godot3) return false;
+                const path = result.nodes.items[result.nodes.items[node_index].alias_of orelse node_index].path orelse return false;
+                const normalized = try normalizePath(self.allocator, path);
+                defer self.allocator.free(normalized);
+                const parent = parentPath(normalized);
+                return self.attachSibling(end, begin + 2, parent, first, depth);
+            }
             // `child.free()` destroys the node and its subtree immediately.
             // `queue_free()` is deferred to the end of the frame, so the node
             // may still exist afterwards; it stays unmodeled and keeps the
@@ -2570,10 +2582,16 @@ const Walk = struct {
         if (input.is(call, "add_child") and input.is(call + 1, ".") and input.is(call + 2, "call_deferred")) {
             return self.methodDeferredAttach(call + 2, end, parent, first, depth);
         }
+        if (input.is(call, "add_sibling")) {
+            if (input.files.godot3) return false;
+            const normalized = try normalizePath(self.allocator, parent);
+            defer self.allocator.free(normalized);
+            return self.attachSibling(end, call, parentPath(normalized), first, depth);
+        }
         if (!input.is(call, "add_child")) {
             var dot = call;
             while (dot + 2 < end) : (dot += 1) {
-                if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "call_deferred") or input.is(dot + 1, "remove_child")) or !input.is(dot + 2, "(")) continue;
+                if (!input.is(dot, ".") or !(input.is(dot + 1, "add_child") or input.is(dot + 1, "add_sibling") or input.is(dot + 1, "call_deferred") or input.is(dot + 1, "remove_child")) or !input.is(dot + 2, "(")) continue;
                 // Godot 4 also writes deferred child mutations as method calls:
                 // `add_child.call_deferred(child)` or
                 // `$Panel.remove_child.call_deferred(child)`. The receiver
@@ -2589,7 +2607,15 @@ const Walk = struct {
                 }
                 const close = self.matching(dot + 2, end) orelse return false;
                 if (close != end - 1) return false;
-                parent = (try self.nodePath(begin, dot)) orelse return false;
+                const receiver_path = (try self.nodePath(begin, dot)) orelse return false;
+                if (input.is(dot + 1, "add_sibling")) {
+                    if (input.files.godot3) return false;
+                    const normalized = try normalizePath(self.allocator, receiver_path);
+                    defer self.allocator.free(normalized);
+                    const sibling_parent = parentPath(normalized);
+                    return self.attachSibling(end, dot + 1, sibling_parent, first, depth);
+                }
+                parent = receiver_path;
                 call = dot + 1;
                 break;
             }
@@ -2782,6 +2808,27 @@ const Walk = struct {
         const child = args.get(0) orelse return false;
         const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
         return self.attachNode(binding, call, parent, force, internal);
+    }
+
+    fn attachSibling(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+        const input = self.input;
+        if (!input.is(call + 1, "(")) return false;
+        const close = self.matching(call + 1, end) orelse return false;
+        if (close != end - 1) return false;
+        const args = Segments{ .input = input, .begin = call + 2, .end = close };
+        const total = args.count() orelse return false;
+        if (total < 1 or total > 2) return false;
+        var force = false;
+        if (total == 2) {
+            const readable = args.get(1) orelse return false;
+            force = switch (self.scalarExpression(readable.start, readable.end) orelse return false) {
+                .boolean => |value| value,
+                else => return false,
+            };
+        }
+        const child = args.get(0) orelse return false;
+        const binding = try self.attachArgument(child.start, child.end, depth, first) orelse return false;
+        return self.attachNode(binding, call, parent, force, false);
     }
 
     /// Resolves the child argument of an attachment. A plain local already has
