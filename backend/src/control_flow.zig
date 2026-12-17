@@ -23,6 +23,7 @@ pub const Analysis = struct {
     returns: std.ArrayList(usize) = .empty,
     complete: bool = true,
     always_returns: bool = false,
+    has_match_binding: bool = false,
 
     pub fn deinit(self: *Analysis, allocator: std.mem.Allocator) void {
         self.returns.deinit(allocator);
@@ -166,6 +167,12 @@ const Walker = struct {
 
     fn patternWildcard(self: *const Walker, header: Statement, limit: usize) ?bool {
         if (limit <= header.start) return null;
+        if (self.is(header.start, "var")) {
+            if (self.input.generation != .godot4 or header.start + 1 >= limit or self.input.tokens[header.start + 1].kind != .identifier) return null;
+            if (header.start + 2 == limit) return true;
+            if (self.is(header.start + 2, "when") and header.start + 3 < limit) return false;
+            return null;
+        }
         var nesting: usize = 0;
         var start = header.start;
         var wildcard = false;
@@ -301,6 +308,7 @@ const Walker = struct {
             self.analysis.complete = false;
             return false;
         };
+        if (self.input.generation == .godot4 and self.is(pattern.start, "var")) self.analysis.has_match_binding = true;
         parent.exhaustive = parent.exhaustive or wildcard;
         const context: Context = .{ .indent = parent.branch_indent, .loop_depth = parent.context.loop_depth, .in_match = true };
         if (limit + 1 == pattern.end) {
@@ -452,7 +460,7 @@ pub fn analyze(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Err
     return walker.analysis;
 }
 
-fn check(comptime source: []const u8, expected: struct { count: usize, always_returns: bool, complete: bool = true, generation: Generation = .godot4 }) !void {
+fn check(comptime source: []const u8, expected: struct { count: usize, always_returns: bool, complete: bool = true, generation: Generation = .godot4, has_match_binding: bool = false }) !void {
     @setEvalBranchQuota(2_000_000);
     const units = std.unicode.utf8ToUtf16LeStringLiteral(source);
     const tokens = try lexer.lex(std.testing.allocator, units);
@@ -462,6 +470,7 @@ fn check(comptime source: []const u8, expected: struct { count: usize, always_re
     try std.testing.expectEqual(expected.complete, result.complete);
     try std.testing.expectEqual(expected.always_returns, result.always_returns);
     try std.testing.expectEqual(expected.count, result.returns.items.len);
+    try std.testing.expectEqual(expected.has_match_binding, result.has_match_binding);
 }
 
 fn checkGenerated(generator: anytype, expected: struct { count: usize, always_returns: bool, complete: bool = true }) !void {
@@ -507,7 +516,9 @@ test "return flow handles multiline statements comments and CRLF" {
 }
 
 test "return flow leaves unsupported and malformed suites unresolved" {
-    try check("match value:\n    var capture:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
+    try check("match value:\n    var capture:\n        return Node.new()\n", .{ .count = 1, .always_returns = true, .has_match_binding = true });
+    try check("match value:\n    var capture when flag:\n        return Node.new()\n", .{ .count = 1, .always_returns = false, .has_match_binding = true });
+    try check("match value:\n    var capture:\n        return Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false, .generation = .godot3 });
     try check("if flag:\nreturn Node.new()\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("return (Node.new()]\n", .{ .count = 0, .always_returns = false, .complete = false });
     try check("if flag: return Node.new()\n", .{ .count = 1, .always_returns = false });

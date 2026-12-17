@@ -820,7 +820,7 @@ pub const Store = struct {
         const body = declaration.body_range orelse return null;
         var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
         defer flow.deinit(self.allocator);
-        if (!flow.always_returns or flow.returns.items.len == 0) return null;
+        if (!flow.always_returns or flow.has_match_binding or flow.returns.items.len == 0) return null;
         var inferred: ?Value = null;
         for (flow.returns.items) |index| {
             var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, index + 1) orelse return null;
@@ -3601,13 +3601,15 @@ test "inferred script returns require coverage and ignore nested or unreachable 
                 "func nested():\n    var callback = func():\n        return Resource.new()\n    return Control.new()\n" ++
                 "func loop_only(items):\n    for item in items:\n        return Control.new()\n" ++
                 "func after_loop(items):\n    for item in items:\n        break\n        return Resource.new()\n    return Control.new()\n" ++
-                "func mixed(flag):\n    if flag:\n        return Resource.new()\n    return Control.new()\n",
+                "func mixed(flag):\n    if flag:\n        return Resource.new()\n    return Control.new()\n" ++
+                "func captured(value):\n    match value:\n        var capture:\n            return Control.new()\n",
         );
         const source = std.unicode.utf8ToUtf16LeStringLiteral(
             "func run(factory: Factory):\n" ++
                 "    factory.partial(true).show()\n    factory.exhaustive(true).show()\n" ++
                 "    factory.dead().show()\n    factory.nested().show()\n" ++
-                "    factory.loop_only([]).show()\n    factory.after_loop([]).show()\n    factory.mixed(true).show()\n",
+                "    factory.loop_only([]).show()\n    factory.after_loop([]).show()\n    factory.mixed(true).show()\n" ++
+                "    factory.captured(null).show()\n",
         );
         try store.setRoot(root);
         try store.put(1, uri, factory);
@@ -3615,7 +3617,7 @@ test "inferred script returns require coverage and ignore nested or unreachable 
         inline for (.{ "factory.exhaustive(true).show", "factory.dead().show", "factory.nested().show", "factory.after_loop([]).show" }) |expression| {
             try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
         }
-        inline for (.{ "factory.partial(true).show", "factory.loop_only([]).show", "factory.mixed(true).show" }) |expression| {
+        inline for (.{ "factory.partial(true).show", "factory.loop_only([]).show", "factory.mixed(true).show", "factory.captured(null).show" }) |expression| {
             try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
         }
         try store.put(3, uri, std.unicode.utf8ToUtf16LeStringLiteral("class_name Factory\nfunc exhaustive(flag):\n    if flag:\n        return Control.new()\n"));
