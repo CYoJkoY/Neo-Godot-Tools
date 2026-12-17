@@ -2905,7 +2905,11 @@ pub const Store = struct {
     fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (value.literal != null) {
             const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false, .allocator = self.allocator };
-            return self.literalMember(value, .{ .key = contents.key(index) orelse return null, .api = api, .depth = depth + 1 });
+            const key = contents.key(index) orelse return null;
+            const decoded = try contents.decodeStringKey(key);
+            defer if (decoded) |string| self.allocator.free(string.text);
+            const stable_key = if (decoded) |string| container_literal.Key{ .string = string.slice() } else key;
+            return self.literalMember(value, .{ .key = stable_key, .api = api, .depth = depth + 1 });
         }
         if (value.element) |element| {
             return self.referenceValue(element, api, depth + 1);
@@ -4151,6 +4155,52 @@ test "constant bitwise container keys preserve cross file ownership and reject d
         try std.testing.expect((try store.query(5, caller_uri, offset, true, true)).resolved);
         try store.remove(6, result_uri);
         try std.testing.expect(!(try store.query(6, caller_uri, offset, true, true)).resolved);
+    }
+}
+
+test "constant string concatenation container keys preserve cross file ownership" {
+    @setEvalBranchQuota(30000);
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const result_uri = root ++ "/result.gd";
+    const factory_uri = root ++ "/factory.gd";
+    const caller_uri = root ++ "/caller.gd";
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, result_uri, std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar health: int\n"));
+        try store.put(2, factory_uri, std.unicode.utf8ToUtf16LeStringLiteral(
+            "class_name Factory\nconst Local = preload(\"res://result.gd\")\n" ++
+                "var joined := {\"ab\": Local.new()}\nvar computed := {\"a\" + \"b\": Local.new()}\n",
+        ));
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(typed: Factory):\n" ++
+                "\ttyped.joined[\"a\" + (\"b\")].health\n" ++
+                "\ttyped.computed[\"ab\"].health\n" ++
+                "\ttyped.joined[\"a\" + 1].health\n" ++
+                "\ttyped.joined[1 + \"a\"].health\n",
+        );
+        try store.put(3, caller_uri, source);
+        inline for (.{
+            .{ "typed.joined", "\"a\" + (\"b\")", true },
+            .{ "typed.computed", "\"ab\"", true },
+            .{ "typed.joined", "\"a\" + 1", false },
+            .{ "typed.joined", "1 + \"a\"", false },
+        }) |case| {
+            const query = try std.mem.concat(std.testing.allocator, u16, &.{
+                std.unicode.utf8ToUtf16LeStringLiteral(case[0]),
+                std.unicode.utf8ToUtf16LeStringLiteral("["),
+                std.unicode.utf8ToUtf16LeStringLiteral(case[1]),
+                std.unicode.utf8ToUtf16LeStringLiteral("].health"),
+            });
+            defer std.testing.allocator.free(query);
+            const context = try store.nativeContext(caller_uri, std.mem.indexOf(u16, source, query).? + query.len, catalog.value);
+            try std.testing.expectEqual(case[2], context.member and context.owner != null);
+            if (case[2]) try std.testing.expectEqualStrings("Control", context.owner.?);
+        }
     }
 }
 

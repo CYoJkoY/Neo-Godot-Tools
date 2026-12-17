@@ -1869,7 +1869,10 @@ ownership, with links invalidated on edits or removal. Quoted string keys are
 decoded with the engine tokenizer's escape rules (`\n`, `\t`, `\u`/`\U`
 scalars, Godot 3's `\/`, Godot 4 raw `r"..."` strings, line continuations and
 triple-quoted multiline literals) and preserve UTF-16, so `{'na\nme': 1}['na\u000ame']`
-selects its entry. `StringName`, `NodePath`, unknown escapes, lone surrogates and
+selects its entry. String literals joined by `+` are folded with an explicit heap stack, so
+`{"ab": value}["a" + ("b")]` and `{"a" + "b": value}["ab"]` select the same key without
+relying on native recursion depth. A concatenation containing a non-string expression remains
+unresolved. `StringName`, `NodePath`, unknown escapes, lone surrogates and
 dynamic indices remain unresolved. A dictionary with an unknown key or
 duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
 expression, while recursion is bounded by the workspace resolution budget. Selection follows initializers without tracking later
@@ -2107,7 +2110,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 
 The remaining compiler-level work is a full expression AST and generation-aware semantic analysis
 beyond the bounded Pratt/postfix tree, including complete script/resource types, return inference beyond
-the bounded same-result branch analysis, remaining operator signatures, computed container keys,
+the bounded same-result branch analysis, remaining operator signatures, nonliteral computed container keys,
 mutation tracking and matching diagnostics.
 Concrete types for deferred, conditional or cross-file runtime graph changes and Variant encodings outside the
 supported subset remain outside the scene scan. Uncertain dynamic lookups use the conservative `Node` fallback described above. Multi-root
