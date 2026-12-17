@@ -5311,6 +5311,33 @@ test "dynamic scene analysis continues past container annotations" {
     }
 }
 
+test "dynamic scene type annotations use a growable explicit nesting stack" {
+	const allocator = std.testing.allocator;
+	const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+	var store = Store.init(allocator);
+	defer store.deinit();
+	try store.setRoot(root);
+	try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+	try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+		"[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+		"[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+	var utf8: std.ArrayList(u8) = .empty;
+	defer utf8.deinit(allocator);
+	try utf8.appendSlice(allocator, "extends Control\nfunc run():\n\tvar unused: ");
+	for (0..1200) |_| try utf8.appendSlice(allocator, "Array[");
+	try utf8.appendSlice(allocator, "Node");
+	for (0..1200) |_| try utf8.append(allocator, ']');
+	try utf8.appendSlice(allocator, "\n\tvar made = preload(\"res://widget.gd\").new()\n\tmade.name = \"Made\"\n\tadd_child(made)\n\t$Made.marker\n");
+	const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, utf8.items);
+	defer allocator.free(source);
+	try store.put(2, root ++ "/caller.gd", source);
+	const marker = std.unicode.utf8ToUtf16LeStringLiteral("$Made.marker");
+	const offset = std.mem.lastIndexOf(u16, source, marker).? + marker.len;
+	const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+	try std.testing.expect(result.resolved);
+	try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+}
+
 test "member and local path aliases resolve dynamic scene parents" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;

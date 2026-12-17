@@ -528,7 +528,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start = typeEnd(input, value_start + 1, end) orelse return null;
+            value_start = self.typeEnd(value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -798,7 +798,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start = typeEnd(input, value_start + 1, end) orelse return null;
+            value_start = self.typeEnd(value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -888,11 +888,11 @@ const Walk = struct {
     /// Bounds of a parameter's `= value` default, after an optional
     /// `: Type` annotation. A malformed annotation or a missing value returns
     /// null.
-    fn defaultExpression(input: Input, bounds: receiver.Bounds) ?receiver.Bounds {
+    fn defaultExpression(self: *const Walk, input: Input, bounds: receiver.Bounds) ?receiver.Bounds {
         if (bounds.start >= bounds.end or input.tokens[bounds.start].kind != .identifier) return null;
         var after = bounds.start + 1;
         if (after < bounds.end and input.is(after, ":")) {
-            after = typeEnd(input, after + 1, bounds.end) orelse return null;
+            after = self.typeEnd(after + 1, bounds.end) orelse return null;
         }
         if (after >= bounds.end or !input.is(after, "=") or after + 1 >= bounds.end) return null;
         return .{ .start = after + 1, .end = bounds.end };
@@ -902,18 +902,38 @@ const Walk = struct {
     /// type name with optional container arguments, such as `Node`,
     /// `Base.Inner`, `Array[Node]` or `Dictionary[String, Node]`. Godot 3 has
     /// no typed containers, so brackets are only read in Godot 4.
-    fn typeEnd(input: Input, start: usize, end: usize) ?usize {
+    fn typeEnd(self: *const Walk, start: usize, end: usize) ?usize {
+        const input = self.input;
         if (start >= end or input.tokens[start].kind != .identifier) return null;
-        var after = start + 1;
-        while (after < end and input.is(after, ".")) : (after += 2) {
-            if (after + 1 >= end or input.tokens[after + 1].kind != .identifier) return null;
+        const TypeFrame = struct { has_second_argument: bool = false };
+        var frames: std.ArrayList(TypeFrame) = .empty;
+        defer frames.deinit(self.allocator);
+        var cursor = start;
+        while (true) {
+            if (cursor >= end or input.tokens[cursor].kind != .identifier) return null;
+            cursor += 1;
+            while (cursor < end and input.is(cursor, ".")) : (cursor += 2) {
+                if (cursor + 1 >= end or input.tokens[cursor + 1].kind != .identifier) return null;
+            }
+            if (!input.files.godot3 and cursor < end and input.is(cursor, "[")) {
+                frames.append(self.allocator, .{}) catch return null;
+                cursor += 1;
+                continue;
+            }
+            while (frames.items.len != 0) {
+                const frame = &frames.items[frames.items.len - 1];
+                if (cursor < end and input.is(cursor, ",") and !frame.has_second_argument) {
+                    frame.has_second_argument = true;
+                    cursor += 1;
+                    break;
+                }
+                if (cursor >= end or !input.is(cursor, "]")) return null;
+                cursor += 1;
+                _ = frames.pop();
+            } else {
+                return cursor;
+            }
         }
-        if (input.files.godot3 or after >= end or !input.is(after, "[")) return after;
-        after += 1;
-        after = typeEnd(input, after, end) orelse return null;
-        if (after < end and input.is(after, ",")) after = typeEnd(input, after + 1, end) orelse return null;
-        if (after >= end or !input.is(after, "]")) return null;
-        return after + 1;
     }
 
     const Outcome = enum { proven_true, proven_false };
@@ -1210,7 +1230,7 @@ const Walk = struct {
         const end = self.lineEnd(declaration);
         var value_start = declaration + 2;
         if (value_start < end and input.is(value_start, ":")) {
-            value_start = typeEnd(input, value_start + 1, end) orelse return null;
+            value_start = self.typeEnd(value_start + 1, end) orelse return null;
         }
         if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
         if (self.reassigned(name, value_start + 1)) return null;
@@ -1556,7 +1576,7 @@ const Walk = struct {
                 // The rest parameter may be annotated but cannot have a
                 // default; anything after the annotation stays unproven.
                 if (bounds.start + 2 < bounds.end and
-                    (!input.is(bounds.start + 2, ":") or typeEnd(input, bounds.start + 3, bounds.end) != bounds.end)) return null;
+                    (!input.is(bounds.start + 2, ":") or self.typeEnd(bounds.start + 3, bounds.end) != bounds.end)) return null;
                 rest = bounds.start;
                 cursor = bounds.end;
                 if (cursor < close) cursor += 1;
@@ -1566,7 +1586,7 @@ const Walk = struct {
             if (input.tokens[bounds.start].kind != .identifier) return null;
             var after = bounds.start + 1;
             if (after < bounds.end and input.is(after, ":")) {
-                after = typeEnd(input, after + 1, bounds.end) orelse return null;
+                after = self.typeEnd(after + 1, bounds.end) orelse return null;
             }
             const has_default = after < bounds.end;
             if (has_default and (!input.is(after, "=") or after + 1 >= bounds.end)) return null;
@@ -1582,7 +1602,7 @@ const Walk = struct {
     /// literal `null` or any default that is not a provable construction binds
     /// no constructor, which keeps the result conservative.
     fn defaultValue(self: *Walk, input: Input, bounds: receiver.Bounds, depth: usize) std.mem.Allocator.Error!?Expression {
-        const default = defaultExpression(input, bounds) orelse return null;
+        const default = self.defaultExpression(input, bounds) orelse return null;
         if (default.end == default.start + 1 and input.is(default.start, "null")) return null;
         // A class constant default such as `const WIDGET = preload(...).new()`
         // is a constant expression too: evaluate the construction at its
@@ -1629,7 +1649,7 @@ const Walk = struct {
             const end = self.lineEnd(declaration);
             var value_start = declaration + 2;
             if (value_start < end and input.is(value_start, ":")) {
-                value_start = typeEnd(input, value_start + 1, end) orelse return null;
+                value_start = self.typeEnd(value_start + 1, end) orelse return null;
             }
             if (value_start + 1 >= end or !input.is(value_start, "=")) return null;
             if (self.reassigned(name, value_start + 1)) return null;
@@ -1768,7 +1788,7 @@ const Walk = struct {
             if (index >= argument_total) {
                 // GDScript rejects a call that omits a parameter without a
                 // default, so such a call is not a valid construction.
-                const default = defaultExpression(target_input, declaration) orelse return null;
+                const default = self.defaultExpression(target_input, declaration) orelse return null;
                 values[index] = try self.defaultValue(target_input, declaration, depth);
                 scalars[index] = literalValue(target_input, default.start, default.end, self.allocator);
                 continue;
@@ -2048,7 +2068,7 @@ const Walk = struct {
             // An explicit type annotation does not change the value; only the
             // initializer after `=` or `:=` is followed.
             if (value_start < end and input.is(value_start, ":")) {
-                value_start = typeEnd(input, value_start + 1, end) orelse return null;
+                value_start = self.typeEnd(value_start + 1, end) orelse return null;
             }
             if (value_start + 1 >= end or !(input.is(value_start, "=") or input.is(value_start, ":="))) return null;
             const value = try self.construction(value_start + 1, end, depth + 1);
@@ -2477,7 +2497,7 @@ const Walk = struct {
             if (after_name < end and input.is(after_name, ":")) {
                 after_name += 1;
                 const type_start = after_name;
-                after_name = typeEnd(input, after_name, end) orelse return false;
+                after_name = self.typeEnd(after_name, end) orelse return false;
                 annotation = .{ .start = type_start, .end = after_name };
             }
             var alias_of: ?usize = null;
@@ -2740,7 +2760,7 @@ const Walk = struct {
             // an unprovable default binds nothing, and a parameter without a
             // default leaves the helper unproven.
             if (index >= supplied) {
-                const default = defaultExpression(self.input, declaration) orelse return false;
+                const default = self.defaultExpression(self.input, declaration) orelse return false;
                 bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
                 if (try self.nodePath(default.start, default.end)) |path| {
                     bindings[index].path = path;
