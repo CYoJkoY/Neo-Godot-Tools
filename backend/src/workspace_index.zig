@@ -2286,35 +2286,58 @@ pub const Store = struct {
 
     fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= self.resolutionDepth() or index >= file.snapshot.tokens.len) return null;
-        if (file.snapshot.declarations[index]) |offset| {
-            const target: Key = .{ .file = file.id, .offset = offset };
-            if (classScope(file, target) != null) return self.valueForScript(target, api, depth + 1);
+        const current_file = file;
+        var current_index = index;
+        var active_values: std.ArrayList(Key) = .empty;
+        defer {
+            for (active_values.items) |target| _ = self.active_value_inferences.remove(target);
+            active_values.deinit(self.allocator);
+        }
+        while (current_index < current_file.snapshot.tokens.len) {
+            const offset = current_file.snapshot.declarations[current_index] orelse break;
+            const target: Key = .{ .file = current_file.id, .offset = offset };
+            if (classScope(current_file, target) != null) return self.valueForScript(target, api, depth + 1);
             const active = try self.active_value_inferences.getOrPut(self.allocator, target);
             if (active.found_existing) return null;
-            defer _ = self.active_value_inferences.remove(target);
-            for (file.snapshot.tokens, 0..) |token, declaration_index| {
+            errdefer _ = self.active_value_inferences.remove(target);
+            try active_values.append(self.allocator, target);
+            for (current_file.snapshot.tokens, 0..) |token, declaration_index| {
                 if (token.start != offset) continue;
-                if (is(file, declaration_index + 1, ":")) {
-                    return try self.annotationValue(file, declaration_index + 2, api, depth + 1);
+                if (is(current_file, declaration_index + 1, ":")) {
+                    return try self.annotationValue(current_file, declaration_index + 2, api, depth + 1);
                 }
-                if (!is(file, declaration_index + 1, "=") and !is(file, declaration_index + 1, ":=")) return null;
+                if (!is(current_file, declaration_index + 1, "=") and !is(current_file, declaration_index + 1, ":=")) return null;
                 const value_start = declaration_index + 2;
-                var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, value_start) orelse return null;
-                defer tree.deinit();
-                return self.expressionValue(file, &tree, tree.root, api, depth + 1);
-            }
-            return null;
+                var tree = try receiver_expression.initializer(self.allocator, current_file.document.source, current_file.snapshot.tokens, value_start) orelse return null;
+                var expression = tree.root;
+                while (tree.nodes.items[expression].value == .group) expression = tree.nodes.items[expression].value.group;
+                if (tree.nodes.items[expression].value == .name) {
+                    const alias_index = tree.nodes.items[expression].value.name;
+                    if (current_file.snapshot.declarations[alias_index] != null) {
+                        current_index = alias_index;
+                        tree.deinit();
+                        break;
+                    }
+                    current_index = alias_index;
+                    const value = try self.expressionValue(current_file, &tree, tree.root, api, depth + 1);
+                    tree.deinit();
+                    return value;
+                }
+                const value = try self.expressionValue(current_file, &tree, tree.root, api, depth + 1);
+                tree.deinit();
+                return value;
+            } else return null;
         }
-        const scope_owner = enclosingClass(file, file.snapshot.tokens[index].start);
-        if (is(file, index, "self")) return self.valueForScript(scope_owner, api, depth + 1);
-        if (!self.godot3 and is(file, index, "super")) {
-            if (self.baseClass(file, classScope(file, scope_owner) orelse return null)) |base| return self.valueForScript(base, api, depth + 1);
+        const scope_owner = enclosingClass(current_file, current_file.snapshot.tokens[current_index].start);
+        if (is(current_file, current_index, "self")) return self.valueForScript(scope_owner, api, depth + 1);
+        if (!self.godot3 and is(current_file, current_index, "super")) {
+            if (self.baseClass(current_file, classScope(current_file, scope_owner) orelse return null)) |base| return self.valueForScript(base, api, depth + 1);
             const catalog = api orelse return null;
             return .{ .native = self.nativeBase(scope_owner, catalog, depth + 1) orelse return null };
         }
-        const name = text(file, index);
+        const name = text(current_file, current_index);
         const key = std.mem.sliceAsBytes(name);
-        if (scopeBaseMember(self, file, scope_owner, name)) |target| return try self.scriptMemberValue(target, false, api, depth + 1);
+        if (scopeBaseMember(self, current_file, scope_owner, name)) |target| return try self.scriptMemberValue(target, false, api, depth + 1);
         if (self.globalOwner(name)) |owner| return self.valueForScript(owner, api, depth + 1);
         if (self.classes.contains(key)) return null;
         const catalog = api orelse return null;
@@ -7805,6 +7828,36 @@ test "flat operator chains resolve on the frame stack without exhausting the nat
     const context = try store.nativeContext(uri, offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("int", context.owner.?);
+}
+
+test "long local value alias chains resolve without consuming the native stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const aliases = 2048;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvar value0 = Node.new()\n"));
+    for (1..aliases) |index| {
+        const line = try std.fmt.allocPrint(allocator, "\tvar value{d} = value{d}\n", .{ index, index - 1 });
+        defer allocator.free(line);
+        const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+        defer allocator.free(units);
+        try source.appendSlice(allocator, units);
+    }
+    const probe_line = try std.fmt.allocPrint(allocator, "\tvalue{d}.probe\n", .{aliases - 1});
+    defer allocator.free(probe_line);
+    const probe_units = try std.unicode.utf8ToUtf16LeAlloc(allocator, probe_line);
+    defer allocator.free(probe_units);
+    try source.appendSlice(allocator, probe_units);
+    try store.put(1, "file:///aliases.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
+    const offset = std.mem.indexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///aliases.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Node", context.owner.?);
 }
 
 test "native base resolution caches ancestor walks until the workspace changes" {
