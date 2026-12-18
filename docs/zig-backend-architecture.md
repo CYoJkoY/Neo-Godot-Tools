@@ -1414,7 +1414,9 @@ own `set_name`. Godot 4's `&"..."` StringName prefix is accepted before the argu
 StringName literal (`&` is the bitwise operator there), so the prefix is only recognized in Godot 4.
 The statically named `call_deferred("set_name", value)` and `set_deferred("name", value)` forms
 also update the tracked path when `value` folds to a valid node name; computed names and other
-deferred methods remain unknown.
+deferred methods remain unknown. Godot 4 also accepts `&"…"` StringName literals as the method
+or property selector for these operations and the supported deferred `add_child`, `remove_child`
+and `reparent` calls. Godot 3 continues to require plain quoted selectors.
 The name argument folds like a path argument: plain string literals, class constants, in-scope
 unreassigned locals joined by `+`, and `%` formatting with provable string or integer arguments all
 name the node. A folded name that is empty or contains a path separator or another character the

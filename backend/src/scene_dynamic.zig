@@ -2819,8 +2819,7 @@ const Walk = struct {
                 if (argument_count != 2 and !(deferred_call and argument_count == 3)) return false;
                 const method_argument = args.get(0) orelse return false;
                 const value_argument = args.get(1) orelse return false;
-                if (method_argument.end != method_argument.start + 1 or input.tokens[method_argument.start].kind != .string) return false;
-                const method = (try self.quotedPath(input.text(method_argument.start))) orelse return false;
+                const method = (try self.deferredName(method_argument)) orelse return false;
                 defer self.allocator.free(method);
                 const valid_method = if (deferred_call)
                     std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("set_name")) or
@@ -2833,6 +2832,7 @@ const Walk = struct {
                 if (deferred_call and std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("reparent"))) {
                     return self.deferredAttach(end, begin + 2, begin, &.{}, first, depth);
                 }
+                if (argument_count != 2) return false;
                 const deferred_string_name = value_argument.start + 1 < value_argument.end and input.is(value_argument.start, "&") and !input.files.godot3;
                 const value_start = value_argument.start + @intFromBool(deferred_string_name);
                 const folded = (try self.staticPathExpression(value_start, value_argument.end, depth + 1)) orelse return false;
@@ -3154,16 +3154,31 @@ const Walk = struct {
         return result.nodes.items.len - 1;
     }
 
+    fn deferredName(self: *Walk, bounds: receiver.Bounds) std.mem.Allocator.Error!?[]const u16 {
+        const input = self.input;
+        var start = bounds.start;
+        if (!input.files.godot3 and bounds.end == start + 2 and input.is(start, "&")) {
+            if (input.tokens[start].end != input.tokens[start + 1].start) return null;
+            start += 1;
+        }
+        if (bounds.end != start + 1 or input.tokens[start].kind != .string) return null;
+        return self.quotedPath(input.text(start));
+    }
+
     fn deferredAttach(self: *Walk, end: usize, call: usize, dispatch: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
         const input = self.input;
-        if (!input.is(call + 1, "(") or !input.is(call + 3, ",")) return false;
+        if (!input.is(call + 1, "(")) return false;
         const close = self.matching(call + 1, end) orelse return false;
         if (close != end - 1) return false;
-        const method = (try self.quotedPath(input.text(call + 2))) orelse return false;
+        const arguments = Segments{ .input = input, .begin = call + 2, .end = close };
+        const method_argument = arguments.get(0) orelse return false;
+        if (method_argument.end == close) return false;
+        const method = (try self.deferredName(method_argument)) orelse return false;
         defer self.allocator.free(method);
+        const args_start = method_argument.end + 1;
         if (std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("reparent"))) {
             if (input.files.godot3) return false;
-            const args = Segments{ .input = input, .begin = call + 4, .end = close };
+            const args = Segments{ .input = input, .begin = args_start, .end = close };
             const total = args.count() orelse return false;
             if (total != 1 and total != 2) return false;
             if (!try self.validReparentFlag(args, total)) return false;
@@ -3172,10 +3187,10 @@ const Walk = struct {
             return self.reparentTo(new_parent, call, child, first, depth);
         }
         if (std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("remove_child"))) {
-            return self.detachArguments(close, call, parent, first, depth, call + 4);
+            return self.detachArguments(close, call, parent, first, depth, args_start);
         }
         if (!std.mem.eql(u16, method, std.unicode.utf8ToUtf16LeStringLiteral("add_child"))) return false;
-        return self.deferredArguments(call, close, call + 4, parent, first, depth);
+        return self.deferredArguments(call, close, args_start, parent, first, depth);
     }
 
     /// `add_child.call_deferred(child)` and its literal readable-name flag
