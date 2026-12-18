@@ -1851,8 +1851,10 @@ each pending operand is a frame, and postfix suffixes are suspended per operand 
 applies `.c` to the sum, not to `a`. A regression test resolves a 4000-term flat `+` chain. The class
 inheritance walks behind member lookup and native base lookup are iterative with cycle detection, so a
 script that extends itself (directly or through a cycle) terminates at the budget instead of
-overflowing the stack; the remaining recursive lookup sites (function inference and member values)
-still consume the same shared budget. Built-in constructor checks also fail closed when that budget is
+overflowing the stack. Direct local value aliases are followed iteratively with an active-binding
+set, so long initializer chains do not consume native stack; a regression test resolves 2,048 aliases.
+Function inference and non-alias member/value lookups still recurse through workspace resolution and
+consume the same shared budget. Built-in constructor checks also fail closed when that budget is
 exhausted, leaving the expression unresolved instead of treating an unchecked argument list as valid.
 Unannotated function return inference also tracks the active
 declarations by file and offset. Direct and cross-file call cycles stay unresolved immediately;
