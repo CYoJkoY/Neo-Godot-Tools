@@ -1323,6 +1323,10 @@ const Walk = struct {
                         values.append(self.allocator, value) catch return null;
                         continue;
                     }
+                    if (self.stringLiteralValue(frame.start, frame.end)) |value| {
+                        values.append(self.allocator, .{ .string = value }) catch return null;
+                        continue;
+                    }
                     if (frame.end == frame.start + 1 and self.input.tokens[frame.start].kind == .identifier) {
                         values.append(self.allocator, self.scalarBinding(self.input.text(frame.start), frame.start) orelse return null) catch return null;
                         continue;
@@ -1587,6 +1591,14 @@ const Walk = struct {
         return start;
     }
 
+    fn stringLiteralValue(self: *const Walk, begin: usize, end: usize) ?[]const u16 {
+        const index = self.stringOperand(begin, end) orelse return null;
+        const token = self.input.tokens[index];
+        const text = self.input.source[token.start..token.end];
+        if (std.mem.indexOfScalar(u16, text, '\\') != null) return null;
+        return text[1 .. text.len - 1];
+    }
+
     fn decodedString(self: *const Walk, index: usize) std.mem.Allocator.Error!?container_literal.Decoded {
         return container_literal.decodeString(self.allocator, self.input.source, self.input.tokens[index], self.input.files.godot3);
     }
@@ -1653,13 +1665,19 @@ const Walk = struct {
             return compareNumbers(left, right, kind);
         }
         if (kind != .equal and kind != .unequal) return null;
-        const left_token = self.stringOperand(begin, at) orelse return null;
-        const right_token = self.stringOperand(at + 1, end) orelse return null;
-        const left = (self.decodedString(left_token) catch return null) orelse return null;
-        defer self.allocator.free(left.text);
-        const right = (self.decodedString(right_token) catch return null) orelse return null;
-        defer self.allocator.free(right.text);
-        const same = std.mem.eql(u16, left.slice(), right.slice());
+        if (self.stringOperand(begin, at)) |left_token| {
+            if (self.stringOperand(at + 1, end)) |right_token| {
+                const left = (self.decodedString(left_token) catch return null) orelse return null;
+                defer self.allocator.free(left.text);
+                const right = (self.decodedString(right_token) catch return null) orelse return null;
+                defer self.allocator.free(right.text);
+                const same = std.mem.eql(u16, left.slice(), right.slice());
+                return if (kind == .equal) same else !same;
+            }
+        }
+        const left = self.scalarExpression(begin, at) orelse return null;
+        const right = self.scalarExpression(at + 1, end) orelse return null;
+        const same = sameScalar(left, right);
         return if (kind == .equal) same else !same;
     }
 
@@ -2402,6 +2420,7 @@ const Walk = struct {
         const input = self.input;
         if (end < begin + 3 or !input.is(end - 1, ":")) return false;
         var dead = false;
+        var iterable: ?receiver.Bounds = null;
         if (input.is(begin, "for")) {
             if (input.tokens[begin + 1].kind != .identifier) return false;
             var separator: ?usize = null;
@@ -2420,18 +2439,22 @@ const Walk = struct {
             if (depth != 0) return false;
             const in_index = separator orelse return false;
             if (in_index + 1 >= end - 1) return false;
+            iterable = .{ .start = in_index + 1, .end = end - 1 };
         } else if (input.is(begin, "while")) {
             if (end == begin + 2) return false;
             if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
         } else return false;
-        const range = self.rangeIterations(begin, end);
+        var range = self.rangeIterations(begin, end);
+        if (range.kind == .unknown) {
+            if (iterable) |bounds| range = self.arrayIterations(bounds);
+        }
         if (range.kind == .zero) dead = true;
         const parameter_base = self.parameters.items.len;
-        if (!dead and range.kind == .one and input.is(begin, "for")) {
+        if (!dead and range.kind == .one and range.scalar != null and input.is(begin, "for")) {
             try self.parameters.append(self.allocator, .{
                 .name = input.text(begin + 1),
                 .value = null,
-                .scalar = .{ .integer = range.first },
+                .scalar = range.scalar,
             });
         }
         const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
@@ -2449,7 +2472,7 @@ const Walk = struct {
     }
 
     const RangeIterations = enum { unknown, zero, one, many };
-    const Range = struct { kind: RangeIterations = .unknown, first: i64 = 0 };
+    const Range = struct { kind: RangeIterations = .unknown, scalar: ?Value = null };
 
     fn rangeIterations(self: *const Walk, begin: usize, end: usize) Range {
         const input = self.input;
@@ -2486,8 +2509,20 @@ const Walk = struct {
         if (step == 0) return .{};
         if ((step > 0 and start >= stop) or (step < 0 and start <= stop)) return .{ .kind = .zero };
         const next = std.math.add(i64, start, step) catch return .{ .kind = .many };
-        if ((step > 0 and next >= stop) or (step < 0 and next <= stop)) return .{ .kind = .one, .first = start };
+        if ((step > 0 and next >= stop) or (step < 0 and next <= stop)) return .{ .kind = .one, .scalar = .{ .integer = start } };
         return .{ .kind = .many };
+    }
+
+    fn arrayIterations(self: *const Walk, bounds: receiver.Bounds) Range {
+        const input = self.input;
+        if (bounds.end <= bounds.start + 1 or !input.is(bounds.start, "[") or !input.is(bounds.end - 1, "]") or
+            !self.wrapped(bounds.start, bounds.end)) return .{};
+        const elements = Segments{ .input = input, .begin = bounds.start + 1, .end = bounds.end - 1 };
+        const count = elements.count() orelse return .{};
+        if (count == 0) return .{ .kind = .zero };
+        if (count != 1) return .{ .kind = .many };
+        const element = elements.get(0) orelse return .{};
+        return .{ .kind = .one, .scalar = self.scalarExpression(element.start, element.end) };
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent

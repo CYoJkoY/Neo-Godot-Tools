@@ -6640,6 +6640,19 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             .{ "for item in range(5, 4, -1):\n\t\tadd_child(child)\n", "Label" },
             .{ "for item in range(4, 5):\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
             .{ "for item in range(5, 4, -1):\n\t\tif item == 5:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
+            // Single-element literal arrays bind their sole scalar value,
+            // while empty and repeating arrays retain exact loop behavior.
+            .{ "for item in [4]:\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
+            .{ "for item in [\"ready\"]:\n\t\tif item == \"ready\":\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
+            // An escaped element is not folded: its runtime spelling could
+            // differ from the source text, so the comparison stays undecided.
+            .{ "for item in [\"re\\tady\"]:\n\t\tif item == \"re\\tady\":\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
+            .{ "for item in [true]:\n\t\tif item:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
+            .{ "for item in []:\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            .{ "for item in [4, 4]:\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
+            // Reassigning the loop variable drops its sole-iteration value, so
+            // the comparison below is no longer decidable.
+            .{ "for item in range(4, 5):\n\t\titem = 7\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
             // Unreassigned integer bindings carry the same range proof as
             // literals, including when the value is negated.
             .{ "const COUNT = 1\n\tfor item in range(COUNT):\n\t\tadd_child(child)\n", "Label" },
