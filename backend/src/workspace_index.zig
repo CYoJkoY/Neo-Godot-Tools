@@ -6535,6 +6535,13 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             .{ "for item in range(1):\n\t\tadd_child(child)\n", "Label" },
             .{ "for item in range(4, 5):\n\t\tadd_child(child)\n", "Label" },
             .{ "for item in range(5, 4, -1):\n\t\tadd_child(child)\n", "Label" },
+            // Unreassigned integer bindings carry the same range proof as
+            // literals, including when the value is negated.
+            .{ "const COUNT = 1\n\tfor item in range(COUNT):\n\t\tadd_child(child)\n", "Label" },
+            .{ "var count = 1\n\tfor item in range(count):\n\t\tadd_child(child)\n", "Label" },
+            .{ "const COUNT = 2\n\tfor item in range(COUNT):\n\t\tadd_child(child)\n", "Node" },
+            // A scalar local that is reassigned is no longer provable.
+            .{ "var count = 1\n\tcount = 2\n\tfor item in range(count):\n\t\tadd_child(child)\n", "Node" },
             // A longer range can repeat the attachment and stays uncertain.
             .{ "for item in range(2):\n\t\tadd_child(child)\n", "Node" },
             .{ "for item in range(1, 4):\n\t\tadd_child(child)\n", "Node" },
@@ -6547,6 +6554,7 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             .{ "for item in range(-1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
             .{ "for item in range(4, 1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
             .{ "for item in range(1, 4, -1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            .{ "const COUNT = 0\n\tfor item in range(-COUNT):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(items, flag):\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
