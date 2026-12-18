@@ -1478,6 +1478,16 @@ const Walk = struct {
             negative = input.is(start, "-");
             start += 1;
         }
+        if (stop == start + 1 and input.tokens[start].kind == .identifier) {
+            const value = self.scalarBinding(input.text(start), start) orelse return null;
+            return switch (value) {
+                .integer => |integer| blk: {
+                    if (!negative) break :blk .{ .integer = integer };
+                    break :blk .{ .integer = std.math.sub(i64, 0, integer) catch return null };
+                },
+                .float, .boolean, .string => null,
+            };
+        }
         if (stop != start + 1 or input.tokens[start].kind != .number) return null;
         const spelling = input.text(start);
         if (container_literal.integerLiteral(spelling, input.files.godot3)) |value| {
@@ -2686,6 +2696,12 @@ const Walk = struct {
                     // alias, but the declaration is modeled so later path
                     // arguments can fold it through `localPathValue`.
                     self.allocator.free(folded);
+                } else if (self.scalarExpression(after_name + 1, end)) |_| {
+                    // A scalar local never changes the node graph. Later range
+                    // and condition checks re-read the declaration through
+                    // `declaredScalar`, which stops folding once it is
+                    // reassigned, so no node binding is recorded here.
+                    return true;
                 } else {
                     initializer = (try self.construction(after_name + 1, end, depth + 1)) orelse return false;
                 }
