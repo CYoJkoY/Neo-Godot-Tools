@@ -1469,7 +1469,8 @@ factory parameter or helper binding folded at the call site (`wrapper(node, fals
 declared or reassigned from a literal, or a same-file `const` with a literal initializer. Scalar
 arguments and local values also fold `+`, `-`, `*`, `/` and numeric `%` over proven
 integers/floats using GDScript precedence; integer division truncates toward zero, and a mixed or
-floating operation produces a float. Integer overflow, division or remainder by zero, the minimum
+floating operation produces a float. Unary `+` and `-` also apply to folded expressions and scalar
+bindings (for example, `-(1 + 2)`); integer overflow, division or remainder by zero, the minimum
 signed integer divided or reduced modulo `-1`, and non-finite float results remain unknown. The
 arithmetic fold runs on an explicit task stack, so a long operand chain is bounded by its source
 tokens rather than a fixed nesting budget or the native call stack. The same fold decides a
