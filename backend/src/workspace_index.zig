@@ -6538,6 +6538,9 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             // A provably false while body is dead and cannot run at all, so
             // the loop is settled and a later attachment stays provable.
             .{ "while false:\n\t\tpass\n\tadd_child(child)\n", "Label" },
+            // Empty literal ranges skip their bodies entirely.
+            .{ "for item in range(0):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            .{ "for item in range(-1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(items, flag):\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++

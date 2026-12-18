@@ -1516,8 +1516,8 @@ attached or renamed in the body could be reached again on a later pass, so a loo
 graph is treated like an undecided branch and a later statement falls back to `Node`. A provably
 false `while` condition skips the body as dead. The exact `for name in range(1):` form is also
 recognized as one guaranteed iteration, so a single explicit attachment in its body remains
-available to later path queries; other ranges and runtime iterables retain the conservative loop
-rule. A query inside the loop body still resolves
+available to later path queries. Literal integer `range(0)` and negative end values skip the body as
+dead; other ranges and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves
 attachments made above it, since they exist whenever the query line is reached. Loops in a factory or
 attachment helper follow the same rule, so a helper whose loop attaches nodes stays unproven.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
