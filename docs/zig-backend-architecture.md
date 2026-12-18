@@ -775,7 +775,9 @@ declaration parse for now; this is document-level caching, not an incremental pa
 
 Each URI owns one arena per revision. Replacements are built before publication, stale versions and
 invalid edit bounds leave the previous revision intact, and `documents/close` releases the arena.
-The store caps document count and total source units. It is process-local and needs no Godot runtime,
+Documents and their source units are held in growable maps with no fixed count or byte ceiling; only
+the `usize` arithmetic for the running source total is checked, so an impossible overflow reports
+`CapacityExceeded` instead of wrapping. It is process-local and needs no Godot runtime,
 database or second process. The adapter serializes operations per URI, sends prefix/suffix text
 deltas, and forgets synchronization state after a failed request or process replacement. Cancellation
 does not interrupt a published synchronization; the provider discards superseded answers instead.
