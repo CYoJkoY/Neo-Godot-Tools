@@ -972,6 +972,7 @@ const Walk = struct {
         single_pass: bool = false,
         /// Node state at loop entry, compared when the loop closes.
         snapshot: []const Node = &.{},
+        parameter_base: usize = 0,
         /// The current branch cannot run: an earlier branch is provably taken
         /// or this condition is provably false. Its lines are walked for
         /// structure only.
@@ -2423,60 +2424,70 @@ const Walk = struct {
             if (end == begin + 2) return false;
             if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
         } else return false;
-        const range_iterations = self.rangeIterations(begin, end);
-        if (range_iterations == .zero) dead = true;
+        const range = self.rangeIterations(begin, end);
+        if (range.kind == .zero) dead = true;
+        const parameter_base = self.parameters.items.len;
+        if (!dead and range.kind == .one and input.is(begin, "for")) {
+            try self.parameters.append(self.allocator, .{
+                .name = input.text(begin + 1),
+                .value = null,
+                .scalar = .{ .integer = range.first },
+            });
+        }
         const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
         try frames.append(self.allocator, .{
             .header_indent = input.tokens[begin].indent,
             .conditional = true,
             .loop = true,
-            .single_pass = range_iterations == .one,
+            .single_pass = range.kind == .one,
             .trusted = true,
             .dead = dead,
             .snapshot = snapshot,
+            .parameter_base = parameter_base,
         });
         return true;
     }
 
     const RangeIterations = enum { unknown, zero, one, many };
+    const Range = struct { kind: RangeIterations = .unknown, first: i64 = 0 };
 
-    fn rangeIterations(self: *const Walk, begin: usize, end: usize) RangeIterations {
+    fn rangeIterations(self: *const Walk, begin: usize, end: usize) Range {
         const input = self.input;
         if (!input.is(begin, "for") or !input.is(begin + 2, "in") or
-            !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or !input.is(end - 1, ":")) return .unknown;
-        const close = self.matching(begin + 4, end) orelse return .unknown;
-        if (close != end - 2) return .unknown;
+            !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or !input.is(end - 1, ":")) return .{};
+        const close = self.matching(begin + 4, end) orelse return .{};
+        if (close != end - 2) return .{};
         const arguments = Segments{ .input = input, .begin = begin + 5, .end = close };
-        const count = arguments.count() orelse return .unknown;
-        if (count == 0 or count > 3) return .unknown;
-        const first = arguments.get(0) orelse return .unknown;
-        const first_value = self.numberOperand(first.start, first.end) orelse return .unknown;
+        const count = arguments.count() orelse return .{};
+        if (count == 0 or count > 3) return .{};
+        const first = arguments.get(0) orelse return .{};
+        const first_value = self.numberOperand(first.start, first.end) orelse return .{};
         const start: i64 = switch (first_value) {
             .integer => |value| if (count == 1) 0 else value,
-            .float => return .unknown,
+            .float => return .{},
         };
         const stop: i64 = if (count == 1) switch (first_value) {
             .integer => |value| value,
             .float => unreachable,
         } else blk: {
-            const second = arguments.get(1) orelse return .unknown;
-            break :blk switch (self.numberOperand(second.start, second.end) orelse return .unknown) {
+            const second = arguments.get(1) orelse return .{};
+            break :blk switch (self.numberOperand(second.start, second.end) orelse return .{}) {
                 .integer => |value| value,
-                .float => return .unknown,
+                .float => return .{},
             };
         };
         const step: i64 = if (count < 3) 1 else blk: {
-            const third = arguments.get(2) orelse return .unknown;
-            break :blk switch (self.numberOperand(third.start, third.end) orelse return .unknown) {
+            const third = arguments.get(2) orelse return .{};
+            break :blk switch (self.numberOperand(third.start, third.end) orelse return .{}) {
                 .integer => |value| value,
-                .float => return .unknown,
+                .float => return .{},
             };
         };
-        if (step == 0) return .unknown;
-        if ((step > 0 and start >= stop) or (step < 0 and start <= stop)) return .zero;
-        const next = std.math.add(i64, start, step) catch return .many;
-        if ((step > 0 and next >= stop) or (step < 0 and next <= stop)) return .one;
-        return .many;
+        if (step == 0) return .{};
+        if ((step > 0 and start >= stop) or (step < 0 and start <= stop)) return .{ .kind = .zero };
+        const next = std.math.add(i64, start, step) catch return .{ .kind = .many };
+        if ((step > 0 and next >= stop) or (step < 0 and next <= stop)) return .{ .kind = .one, .first = start };
+        return .{ .kind = .many };
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent
@@ -2586,6 +2597,7 @@ const Walk = struct {
     /// could be reached again on a later pass, so the loop stays uncertain.
     fn popFrame(self: *Walk, frames: *std.ArrayList(Frame)) bool {
         const frame = frames.pop().?;
+        if (frame.loop) self.parameters.shrinkRetainingCapacity(frame.parameter_base);
         if (frame.loop and !frame.dead) {
             if (frame.single_pass) return false;
             const nodes = self.result.nodes.items;
