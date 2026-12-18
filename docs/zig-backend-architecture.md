@@ -1526,7 +1526,10 @@ and `range(start, stop, step)` forms are classified when their arguments are int
 unreassigned integer bindings with a provable scalar value, including factory/helper parameters. Empty
 ranges skip the body, and ranges with exactly one iteration bind the loop variable to its sole
 integer value while walking the body, so comparisons against that value can settle conditional
-attachments. The binding is removed when the loop suite closes. Single-iteration ranges also
+attachments. Literal array iterables are classified the same way: `[]` skips the body, a
+single-element array binds its element when it is a provable scalar (integer, float, boolean or an
+unescaped string literal), and longer arrays stay conservative because their elements may differ.
+The binding is removed when the loop suite closes. Single-iteration ranges also
 preserve a single explicit attachment;
 ranges that may repeat and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves
 attachments made above it, since they exist whenever the query line is reached. Loops in a factory or
