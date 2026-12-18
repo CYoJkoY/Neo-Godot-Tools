@@ -5689,7 +5689,7 @@ test "readable add_child suffixes honour the project numeric separator" {
 }
 
 test "literal parent expressions resolve dynamic scene attachment paths" {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(100000);
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     inline for (.{ true, false }) |godot3| {
@@ -5715,6 +5715,7 @@ test "literal parent expressions resolve dynamic scene attachment paths" {
             .{ "\tget_node(\"Panel\").get_node(\"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "\t$Panel.get_node(\"Absent\").add_child(child)\n\t$Panel/Absent/Made.marker\n", false },
             .{ "\tget_node(\"Panel\").get_node_or_null(\"Marker\").call_deferred(\"add_child\", child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "\t$Panel.call_deferred(&\"add_child\", child)\n\t$Panel/Made.marker\n", !godot3 },
             .{ "\t$Missing.add_child(child)\n\t$Missing/Made.marker\n", false },
             .{ "\tchild.add_child(grand)\n\t$Made/Grand.marker\n", false },
         }) |case| {
@@ -7214,6 +7215,7 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_name(\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.call_deferred(\"set_name\", \"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.set_deferred(\"name\", \"Second\")\n", .expression = "$Panel/Second.marker", .expected = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"First\"\n\t$Panel.add_child(child)\n\tchild.call_deferred(&\"set_name\", &\"Intermediate\")\n\tchild.set_deferred(&\"name\", &\"Second\")\n", .expression = "$Panel/Second.marker", .expected = true, .godot4_only = true },
             // Godot 4's StringName literal names the node like a plain string.
             // Godot 3 has no StringName literal: `&` is the bitwise operator,
             // so this case only applies to Godot 4.
@@ -7323,6 +7325,7 @@ test "dynamic scene reparent moves an attached child under a provable parent" {
             // The string-dispatched deferred form has the same final graph.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
+            .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(&\"reparent\", $Panel, false)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = true },
             // An unresolved flag or method name keeps it conservative.
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(\"reparent\", $Panel, keep_global)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
             .{ .statements = "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Moved\"\n\tadd_child(child)\n\tchild.call_deferred(method, $Panel)\n", .expression = "$Panel/Moved.marker", .godot3 = false, .godot4 = false },
