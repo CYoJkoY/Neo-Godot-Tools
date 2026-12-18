@@ -3183,7 +3183,7 @@ pub const Store = struct {
     /// when every argument has a known type and no official constructor overload
     /// accepts it, mirroring the GDScript parser's own overload matching.
     fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) Allocator.Error!bool {
-        if (depth >= self.resolutionDepth()) return true;
+        if (depth >= self.resolutionDepth()) return false;
         const call = tree.nodes.items[node_index];
         const callee = call.value.call;
         const open = tree.nodes.items[callee].end;
@@ -3478,6 +3478,26 @@ test "builtin constructor calls reject provably invalid argument lists" {
             try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
         }
     }
+}
+
+test "constructor checks stay unknown when the resolution budget is exhausted" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nfunc run():\n\tVector2(1, 2).length()\n");
+    try store.put(1, "caller", source);
+    const file = store.files.get("caller").?;
+    const dot = for (file.snapshot.tokens, 0..) |token, index| {
+        if (token.kind == .punctuation and std.mem.eql(u16, file.document.source[token.start..token.end], std.unicode.utf8ToUtf16LeStringLiteral("."))) break index;
+    } else return error.TestExpectedEqual;
+    var tree = try receiver_expression.endingAt(allocator, source, file.snapshot.tokens, dot) orelse return error.TestExpectedEqual;
+    defer tree.deinit();
+    const constructor = tree.nodes.items[tree.root];
+    try std.testing.expect(constructor.value == .call);
+    const class = engine_api.findClass(catalog.value, "Vector2") orelse return error.TestExpectedEqual;
+    try std.testing.expect(!(try store.constructorAccepts(&file, &tree, tree.root, class, catalog.value, store.resolutionDepth())));
 }
 
 test "generic array arguments satisfy array constructor parameters" {
