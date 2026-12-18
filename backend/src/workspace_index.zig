@@ -6530,6 +6530,11 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             // Attaching inside the loop could run again and collide, so the
             // loop stays uncertain and a later statement is not trusted.
             .{ "for item in items:\n\t\tadd_child(child)\n", "Node" },
+            // `range(1)` proves exactly one iteration, so its attachment is
+            // neither optional nor repeatable.
+            .{ "for item in range(1):\n\t\tadd_child(child)\n", "Label" },
+            // A longer range can repeat the attachment and stays uncertain.
+            .{ "for item in range(2):\n\t\tadd_child(child)\n", "Node" },
             // A provably false while body is dead and cannot run at all, so
             // the loop is settled and a later attachment stays provable.
             .{ "while false:\n\t\tpass\n\tadd_child(child)\n", "Label" },

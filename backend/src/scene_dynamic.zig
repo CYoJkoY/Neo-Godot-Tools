@@ -967,6 +967,9 @@ const Walk = struct {
         /// not a chain: `elif`/`else` never attach to it, and it is settled
         /// once its first pass leaves the tracked graph unchanged.
         loop: bool = false,
+        /// `for name in range(1)` executes the body exactly once, so graph
+        /// changes in that body cannot repeat on another iteration.
+        single_pass: bool = false,
         /// Node state at loop entry, compared when the loop closes.
         snapshot: []const Node = &.{},
         /// The current branch cannot run: an earlier branch is provably taken
@@ -2359,16 +2362,30 @@ const Walk = struct {
             if (end == begin + 2) return false;
             if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
         } else return false;
+        const single_pass = self.singlePassRange(begin, end);
         const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
         try frames.append(self.allocator, .{
             .header_indent = input.tokens[begin].indent,
             .conditional = true,
             .loop = true,
+            .single_pass = single_pass,
             .trusted = true,
             .dead = dead,
             .snapshot = snapshot,
         });
         return true;
+    }
+
+    fn singlePassRange(self: *const Walk, begin: usize, end: usize) bool {
+        const input = self.input;
+        if (!input.is(begin, "for") or end != begin + 8 or
+            !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or
+            !input.is(begin + 6, ")") or !input.is(end - 1, ":")) return false;
+        const value = self.numberOperand(begin + 5, begin + 6) orelse return false;
+        return switch (value) {
+            .integer => |count| count == 1,
+            .float => false,
+        };
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent
@@ -2479,6 +2496,7 @@ const Walk = struct {
     fn popFrame(self: *Walk, frames: *std.ArrayList(Frame)) bool {
         const frame = frames.pop().?;
         if (frame.loop and !frame.dead) {
+            if (frame.single_pass) return false;
             const nodes = self.result.nodes.items;
             if (nodes.len < frame.snapshot.len) return true;
             for (nodes[0..frame.snapshot.len], frame.snapshot) |node, before| {
