@@ -1842,9 +1842,12 @@ applies `.c` to the sum, not to `a`. A regression test resolves a 4000-term flat
 inheritance walks behind member lookup and native base lookup are iterative with cycle detection, so a
 script that extends itself (directly or through a cycle) terminates at the budget instead of
 overflowing the stack; the remaining recursive lookup sites (function inference and member values)
-still consume the same shared budget. Scene inheritance expansion uses its own allocator-backed
-frame stack and cycle detection, with a workspace-sized budget. Native base results are cached per script owner for the
-lifetime of an index generation: found bases and settled misses are reused, while a walk that stopped
+still consume the same shared budget. Unannotated function return inference also tracks the active
+declarations by file and offset. Direct and cross-file call cycles stay unresolved immediately;
+explicit return annotations still take precedence, and independent calls can infer the same function
+again. Scene inheritance expansion uses its own allocator-backed frame stack and cycle detection,
+with a workspace-sized budget. Native base results are cached per script owner for the lifetime of
+an index generation: found bases and settled misses are reused, while a walk that stopped
 only because the budget ran out is not cached. Indexed edits, removals and profile changes clear the
 cache with the rest of the lookup state, so a long inheritance chain is walked once per owner instead
 of once per query. Walks over the bundled engine catalog (member lookup, assignments, completions and

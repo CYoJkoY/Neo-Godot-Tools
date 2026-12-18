@@ -163,6 +163,7 @@ pub const Store = struct {
     /// cleared whenever the workspace invalidates. Values point into file or
     /// engine data, so the map owns only its keys and buckets.
     native_bases: std.AutoHashMap(Key, ?[]const u8),
+    active_function_inferences: std.AutoHashMapUnmanaged(Key, void) = .empty,
     root_uri: ?[]const u8 = null,
     links: std.heap.ArenaAllocator,
     queries: std.heap.ArenaAllocator,
@@ -234,6 +235,7 @@ pub const Store = struct {
         self.scripts.deinit();
         self.resource_literals.deinit();
         self.native_bases.deinit();
+        self.active_function_inferences.deinit(self.allocator);
         if (self.root_uri) |uri| self.allocator.free(uri);
         self.links.deinit();
         self.queries.deinit();
@@ -842,6 +844,9 @@ pub const Store = struct {
         if (called) {
             if (declaration.kind != .function) return null;
             if (returnTypeToken(self.allocator, file, declaration)) |return_type| return try self.annotationValue(file, return_type, api, depth + 1);
+            const active = try self.active_function_inferences.getOrPut(self.allocator, target);
+            if (active.found_existing) return null;
+            defer _ = self.active_function_inferences.remove(target);
             return self.inferredFunctionValue(file, declaration, api, depth + 1) catch null;
         }
         if (declaration.kind == .class) return self.valueForScript(target, api, depth + 1);
@@ -3684,6 +3689,50 @@ test "inferred script returns require coverage and ignore nested or unreachable 
         try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.exhaustive(true).show"), catalog.value, null, true);
         try store.put(4, uri, factory);
         try expectNativeContext(&store, caller, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.exhaustive(true).show"), catalog.value, "Control", true);
+    }
+}
+
+test "function return inference stops at direct and cross-file call cycles" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const allocator = std.testing.allocator;
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+        try store.setRoot(root);
+        try store.put(1, root ++ "/first.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "class_name First\n" ++
+                "func direct():\n    return direct()\n" ++
+                "func mutual():\n    return Second.new().mutual()\n" ++
+                "func annotated() -> Control:\n    return annotated()\n" ++
+                "func independent(flag):\n    if flag:\n        return leaf()\n    return leaf()\n" ++
+                "func leaf():\n    return Control.new()\n",
+        ));
+        try store.put(2, root ++ "/second.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "class_name Second\nfunc mutual():\n    return First.new().mutual()\n",
+        ));
+        const uri = root ++ "/caller.gd";
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(factory: First):\n" ++
+                "    factory.direct().show()\n" ++
+                "    factory.mutual().show()\n" ++
+                "    factory.annotated().show()\n" ++
+                "    factory.independent(true).show()\n",
+        );
+        try store.put(3, uri, source);
+        inline for (.{ "factory.direct().show", "factory.mutual().show" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        inline for (.{ "factory.annotated().show", "factory.independent(true).show" }) |expression| {
+            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
+        }
+        try store.put(4, root ++ "/second.gd", std.unicode.utf8ToUtf16LeStringLiteral(
+            "class_name Second\nfunc mutual():\n    return Control.new()\n",
+        ));
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.mutual().show"), catalog.value, "Control", true);
     }
 }
 
