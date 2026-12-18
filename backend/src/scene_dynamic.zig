@@ -1134,6 +1134,7 @@ const Walk = struct {
 
     fn literalMember(self: *const Walk, left_begin: usize, left_end: usize, right_begin: usize, right_end: usize) ?bool {
         const input = self.input;
+        if (input.is(right_begin, "{")) return self.literalDictionaryMember(left_begin, left_end, right_begin, right_end);
         if (right_end == right_begin + 1 and input.tokens[right_begin].kind == .string) {
             const right = (self.decodedString(right_begin) catch return null) orelse return null;
             defer self.allocator.free(right.text);
@@ -1156,6 +1157,35 @@ const Walk = struct {
             if (cursor < right_end - 1) cursor += 1;
         }
         return false;
+    }
+
+    fn literalDictionaryMember(self: *const Walk, left_begin: usize, left_end: usize, right_begin: usize, right_end: usize) ?bool {
+        const input = self.input;
+        if (right_end <= right_begin + 1 or !input.is(right_begin, "{") or !input.is(right_end - 1, "}")) return null;
+        const entries = Segments{ .input = input, .begin = right_begin + 1, .end = right_end - 1 };
+        var cursor = right_begin + 1;
+        while (cursor < right_end - 1) {
+            const bounds = entries.next(cursor) orelse return null;
+            const separator = self.topLevel(bounds.start, bounds.end, ":") orelse self.topLevel(bounds.start, bounds.end, "=") orelse return null;
+            if (separator == bounds.start or separator + 1 >= bounds.end) return null;
+            const key_matches = if (separator == bounds.start + 1 and input.tokens[bounds.start].kind == .identifier)
+                self.namedStringKeyEqual(left_begin, left_end, bounds.start)
+            else
+                self.literalValuesEqual(left_begin, left_end, bounds.start, separator);
+            if (key_matches) |matches| {
+                if (matches) return true;
+            } else return null;
+            cursor = bounds.end;
+            if (cursor < right_end - 1) cursor += 1;
+        }
+        return false;
+    }
+
+    fn namedStringKeyEqual(self: *const Walk, left_begin: usize, left_end: usize, key: usize) ?bool {
+        const token = self.stringOperand(left_begin, left_end) orelse return null;
+        const left = (self.decodedString(token) catch return null) orelse return null;
+        defer self.allocator.free(left.text);
+        return std.mem.eql(u16, left.slice(), self.input.text(key));
     }
 
     fn literalValuesEqual(self: *const Walk, left_begin: usize, left_end: usize, right_begin: usize, right_end: usize) ?bool {
@@ -3796,6 +3826,9 @@ test "condition truth folds literal membership in strings and arrays" {
             .{ "\"Panel\" in [\"Panel\", \"Other\"]", true },
             .{ "\"Panel\" not in [\"Other\"]", true },
             .{ "\"Panel\" in [\"Other\"]", false },
+            .{ "\"Panel\" in {\"Panel\": true, \"Other\": false}", true },
+            .{ "\"Panel\" not in {Other = false}", true },
+            .{ "\"Panel\" in {\"Other\": true}", false },
             .{ "\"anel\" in \"Panel\"", true },
             .{ "\"Missing\" in \"Panel\"", false },
             .{ "\"Panel\" in [unknown]", null },
