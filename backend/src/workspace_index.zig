@@ -2558,7 +2558,6 @@ pub const Store = struct {
                 pending.* = .{ .base = base, .key = .{ .string = name }, .api = api, .depth = recursion + 1 };
                 return null;
             }
-            if (try self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
         }
         if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
         // `dict.name` is element access for a Dictionary, so a typed entry
@@ -2681,31 +2680,34 @@ pub const Store = struct {
         return null;
     }
 
-    const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
-
-    const LiteralCall = struct { base: Value, key: container_literal.Key, api: ?engine_api.Api, depth: usize };
-
-    fn literalMember(self: *Store, base: Value, access: LiteralAccess) Allocator.Error!?Value {
-        if (access.depth >= self.resolutionDepth()) return null;
-        const literal = base.literal orelse return null;
-        const file = self.fileFor(literal.file) orelse return null;
-        var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
-        defer tree.deinit();
-        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (access.api) |api| std.mem.startsWith(u8, api.version, "3.") else false, .allocator = self.allocator };
-        const index = try contents.select(tree.root, access.key) orelse return null;
-        return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
-    }
+    const LiteralCall = struct {
+        base: Value,
+        key: container_literal.Key,
+        api: ?engine_api.Api,
+        depth: usize,
+        key_origin: ?container_literal.Query = null,
+    };
 
     fn beginLiteral(self: *Store, call: LiteralCall, value: *?Value) Allocator.Error!?LiteralFrame {
         value.* = null;
         if (call.depth >= self.resolutionDepth()) return null;
+        var key = call.key;
+        var decoded: ?container_literal.Decoded = null;
+        defer if (decoded) |string| self.allocator.free(string.text);
+        if (key == .string_token or key == .string_expression) {
+            const origin = call.key_origin orelse return null;
+            decoded = try origin.decodeStringKey(key) orelse return null;
+            key = .{ .string = decoded.?.slice() };
+        }
         const literal = call.base.literal orelse return null;
         const file = self.fileFor(literal.file) orelse return null;
         var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
-        errdefer tree.deinit();
+        var keep_tree = false;
+        defer if (!keep_tree) tree.deinit();
         const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (call.api) |api| std.mem.startsWith(u8, api.version, "3.") else false, .allocator = self.allocator };
-        const index = try contents.select(tree.root, call.key) orelse return null;
-        return .{ .file = file, .tree = tree, .expression = .{ .index = index, .steps = call.depth } };
+        const index = try contents.select(tree.root, key) orelse return null;
+        keep_tree = true;
+        return .{ .file = file, .tree = tree, .expression = .{ .index = index, .steps = call.depth + @intFromBool(call.key_origin != null) } };
     }
 
     const FunctionCall = struct { target: Key, depth: usize };
@@ -2969,7 +2971,7 @@ pub const Store = struct {
                     };
                     value = switch (operation) {
                         .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, &literal_call, api, steps + 1) else null,
-                        .subscript => |access| if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
+                        .subscript => |access| if (value) |base| try self.subscriptValue(file, tree, access.index, base, &literal_call, api, steps) else null,
                         .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps, &call) else null,
                         else => unreachable,
                     };
@@ -3238,14 +3240,12 @@ pub const Store = struct {
         return common;
     }
 
-    fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn subscriptValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize, value: Value, pending: *?LiteralCall, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (value.literal != null) {
             const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |generation| std.mem.startsWith(u8, generation.version, "3.") else false, .allocator = self.allocator };
             const key = contents.key(index) orelse return null;
-            const decoded = try contents.decodeStringKey(key);
-            defer if (decoded) |string| self.allocator.free(string.text);
-            const stable_key = if (decoded) |string| container_literal.Key{ .string = string.slice() } else key;
-            return self.literalMember(value, .{ .key = stable_key, .api = api, .depth = depth + 1 });
+            pending.* = .{ .base = value, .key = key, .key_origin = contents, .api = api, .depth = depth + 1 };
+            return null;
         }
         if (value.element) |element| {
             return self.referenceValue(element, api, depth + 1);
@@ -8254,6 +8254,33 @@ test "literal members across expression trees resolve on the explicit stack" {
     const context = try store.nativeContext("file:///literal-members.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "literal subscripts suspend evaluation across expression trees" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const uri = "file:///literal-subscripts.gd";
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("const value0 = {\"entry\": Node.new()}\n"));
+    for (1..1024) |index| {
+        const line = try std.fmt.allocPrint(allocator, "const value{d} = {{\"entry\": value{d}[\"en\" + \"try\"]}}\n", .{ index, index - 1 });
+        defer allocator.free(line);
+        const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+        defer allocator.free(units);
+        try source.appendSlice(allocator, units);
+    }
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvalue1023[\"\\u0065ntry\"].get_parent().known_probe\n\tvalue0[\"missing\"].unknown_probe\n"));
+    try store.put(1, uri, source.items);
+    const known = try store.nativeContext(uri, std.mem.indexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("known_probe")).?, catalog.value);
+    try std.testing.expect(known.member);
+    try std.testing.expectEqualStrings("Node", known.owner.?);
+    const unknown = try store.nativeContext(uri, std.mem.indexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("unknown_probe")).?, catalog.value);
+    try std.testing.expect(unknown.member);
+    try std.testing.expect(unknown.owner == null);
 }
 
 test "native base resolution caches ancestor walks until the workspace changes" {

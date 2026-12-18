@@ -1862,9 +1862,12 @@ while independent calls can infer the same function again. When a postfix chain 
 from literals in its current expression tree, selection reuses that tree and suspends the remaining
 suffixes on the same evaluation stack. A regression test covers 512 alternating dictionary member
 and array subscript accesses. Non-alias member/value lookups can still recurse through workspace
-resolution. Literal member lookups across expression trees and built-in constructor checks suspend
-the current expression and evaluate each argument on the same allocator-backed evaluation stack as
-script returns, under the shared resolution budget. Nested bare built-in constructor calls contribute their
+resolution. Literal member and subscript lookups across expression trees suspend the current expression
+and evaluate the selected element on the same allocator-backed stack as script returns. Subscript string
+keys are decoded in the caller's expression tree before selecting from the declaring literal. A regression
+test follows 1,024 separate dictionary initializers through escaped and concatenated keys, resumes a
+method suffix on the result, and checks that a missing key stays unresolved. Built-in constructor checks
+also evaluate their arguments on this stack under the shared resolution budget. Nested bare built-in constructor calls contribute their
 declared result type directly instead of recursively revalidating the entire nested expression tree;
 the outer constructor still applies its overload checks, while unsupported argument expressions remain
 unknown. Other built-in constructor checks fail closed when the shared budget is exhausted, leaving the
