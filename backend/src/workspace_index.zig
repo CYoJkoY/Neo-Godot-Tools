@@ -164,6 +164,7 @@ pub const Store = struct {
     /// engine data, so the map owns only its keys and buckets.
     native_bases: std.AutoHashMap(Key, ?[]const u8),
     active_function_inferences: std.AutoHashMapUnmanaged(Key, void) = .empty,
+    active_value_inferences: std.AutoHashMapUnmanaged(Key, void) = .empty,
     root_uri: ?[]const u8 = null,
     links: std.heap.ArenaAllocator,
     queries: std.heap.ArenaAllocator,
@@ -236,6 +237,7 @@ pub const Store = struct {
         self.resource_literals.deinit();
         self.native_bases.deinit();
         self.active_function_inferences.deinit(self.allocator);
+        self.active_value_inferences.deinit(self.allocator);
         if (self.root_uri) |uri| self.allocator.free(uri);
         self.links.deinit();
         self.queries.deinit();
@@ -2287,6 +2289,9 @@ pub const Store = struct {
         if (file.snapshot.declarations[index]) |offset| {
             const target: Key = .{ .file = file.id, .offset = offset };
             if (classScope(file, target) != null) return self.valueForScript(target, api, depth + 1);
+            const active = try self.active_value_inferences.getOrPut(self.allocator, target);
+            if (active.found_existing) return null;
+            defer _ = self.active_value_inferences.remove(target);
             for (file.snapshot.tokens, 0..) |token, declaration_index| {
                 if (token.start != offset) continue;
                 if (is(file, declaration_index + 1, ":")) {
@@ -4136,6 +4141,34 @@ test "constant script type aliases resolve through long chains without recursive
     try std.testing.expect(definition.resolved);
     try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
     try std.testing.expectEqualStrings(target_uri, definition.locations[0].uri);
+}
+
+test "cyclic constant value aliases stop at the active declaration" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/target.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nvar marker: int\n"));
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        const aliases = 256;
+        for (0..aliases) |index| {
+            const next = (index + 1) % aliases;
+            const line = try std.fmt.allocPrint(allocator, "const Alias{d} = Alias{d}\n", .{ index, next });
+            const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+            try source.appendSlice(allocator, units);
+            allocator.free(units);
+            allocator.free(line);
+        }
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tAlias0.marker\n"));
+        try store.put(2, root ++ "/caller.gd", source.items);
+        const expression = std.unicode.utf8ToUtf16LeStringLiteral("Alias0.marker");
+        const offset = std.mem.indexOf(u16, source.items, expression).? + expression.len;
+        try std.testing.expect(!(try store.query(2, root ++ "/caller.gd", offset, true, true)).resolved);
+    }
 }
 
 test "typed containers retain element types across annotations native returns and inferred aliases" {
