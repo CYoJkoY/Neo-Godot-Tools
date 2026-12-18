@@ -2551,9 +2551,13 @@ pub const Store = struct {
         return .{ .native = class.name };
     }
 
-    fn memberValue(self: *Store, base: Value, name: []const u16, call: ?*?FunctionCall, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
+    fn memberValue(self: *Store, base: Value, name: []const u16, call: ?*?FunctionCall, literal: ?*?LiteralCall, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
         const called = call != null;
         if (!called and base.literal != null) {
+            if (literal) |pending| {
+                pending.* = .{ .base = base, .key = .{ .string = name }, .api = api, .depth = recursion + 1 };
+                return null;
+            }
             if (try self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
         }
         if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
@@ -2679,6 +2683,8 @@ pub const Store = struct {
 
     const LiteralAccess = struct { key: container_literal.Key, api: ?engine_api.Api, depth: usize };
 
+    const LiteralCall = struct { base: Value, key: container_literal.Key, api: ?engine_api.Api, depth: usize };
+
     fn literalMember(self: *Store, base: Value, access: LiteralAccess) Allocator.Error!?Value {
         if (access.depth >= self.resolutionDepth()) return null;
         const literal = base.literal orelse return null;
@@ -2690,11 +2696,23 @@ pub const Store = struct {
         return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
     }
 
+    fn beginLiteral(self: *Store, call: LiteralCall, value: *?Value) Allocator.Error!?LiteralFrame {
+        value.* = null;
+        if (call.depth >= self.resolutionDepth()) return null;
+        const literal = call.base.literal orelse return null;
+        const file = self.fileFor(literal.file) orelse return null;
+        var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, literal.bounds) orelse return null;
+        errdefer tree.deinit();
+        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = &tree, .godot3 = if (call.api) |api| std.mem.startsWith(u8, api.version, "3.") else false, .allocator = self.allocator };
+        const index = try contents.select(tree.root, call.key) orelse return null;
+        return .{ .file = file, .tree = tree, .expression = .{ .index = index, .steps = call.depth } };
+    }
+
     const FunctionCall = struct { target: Key, depth: usize };
 
     const ConstructorCall = struct { node: usize, class: engine_api.Class, depth: usize };
 
-    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall, constructor: ConstructorCall };
+    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall, constructor: ConstructorCall, literal: LiteralCall };
 
     const ExpressionState = struct {
         frames: std.ArrayList(ExpressionFrame) = .empty,
@@ -2747,14 +2765,27 @@ pub const Store = struct {
         }
     };
 
+    const LiteralFrame = struct {
+        file: *const File,
+        tree: receiver_expression.Tree,
+        expression: ExpressionState,
+
+        fn deinit(frame: *LiteralFrame, allocator: Allocator) void {
+            frame.expression.deinit(allocator);
+            frame.tree.deinit();
+        }
+    };
+
     const EvaluationFrame = union(enum) {
         function: FunctionFrame,
         constructor: ConstructorFrame,
+        literal: LiteralFrame,
 
         fn deinit(frame: *EvaluationFrame, store: *Store) void {
             switch (frame.*) {
                 .function => |*function| function.deinit(store),
                 .constructor => |*constructor| constructor.deinit(store.allocator),
+                .literal => |*literal| literal.deinit(store.allocator),
             }
         }
 
@@ -2801,10 +2832,14 @@ pub const Store = struct {
             const current = if (evaluations.items.len == 0) null else &evaluations.items[evaluations.items.len - 1];
             const state = if (current) |frame| frame.state() else &root;
             const current_file = if (current) |frame| switch (frame.*) {
-                inline else => |*item| item.file,
+                .function => |*item| item.file,
+                .constructor => |*item| item.file,
+                .literal => |*item| item.file,
             } else file;
             const current_tree = if (current) |frame| switch (frame.*) {
-                inline else => |*item| &item.tree,
+                .function => |*item| &item.tree,
+                .constructor => |*item| &item.tree,
+                .literal => |*item| &item.tree,
             } else tree;
             const result = try self.advanceExpression(current_file, current_tree, api, state);
             switch (result) {
@@ -2822,6 +2857,13 @@ pub const Store = struct {
                         try evaluations.append(self.allocator, child);
                     }
                 },
+                .literal => |call| {
+                    if (try self.beginLiteral(call, &state.value)) |frame| {
+                        var child: EvaluationFrame = .{ .literal = frame };
+                        errdefer child.deinit(self);
+                        try evaluations.append(self.allocator, child);
+                    }
+                },
                 .value => |value| {
                     const evaluation = current orelse return value;
                     var inferred: ?Value = null;
@@ -2830,6 +2872,7 @@ pub const Store = struct {
                             try self.addConstructorArgument(frame, nativeOperand(value));
                             if (try self.nextConstructorArgument(frame, api.?, &inferred)) continue;
                         },
+                        .literal => inferred = value,
                         .function => |*frame| if (value != null and (frame.inferred == null or std.meta.eql(frame.inferred, value))) {
                             inferred = value;
                             if (frame.next_return < frame.flow.returns.items.len) {
@@ -2879,6 +2922,7 @@ pub const Store = struct {
         var have_value = state.have_value;
         var call: ?FunctionCall = null;
         var constructor: ?ConstructorCall = null;
+        var literal_call: ?LiteralCall = null;
         defer {
             state.index = index;
             state.steps = steps;
@@ -2919,17 +2963,18 @@ pub const Store = struct {
                             }
                             var without_literal = base;
                             without_literal.literal = null;
-                            value = if (operation == .member) try self.memberValue(without_literal, text(file, operation.member.name), null, api, steps + 1) else null;
+                            value = if (operation == .member) try self.memberValue(without_literal, text(file, operation.member.name), null, null, api, steps + 1) else null;
                             continue;
                         }
                     };
                     value = switch (operation) {
-                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, api, steps + 1) else null,
+                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, &literal_call, api, steps + 1) else null,
                         .subscript => |access| if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
                         .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps, &call) else null,
                         else => unreachable,
                     };
                     if (call) |pending| return .{ .call = pending };
+                    if (literal_call) |pending| return .{ .literal = pending };
                 }
                 const frame = frames.pop() orelse return .{ .value = value };
                 switch (frame) {
@@ -2937,7 +2982,7 @@ pub const Store = struct {
                         floor = pending.floor;
                         steps = pending.steps;
                         if (value == null) if (pending.fallback) |fallback| {
-                            value = try self.memberValue(.{ .native = fallback.native }, text(file, fallback.name), null, api, steps + 1);
+                            value = try self.memberValue(.{ .native = fallback.native }, text(file, fallback.name), null, null, api, steps + 1);
                         };
                     },
                     .binary => |pending| {
@@ -3233,7 +3278,7 @@ pub const Store = struct {
             if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
             return if (base.element == null) base else null;
         }
-        return self.memberValue(base, text(file, access.name), call, api, depth + 1);
+        return self.memberValue(base, text(file, access.name), call, null, api, depth + 1);
     }
 
     fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall, constructor: *?ConstructorCall) Allocator.Error!?Value {
@@ -3324,7 +3369,7 @@ pub const Store = struct {
                             }
                         }
                     }
-                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), call, api, depth + 1);
+                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), call, null, api, depth + 1);
                 },
                 else => return null,
             },
@@ -8183,6 +8228,30 @@ test "nested literal subscripts and members reuse the expression tree" {
     const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
     const offset = std.mem.indexOf(u16, source.items, probe).?;
     const context = try store.nativeContext("file:///nested-literals.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "literal members across expression trees resolve on the explicit stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const levels = 512;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("const values = "));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("{\"entry\": "));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Node.new()"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("}"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\nfunc run():\n\tvalues"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".entry"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".probe\n"));
+    try store.put(1, "file:///literal-members.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
+    const offset = std.mem.lastIndexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///literal-members.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
 }
