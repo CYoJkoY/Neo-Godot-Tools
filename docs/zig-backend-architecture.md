@@ -1528,7 +1528,9 @@ ranges skip the body, and ranges with exactly one iteration bind the loop variab
 integer value while walking the body, so comparisons against that value can settle conditional
 attachments. Literal array iterables are classified the same way: `[]` skips the body, a
 single-element array binds its element when it is a provable scalar (integer, float, boolean or an
-unescaped string literal), and longer arrays stay conservative because their elements may differ.
+unescaped string literal), and longer arrays bind the loop variable when every element folds to
+the same provable scalar, since each pass then sees an identical value and branch conditions
+decide the same way; arrays with differing or unprovable elements stay conservative.
 The binding is removed when the loop suite closes. Single-iteration ranges also
 preserve a single explicit attachment;
 ranges that may repeat and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves

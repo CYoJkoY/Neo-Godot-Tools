@@ -2450,7 +2450,7 @@ const Walk = struct {
         }
         if (range.kind == .zero) dead = true;
         const parameter_base = self.parameters.items.len;
-        if (!dead and range.kind == .one and range.scalar != null and input.is(begin, "for")) {
+        if (!dead and range.scalar != null and input.is(begin, "for")) {
             try self.parameters.append(self.allocator, .{
                 .name = input.text(begin + 1),
                 .value = null,
@@ -2520,9 +2520,25 @@ const Walk = struct {
         const elements = Segments{ .input = input, .begin = bounds.start + 1, .end = bounds.end - 1 };
         const count = elements.count() orelse return .{};
         if (count == 0) return .{ .kind = .zero };
-        if (count != 1) return .{ .kind = .many };
-        const element = elements.get(0) orelse return .{};
-        return .{ .kind = .one, .scalar = self.scalarExpression(element.start, element.end) };
+        if (count == 1) {
+            const element = elements.get(0) orelse return .{};
+            return .{ .kind = .one, .scalar = self.scalarExpression(element.start, element.end) };
+        }
+        var cursor = elements.begin;
+        var shared: ?Value = null;
+        var index: usize = 0;
+        while (cursor < elements.end) : (index += 1) {
+            const element = elements.next(cursor) orelse return .{ .kind = .many };
+            const value = self.scalarExpression(element.start, element.end) orelse return .{ .kind = .many };
+            if (index == 0) {
+                shared = value;
+            } else if (!sameScalar(shared, value)) {
+                return .{ .kind = .many };
+            }
+            cursor = element.end;
+            if (cursor < elements.end) cursor += 1;
+        }
+        return .{ .kind = .many, .scalar = shared };
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent
