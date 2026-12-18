@@ -1844,7 +1844,9 @@ applies `.c` to the sum, not to `a`. A regression test resolves a 4000-term flat
 inheritance walks behind member lookup and native base lookup are iterative with cycle detection, so a
 script that extends itself (directly or through a cycle) terminates at the budget instead of
 overflowing the stack; the remaining recursive lookup sites (function inference and member values)
-still consume the same shared budget. Unannotated function return inference also tracks the active
+still consume the same shared budget. Built-in constructor checks also fail closed when that budget is
+exhausted, leaving the expression unresolved instead of treating an unchecked argument list as valid.
+Unannotated function return inference also tracks the active
 declarations by file and offset. Direct and cross-file call cycles stay unresolved immediately;
 explicit return annotations still take precedence, and independent calls can infer the same function
 again. Constant value resolution tracks active declarations as well, so direct and cross-file
