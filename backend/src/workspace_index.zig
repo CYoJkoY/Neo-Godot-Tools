@@ -2692,7 +2692,9 @@ pub const Store = struct {
 
     const FunctionCall = struct { target: Key, depth: usize };
 
-    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall };
+    const ConstructorCall = struct { node: usize, class: engine_api.Class, depth: usize };
+
+    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall, constructor: ConstructorCall };
 
     const ExpressionState = struct {
         frames: std.ArrayList(ExpressionFrame) = .empty,
@@ -2727,6 +2729,42 @@ pub const Store = struct {
         }
     };
 
+    const ConstructorFrame = struct {
+        file: *const File,
+        class: engine_api.Class,
+        cursor: usize,
+        last: usize,
+        depth: usize,
+        arguments: std.ArrayList([]const u8) = .empty,
+        all_known: bool = true,
+        tree: receiver_expression.Tree = .{},
+        expression: ExpressionState = .{ .index = 0, .steps = 0 },
+
+        fn deinit(frame: *ConstructorFrame, allocator: Allocator) void {
+            frame.arguments.deinit(allocator);
+            frame.expression.deinit(allocator);
+            frame.tree.deinit();
+        }
+    };
+
+    const EvaluationFrame = union(enum) {
+        function: FunctionFrame,
+        constructor: ConstructorFrame,
+
+        fn deinit(frame: *EvaluationFrame, store: *Store) void {
+            switch (frame.*) {
+                .function => |*function| function.deinit(store),
+                .constructor => |*constructor| constructor.deinit(store.allocator),
+            }
+        }
+
+        fn state(frame: *EvaluationFrame) *ExpressionState {
+            return switch (frame.*) {
+                inline else => |*item| &item.expression,
+            };
+        }
+    };
+
     fn beginFunction(self: *Store, call: FunctionCall, api: ?engine_api.Api, value: *?Value) Allocator.Error!?FunctionFrame {
         value.* = null;
         if (call.depth >= self.resolutionDepth()) return null;
@@ -2754,46 +2792,65 @@ pub const Store = struct {
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         var root: ExpressionState = .{ .index = node_index, .steps = depth };
         defer root.deinit(self.allocator);
-        var functions: std.ArrayList(FunctionFrame) = .empty;
+        var evaluations: std.ArrayList(EvaluationFrame) = .empty;
         defer {
-            for (functions.items) |*frame| frame.deinit(self);
-            functions.deinit(self.allocator);
+            for (evaluations.items) |*frame| frame.deinit(self);
+            evaluations.deinit(self.allocator);
         }
         while (true) {
-            const current = if (functions.items.len == 0) null else &functions.items[functions.items.len - 1];
-            const state = if (current) |frame| &frame.expression else &root;
-            const result = if (current) |frame| try self.advanceExpression(frame.file, &frame.tree, api, state) else try self.advanceExpression(file, tree, api, state);
+            const current = if (evaluations.items.len == 0) null else &evaluations.items[evaluations.items.len - 1];
+            const state = if (current) |frame| frame.state() else &root;
+            const current_file = if (current) |frame| switch (frame.*) {
+                inline else => |*item| item.file,
+            } else file;
+            const current_tree = if (current) |frame| switch (frame.*) {
+                inline else => |*item| &item.tree,
+            } else tree;
+            const result = try self.advanceExpression(current_file, current_tree, api, state);
             switch (result) {
                 .call => |call| {
                     if (try self.beginFunction(call, api, &state.value)) |frame| {
-                        var child = frame;
+                        var child: EvaluationFrame = .{ .function = frame };
                         errdefer child.deinit(self);
-                        try functions.append(self.allocator, child);
+                        try evaluations.append(self.allocator, child);
+                    }
+                },
+                .constructor => |call| {
+                    if (try self.beginConstructor(current_file, current_tree, call, api.?, &state.value)) |frame| {
+                        var child: EvaluationFrame = .{ .constructor = frame };
+                        errdefer child.deinit(self);
+                        try evaluations.append(self.allocator, child);
                     }
                 },
                 .value => |value| {
-                    const frame = current orelse return value;
+                    const evaluation = current orelse return value;
                     var inferred: ?Value = null;
-                    if (value != null and (frame.inferred == null or std.meta.eql(frame.inferred, value))) {
-                        inferred = value;
-                        if (frame.next_return < frame.flow.returns.items.len) {
-                            const start = frame.flow.returns.items[frame.next_return] + 1;
-                            if (try receiver_expression.initializer(self.allocator, frame.file.document.source, frame.file.snapshot.tokens, start)) |next| {
-                                frame.tree.deinit();
-                                frame.tree = next;
-                                frame.expression.frames.clearRetainingCapacity();
-                                frame.expression.suffixes.clearRetainingCapacity();
-                                frame.expression = .{ .frames = frame.expression.frames, .suffixes = frame.expression.suffixes, .index = next.root, .steps = frame.depth };
-                                frame.inferred = inferred;
-                                frame.next_return += 1;
-                                continue;
+                    switch (evaluation.*) {
+                        .constructor => |*frame| {
+                            try self.addConstructorArgument(frame, nativeOperand(value));
+                            if (try self.nextConstructorArgument(frame, api.?, &inferred)) continue;
+                        },
+                        .function => |*frame| if (value != null and (frame.inferred == null or std.meta.eql(frame.inferred, value))) {
+                            inferred = value;
+                            if (frame.next_return < frame.flow.returns.items.len) {
+                                const start = frame.flow.returns.items[frame.next_return] + 1;
+                                if (try receiver_expression.initializer(self.allocator, frame.file.document.source, frame.file.snapshot.tokens, start)) |next| {
+                                    frame.tree.deinit();
+                                    frame.tree = next;
+                                    frame.expression.frames.clearRetainingCapacity();
+                                    frame.expression.suffixes.clearRetainingCapacity();
+                                    frame.expression = .{ .frames = frame.expression.frames, .suffixes = frame.expression.suffixes, .index = next.root, .steps = frame.depth };
+                                    frame.inferred = inferred;
+                                    frame.next_return += 1;
+                                    continue;
+                                }
+                                inferred = null;
                             }
-                            inferred = null;
-                        }
+                        },
                     }
-                    var finished = functions.pop().?;
+                    var finished = evaluations.pop().?;
                     finished.deinit(self);
-                    const parent = if (functions.items.len == 0) &root else &functions.items[functions.items.len - 1].expression;
+                    const parent = if (evaluations.items.len == 0) &root else evaluations.items[evaluations.items.len - 1].state();
                     parent.value = inferred;
                 },
             }
@@ -2821,6 +2878,7 @@ pub const Store = struct {
         var value = state.value;
         var have_value = state.have_value;
         var call: ?FunctionCall = null;
+        var constructor: ?ConstructorCall = null;
         defer {
             state.index = index;
             state.steps = steps;
@@ -2930,9 +2988,10 @@ pub const Store = struct {
                     },
                     .call => |callee| {
                         if (tree.nodes.items[callee].value != .member) {
-                            value = try self.expressionAtomValue(file, tree, index, api, steps, &call);
+                            value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor);
                             have_value = true;
                             if (call) |pending| return .{ .call = pending };
+                            if (constructor) |pending| return .{ .constructor = pending };
                             break :scan;
                         }
                         const access = tree.nodes.items[callee].value.member;
@@ -2983,7 +3042,7 @@ pub const Store = struct {
                         steps += 1;
                     },
                     else => {
-                        value = try self.expressionAtomValue(file, tree, index, api, steps, &call);
+                        value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor);
                         have_value = true;
                         break :scan;
                     },
@@ -3177,7 +3236,7 @@ pub const Store = struct {
         return self.memberValue(base, text(file, access.name), call, api, depth + 1);
     }
 
-    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall) Allocator.Error!?Value {
+    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall, constructor: *?ConstructorCall) Allocator.Error!?Value {
         switch (tree.nodes.items[node_index].value) {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
@@ -3252,8 +3311,8 @@ pub const Store = struct {
                         for (catalog.classes) |class| {
                             if (!equalName(text(file, index), class.name)) continue;
                             if (engine_api.builtinType(catalog, class.name) != null) {
-                                if (!try self.constructorAccepts(file, tree, node_index, class, catalog, depth + 1)) return null;
-                                return .{ .native = class.name };
+                                constructor.* = .{ .node = node_index, .class = class, .depth = depth + 1 };
+                                return null;
                             }
                             return null;
                         }
@@ -3342,15 +3401,84 @@ pub const Store = struct {
         return null;
     }
 
+    fn beginConstructor(self: *Store, file: *const File, tree: *const receiver_expression.Tree, pending: ConstructorCall, api: engine_api.Api, value: *?Value) Allocator.Error!?ConstructorFrame {
+        value.* = null;
+        if (pending.depth >= self.resolutionDepth()) return null;
+        const call = tree.nodes.items[pending.node];
+        const open = tree.nodes.items[call.value.call].end;
+        if (open >= call.end or !is(file, open, "(") or !is(file, call.end - 1, ")")) {
+            value.* = .{ .native = pending.class.name };
+            return null;
+        }
+        var frame: ConstructorFrame = .{ .file = file, .class = pending.class, .cursor = open + 1, .last = call.end - 1, .depth = pending.depth };
+        var keep_frame = false;
+        defer if (!keep_frame) frame.deinit(self.allocator);
+        if (!try self.nextConstructorArgument(&frame, api, value)) return null;
+        keep_frame = true;
+        return frame;
+    }
+
+    fn addConstructorArgument(self: *Store, frame: *ConstructorFrame, name: ?[]const u8) Allocator.Error!void {
+        try frame.arguments.append(self.allocator, name orelse "");
+        frame.all_known = frame.all_known and name != null;
+    }
+
+    fn nextConstructorArgument(self: *Store, frame: *ConstructorFrame, api: engine_api.Api, value: *?Value) Allocator.Error!bool {
+        frame.tree.deinit();
+        const file = frame.file;
+        while (true) {
+            while (frame.cursor < frame.last and file.snapshot.tokens[frame.cursor].kind == .newline) frame.cursor += 1;
+            if (frame.cursor >= frame.last) {
+                value.* = if (try self.constructorAccepts(frame.class, api, frame.arguments.items, frame.all_known)) .{ .native = frame.class.name } else null;
+                return false;
+            }
+            const start = frame.cursor;
+            var end = start;
+            var nesting: usize = 0;
+            while (end < frame.last) : (end += 1) {
+                if (is(file, end, "(") or is(file, end, "[") or is(file, end, "{")) nesting += 1;
+                if (is(file, end, ")") or is(file, end, "]") or is(file, end, "}")) {
+                    if (nesting == 0) {
+                        value.* = .{ .native = frame.class.name };
+                        return false;
+                    }
+                    nesting -= 1;
+                }
+                if (nesting == 0 and is(file, end, ",")) break;
+            }
+            frame.cursor = end + 1;
+            if (start < end and frame.depth + 1 < self.resolutionDepth()) {
+                if (try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end })) |tree| {
+                    frame.tree = tree;
+                    const root = tree.nodes.items[tree.root].value;
+                    if (root == .call) {
+                        const callee = tree.nodes.items[root.call].value;
+                        if (callee == .name) {
+                            const builtin = for (api.classes) |class| {
+                                if (!equalName(text(file, callee.name), class.name)) continue;
+                                break if (engine_api.builtinType(api, class.name) != null) class.name else null;
+                            } else null;
+                            if (builtin) |name| {
+                                try self.addConstructorArgument(frame, name);
+                                frame.tree.deinit();
+                                continue;
+                            }
+                        }
+                    }
+                    frame.expression.frames.clearRetainingCapacity();
+                    frame.expression.suffixes.clearRetainingCapacity();
+                    frame.expression = .{ .frames = frame.expression.frames, .suffixes = frame.expression.suffixes, .index = tree.root, .steps = frame.depth + 2 };
+                    return true;
+                }
+            }
+            try self.addConstructorArgument(frame, null);
+        }
+    }
+
     /// Bounded, conservative constructor check. It only rejects an argument list
     /// when every argument has a known type and no official constructor overload
     /// accepts it, mirroring the GDScript parser's own overload matching.
-    fn constructorAccepts(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, class: engine_api.Class, api: engine_api.Api, depth: usize) Allocator.Error!bool {
-        if (depth >= self.resolutionDepth()) return false;
-        const call = tree.nodes.items[node_index];
-        const callee = call.value.call;
-        const open = tree.nodes.items[callee].end;
-        if (open >= call.end or !is(file, open, "(") or !is(file, call.end - 1, ")")) return true;
+    fn constructorAccepts(self: *Store, class: engine_api.Class, api: engine_api.Api, arguments: []const []const u8, all_known: bool) Allocator.Error!bool {
         var legacy: std.ArrayList(engine_api.Member) = .empty;
         defer legacy.deinit(self.allocator);
         if (class.constructors == null) {
@@ -3361,31 +3489,7 @@ pub const Store = struct {
             }
         }
         const explicit: ?[]const engine_api.Member = class.constructors orelse if (legacy.items.len == 0) null else legacy.items;
-        var arguments: std.ArrayList([]const u8) = .empty;
-        defer arguments.deinit(self.allocator);
-        var all_known = true;
-        var cursor = open + 1;
-        const last = call.end - 1;
-        while (true) {
-            while (cursor < last and file.snapshot.tokens[cursor].kind == .newline) cursor += 1;
-            if (cursor >= last) break;
-            var end = cursor;
-            var nesting: usize = 0;
-            while (end < last) : (end += 1) {
-                if (is(file, end, "(") or is(file, end, "[") or is(file, end, "{")) nesting += 1;
-                if (is(file, end, ")") or is(file, end, "]") or is(file, end, "}")) {
-                    if (nesting == 0) return true;
-                    nesting -= 1;
-                }
-                if (nesting == 0 and is(file, end, ",")) break;
-            }
-            if (end < last and !is(file, end, ",")) return true;
-            const argument = (try self.argumentType(file, cursor, end, api, depth + 1)) orelse "";
-            try arguments.append(self.allocator, argument);
-            all_known = all_known and argument.len > 0;
-            cursor = end + 1;
-        }
-        const count = arguments.items.len;
+        const count = arguments.len;
         if (!all_known) {
             // An unknown argument type can only be rejected when no overload
             // accepts the argument count at all.
@@ -3404,19 +3508,19 @@ pub const Store = struct {
             // constructor per convertible source type even when the type itself
             // declares no custom constructors.
             if (count > 1) return false;
-            if (std.mem.eql(u8, arguments.items[0], class.name)) return true;
-            return std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments.items[0], class.name);
+            if (std.mem.eql(u8, arguments[0], class.name)) return true;
+            return std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name);
         };
         if (count == 1) {
-            if (std.mem.eql(u8, arguments.items[0], class.name)) return true;
+            if (std.mem.eql(u8, arguments[0], class.name)) return true;
             // Godot 3's constructor list also contains one-argument implicit conversions.
-            if (std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments.items[0], class.name)) return true;
+            if (std.mem.startsWith(u8, api.version, "3.") and engine_api.convertible(api, arguments[0], class.name)) return true;
         }
         for (constructors) |constructor| {
             const required = requiredCount(constructor);
             if (count < required or count > constructor.parameters.len) continue;
             var matches = true;
-            for (constructor.parameters[0..count], arguments.items[0..count]) |parameter, argument| {
+            for (constructor.parameters[0..count], arguments) |parameter, argument| {
                 if (!engine_api.convertible(api, argument, parameter.type)) {
                     matches = false;
                     break;
@@ -3433,26 +3537,6 @@ pub const Store = struct {
             if (parameter.defaultValue == null) required = index + 1;
         }
         return required;
-    }
-
-    fn argumentType(self: *Store, file: *const File, start: usize, end: usize, api: engine_api.Api, depth: usize) !?[]const u8 {
-        if (depth >= self.resolutionDepth() or start >= end) return null;
-        var expression = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
-        defer expression.deinit();
-        const root = expression.nodes.items[expression.root].value;
-        if (root == .call) {
-            const callee = expression.nodes.items[root.call].value;
-            if (callee == .name) {
-                for (api.classes) |class| {
-                    if (!equalName(text(file, callee.name), class.name)) continue;
-                    if (engine_api.builtinType(api, class.name) != null) return class.name;
-                    break;
-                }
-            }
-        }
-        const value = (try self.expressionValue(file, &expression, expression.root, api, depth + 1)) orelse return null;
-        if (value.script != null or value.native == null) return null;
-        return value.native;
     }
 
     pub fn nativeContext(self: *Store, uri: []const u8, offset: usize, api: engine_api.Api) IndexError!NativeContext {
@@ -3670,8 +3754,7 @@ test "constructor checks stay unknown when the resolution budget is exhausted" {
     defer tree.deinit();
     const constructor = tree.nodes.items[tree.root];
     try std.testing.expect(constructor.value == .call);
-    const class = engine_api.findClass(catalog.value, "Vector2") orelse return error.TestExpectedEqual;
-    try std.testing.expect(!(try store.constructorAccepts(&file, &tree, tree.root, class, catalog.value, store.resolutionDepth())));
+    try std.testing.expect((try store.expressionValue(&file, &tree, tree.root, catalog.value, store.resolutionDepth() - 1)) == null);
 }
 
 test "generic array arguments satisfy array constructor parameters" {
@@ -8055,6 +8138,28 @@ test "nested constructor arguments retain builtin result types" {
     const probe = std.unicode.utf8ToUtf16LeStringLiteral("length");
     const offset = std.mem.indexOf(u16, source.items, probe).?;
     const context = try store.nativeContext("file:///constructors.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Vector2", context.owner.?);
+}
+
+test "constructor arguments with member suffixes resolve beyond native recursion depth" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const levels = 2048;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\t"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Vector2("));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("1"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(", 0).length()"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\n"));
+    try store.put(1, "file:///constructor-recursion.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("length");
+    const offset = std.mem.lastIndexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///constructor-recursion.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Vector2", context.owner.?);
 }
