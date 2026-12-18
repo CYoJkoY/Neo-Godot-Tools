@@ -1307,7 +1307,7 @@ const Walk = struct {
         const Task = union(enum) {
             eval: struct { start: usize, end: usize },
             apply: usize,
-            unary,
+            unary: enum { bit_not, plus, minus },
         };
         var tasks: std.ArrayList(Task) = .empty;
         defer tasks.deinit(self.allocator);
@@ -1333,36 +1333,43 @@ const Walk = struct {
                         stop -= 1;
                     }
                     if (start >= stop) return null;
-                    if (self.input.is(start, "~")) {
-                        if (start + 1 >= stop) return null;
-                        tasks.append(self.allocator, .unary) catch return null;
-                        tasks.append(self.allocator, .{ .eval = .{ .start = start + 1, .end = stop } }) catch return null;
-                        continue;
-                    }
-                    const addition = self.topLevel(start, stop, "+");
-                    const subtraction = self.topLevel(start, stop, "-");
+                    const has_unary_prefix = self.input.is(start, "~") or self.input.is(start, "+") or self.input.is(start, "-");
+                    const operator_start = if (has_unary_prefix) start + 1 else start;
+                    const addition = self.topLevel(operator_start, stop, "+");
+                    const subtraction = self.topLevel(operator_start, stop, "-");
                     const additive = if (addition != null and subtraction != null)
                         @max(addition.?, subtraction.?)
                     else
                         addition orelse subtraction;
-                    const bitwise_or = self.topLevel(start, stop, "|");
-                    const bitwise_xor = self.topLevel(start, stop, "^");
-                    const bitwise_and = self.topLevel(start, stop, "&");
-                    const left_shift = self.topLevel(start, stop, "<<");
-                    const right_shift = self.topLevel(start, stop, ">>");
-                    const multiplication = self.topLevel(start, stop, "*");
-                    const division = self.topLevel(start, stop, "/");
-                    const remainder = self.topLevel(start, stop, "%");
+                    const bitwise_or = self.topLevel(operator_start, stop, "|");
+                    const bitwise_xor = self.topLevel(operator_start, stop, "^");
+                    const bitwise_and = self.topLevel(operator_start, stop, "&");
+                    const left_shift = self.topLevel(operator_start, stop, "<<");
+                    const right_shift = self.topLevel(operator_start, stop, ">>");
+                    const multiplication = self.topLevel(operator_start, stop, "*");
+                    const division = self.topLevel(operator_start, stop, "/");
+                    const remainder = self.topLevel(operator_start, stop, "%");
                     const operator = bitwise_or orelse
                         bitwise_xor orelse
                         bitwise_and orelse
                         additive orelse
                         rightmostTwo(left_shift, right_shift) orelse
-                        rightmost(multiplication, division, remainder) orelse return null;
-                    if (operator == start or operator + 1 >= stop) return null;
-                    tasks.append(self.allocator, .{ .apply = operator }) catch return null;
-                    tasks.append(self.allocator, .{ .eval = .{ .start = operator + 1, .end = stop } }) catch return null;
-                    tasks.append(self.allocator, .{ .eval = .{ .start = start, .end = operator } }) catch return null;
+                        rightmost(multiplication, division, remainder);
+                    if (operator) |index| {
+                        if (index + 1 >= stop) return null;
+                        tasks.append(self.allocator, .{ .apply = index }) catch return null;
+                        tasks.append(self.allocator, .{ .eval = .{ .start = index + 1, .end = stop } }) catch return null;
+                        tasks.append(self.allocator, .{ .eval = .{ .start = start, .end = index } }) catch return null;
+                        continue;
+                    }
+                    if (self.input.is(start, "~") or self.input.is(start, "+") or self.input.is(start, "-")) {
+                        if (start + 1 >= stop) return null;
+                        const unary: Task = .{ .unary = if (self.input.is(start, "~")) .bit_not else if (self.input.is(start, "-")) .minus else .plus };
+                        tasks.append(self.allocator, unary) catch return null;
+                        tasks.append(self.allocator, .{ .eval = .{ .start = start + 1, .end = stop } }) catch return null;
+                        continue;
+                    }
+                    return null;
                 },
                 .apply => |operator| {
                     const right = values.pop() orelse return null;
@@ -1370,11 +1377,20 @@ const Walk = struct {
                     const value = self.binaryScalar(left, right, operator) orelse return null;
                     values.append(self.allocator, value) catch return null;
                 },
-                .unary => {
+                .unary => |operator| {
                     const value = values.pop() orelse return null;
                     switch (value) {
-                        .integer => |integer| values.append(self.allocator, .{ .integer = ~integer }) catch return null,
-                        else => return null,
+                        .integer => |integer| switch (operator) {
+                            .bit_not => values.append(self.allocator, .{ .integer = ~integer }) catch return null,
+                            .plus => values.append(self.allocator, .{ .integer = integer }) catch return null,
+                            .minus => values.append(self.allocator, .{ .integer = std.math.sub(i64, 0, integer) catch return null }) catch return null,
+                        },
+                        .float => |float| switch (operator) {
+                            .bit_not => return null,
+                            .plus => values.append(self.allocator, .{ .float = float }) catch return null,
+                            .minus => values.append(self.allocator, .{ .float = -float }) catch return null,
+                        },
+                        .boolean, .string => return null,
                     }
                 },
             }
@@ -3812,7 +3828,7 @@ test "condition truth folds long logical chains without native recursion" {
     }
 }
 
-test "condition truth folds literal membership in strings and arrays" {
+test "condition truth folds literal membership and signed scalar expressions" {
     @setEvalBranchQuota(10000);
     const allocator = std.testing.allocator;
     const Unused = struct {
@@ -3837,6 +3853,9 @@ test "condition truth folds literal membership in strings and arrays" {
             .{ "1 in {1: true, 2: false}", true },
             .{ "true in {false: 1}", false },
             .{ "1 in {unknown: true}", null },
+            .{ "-(1 + 2) == -3", true },
+            .{ "+(2 * 3) == 6", true },
+            .{ "-(1.5 + 0.5) == -2.0", true },
             .{ "\"anel\" in \"Panel\"", true },
             .{ "\"Missing\" in \"Panel\"", false },
             .{ "\"Panel\" in [unknown]", null },
