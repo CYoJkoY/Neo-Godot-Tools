@@ -1853,13 +1853,16 @@ inheritance walks behind member lookup and native base lookup are iterative with
 script that extends itself (directly or through a cycle) terminates at the budget instead of
 overflowing the stack. Direct local value aliases are followed iteratively with an active-binding
 set, so long initializer chains do not consume native stack; a regression test resolves 2,048 aliases.
-Function inference and non-alias member/value lookups still recurse through workspace resolution and
-consume the same shared budget. Built-in constructor checks also fail closed when that budget is
-exhausted, leaving the expression unresolved instead of treating an unchecked argument list as valid.
-Unannotated function return inference also tracks the active
-declarations by file and offset. Direct and cross-file call cycles stay unresolved immediately;
-explicit return annotations still take precedence, and independent calls can infer the same function
-again. Constant value resolution tracks active declarations as well, so direct and cross-file
+Calls from a return expression to another script function suspend the expression's operands and
+postfix suffixes while an allocator-backed function frame evaluates the callee. A regression test
+resolves 2,048 functions with alternating bare and `self` calls. Return annotations still take
+precedence; without one, every reachable return must resolve to the same value type. Function frames
+track active declarations by file and offset, so direct and cross-file call cycles stay unresolved
+while independent calls can infer the same function again. Non-alias member/value lookups and
+descents through constructor arguments or container elements can still recurse through workspace
+resolution and consume the same shared budget. Built-in constructor checks fail closed when that
+budget is exhausted, leaving the expression unresolved instead of assuming its arguments are valid.
+Constant value resolution tracks active declarations as well, so direct and cross-file
 initializer cycles stop at the repeated declaration instead of consuming the full workspace budget.
 Scene inheritance expansion uses its own allocator-backed frame stack and cycle detection, with a
 workspace-sized budget. Native base results are cached per script owner for the lifetime of an index

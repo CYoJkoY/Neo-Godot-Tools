@@ -819,38 +819,10 @@ pub const Store = struct {
         return null;
     }
 
-    fn inferredFunctionValue(self: *Store, file: *const File, declaration: parser.Declaration, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
-        if (depth >= self.resolutionDepth()) return null;
-        const body = declaration.body_range orelse return null;
-        var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
-        defer flow.deinit(self.allocator);
-        if (!flow.always_returns or flow.has_match_binding or flow.returns.items.len == 0) return null;
-        var inferred: ?Value = null;
-        for (flow.returns.items) |index| {
-            var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, index + 1) orelse return null;
-            defer tree.deinit();
-            const value = (try self.expressionValue(file, &tree, tree.root, api, depth + 1)) orelse return null;
-            if (inferred) |previous| {
-                if (!std.meta.eql(previous, value)) return null;
-            } else {
-                inferred = value;
-            }
-        }
-        return inferred;
-    }
-
-    fn scriptMemberValue(self: *Store, target: Key, called: bool, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn scriptMemberValue(self: *Store, target: Key, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         if (depth >= self.resolutionDepth()) return null;
         const file = self.fileFor(target.file) orelse return null;
         const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
-        if (called) {
-            if (declaration.kind != .function) return null;
-            if (returnTypeToken(self.allocator, file, declaration)) |return_type| return try self.annotationValue(file, return_type, api, depth + 1);
-            const active = try self.active_function_inferences.getOrPut(self.allocator, target);
-            if (active.found_existing) return null;
-            defer _ = self.active_function_inferences.remove(target);
-            return self.inferredFunctionValue(file, declaration, api, depth + 1) catch null;
-        }
         if (declaration.kind == .class) return self.valueForScript(target, api, depth + 1);
         if (declaration.kind != .variable and declaration.kind != .constant) return null;
         for (file.snapshot.tokens, 0..) |token, index| {
@@ -2337,7 +2309,7 @@ pub const Store = struct {
         }
         const name = text(current_file, current_index);
         const key = std.mem.sliceAsBytes(name);
-        if (scopeBaseMember(self, current_file, scope_owner, name)) |target| return try self.scriptMemberValue(target, false, api, depth + 1);
+        if (scopeBaseMember(self, current_file, scope_owner, name)) |target| return try self.scriptMemberValue(target, api, depth + 1);
         if (self.globalOwner(name)) |owner| return self.valueForScript(owner, api, depth + 1);
         if (self.classes.contains(key)) return null;
         const catalog = api orelse return null;
@@ -2579,7 +2551,8 @@ pub const Store = struct {
         return .{ .native = class.name };
     }
 
-    fn memberValue(self: *Store, base: Value, name: []const u16, called: bool, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
+    fn memberValue(self: *Store, base: Value, name: []const u16, call: ?*?FunctionCall, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
+        const called = call != null;
         if (!called and base.literal != null) {
             if (try self.literalMember(base, .{ .key = .{ .string = name }, .api = api, .depth = recursion + 1 })) |value| return value;
         }
@@ -2596,7 +2569,13 @@ pub const Store = struct {
             }
             return self.referenceValue(base.element.?, api, recursion + 1);
         }
-        if (base.script) |script| if (self.member(script, name, 0)) |target| return try self.scriptMemberValue(target, called, api, recursion + 1);
+        if (base.script) |script| if (self.member(script, name, 0)) |target| {
+            if (call) |pending| {
+                pending.* = .{ .target = target, .depth = recursion + 1 };
+                return null;
+            }
+            return self.scriptMemberValue(target, api, recursion + 1);
+        };
         const catalog = api orelse return null;
         var walk = engine_api.ancestors(catalog, base.native orelse return null);
         while (walk.next()) |class| {
@@ -2711,13 +2690,120 @@ pub const Store = struct {
         return self.expressionValue(file, &tree, index, access.api, access.depth + 1);
     }
 
+    const FunctionCall = struct { target: Key, depth: usize };
+
+    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall };
+
+    const ExpressionState = struct {
+        frames: std.ArrayList(ExpressionFrame) = .empty,
+        suffixes: std.ArrayList(usize) = .empty,
+        index: usize,
+        steps: usize,
+        floor: usize = 0,
+        value: ?Value = null,
+        have_value: bool = false,
+
+        fn deinit(state: *ExpressionState, allocator: Allocator) void {
+            state.frames.deinit(allocator);
+            state.suffixes.deinit(allocator);
+        }
+    };
+
+    const FunctionFrame = struct {
+        target: Key,
+        file: *const File,
+        flow: control_flow.Analysis,
+        tree: receiver_expression.Tree,
+        expression: ExpressionState,
+        depth: usize,
+        next_return: usize = 1,
+        inferred: ?Value = null,
+
+        fn deinit(frame: *FunctionFrame, store: *Store) void {
+            frame.expression.deinit(store.allocator);
+            frame.tree.deinit();
+            frame.flow.deinit(store.allocator);
+            _ = store.active_function_inferences.remove(frame.target);
+        }
+    };
+
+    fn beginFunction(self: *Store, call: FunctionCall, api: ?engine_api.Api, value: *?Value) Allocator.Error!?FunctionFrame {
+        value.* = null;
+        if (call.depth >= self.resolutionDepth()) return null;
+        const file = self.fileFor(call.target.file) orelse return null;
+        const declaration = findDeclaration(file.document.parsed.script.declarations, call.target.offset) orelse return null;
+        if (declaration.kind != .function) return null;
+        if (returnTypeToken(self.allocator, file, declaration)) |return_type| {
+            value.* = try self.annotationValue(file, return_type, api, call.depth + 1);
+            return null;
+        }
+        if (call.depth + 1 >= self.resolutionDepth() or self.active_function_inferences.contains(call.target)) return null;
+        const body = declaration.body_range orelse return null;
+        var flow = try control_flow.analyze(self.allocator, .{ .source = file.document.source, .tokens = file.snapshot.tokens, .body = body, .generation = if (self.godot3) .godot3 else .godot4 });
+        var keep_flow = false;
+        defer if (!keep_flow) flow.deinit(self.allocator);
+        if (!flow.always_returns or flow.has_match_binding or flow.returns.items.len == 0) return null;
+        var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, flow.returns.items[0] + 1) orelse return null;
+        errdefer tree.deinit();
+        try self.active_function_inferences.put(self.allocator, call.target, {});
+        keep_flow = true;
+        const depth = call.depth + 2;
+        return .{ .target = call.target, .file = file, .flow = flow, .tree = tree, .depth = depth, .expression = .{ .index = tree.root, .steps = depth } };
+    }
+
     fn expressionValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+        var root: ExpressionState = .{ .index = node_index, .steps = depth };
+        defer root.deinit(self.allocator);
+        var functions: std.ArrayList(FunctionFrame) = .empty;
+        defer {
+            for (functions.items) |*frame| frame.deinit(self);
+            functions.deinit(self.allocator);
+        }
+        while (true) {
+            const current = if (functions.items.len == 0) null else &functions.items[functions.items.len - 1];
+            const state = if (current) |frame| &frame.expression else &root;
+            const result = if (current) |frame| try self.advanceExpression(frame.file, &frame.tree, api, state) else try self.advanceExpression(file, tree, api, state);
+            switch (result) {
+                .call => |call| {
+                    if (try self.beginFunction(call, api, &state.value)) |frame| {
+                        var child = frame;
+                        errdefer child.deinit(self);
+                        try functions.append(self.allocator, child);
+                    }
+                },
+                .value => |value| {
+                    const frame = current orelse return value;
+                    var inferred: ?Value = null;
+                    if (value != null and (frame.inferred == null or std.meta.eql(frame.inferred, value))) {
+                        inferred = value;
+                        if (frame.next_return < frame.flow.returns.items.len) {
+                            const start = frame.flow.returns.items[frame.next_return] + 1;
+                            if (try receiver_expression.initializer(self.allocator, frame.file.document.source, frame.file.snapshot.tokens, start)) |next| {
+                                frame.tree.deinit();
+                                frame.tree = next;
+                                frame.expression.frames.clearRetainingCapacity();
+                                frame.expression.suffixes.clearRetainingCapacity();
+                                frame.expression = .{ .frames = frame.expression.frames, .suffixes = frame.expression.suffixes, .index = next.root, .steps = frame.depth };
+                                frame.inferred = inferred;
+                                frame.next_return += 1;
+                                continue;
+                            }
+                            inferred = null;
+                        }
+                    }
+                    var finished = functions.pop().?;
+                    finished.deinit(self);
+                    const parent = if (functions.items.len == 0) &root else &functions.items[functions.items.len - 1].expression;
+                    parent.value = inferred;
+                },
+            }
+        }
+    }
+
+    fn advanceExpression(self: *Store, file: *const File, tree: *const receiver_expression.Tree, api: ?engine_api.Api, state: *ExpressionState) Allocator.Error!ExpressionResult {
         const limit = self.resolutionDepth();
-        if (depth >= limit) return null;
-        var frames: std.ArrayList(ExpressionFrame) = .empty;
-        defer frames.deinit(self.allocator);
-        var suffixes: std.ArrayList(usize) = .empty;
-        defer suffixes.deinit(self.allocator);
+        const frames = &state.frames;
+        const suffixes = &state.suffixes;
         // Every unfinished operand is one frame on an allocator-backed stack,
         // so a long chain of atoms (aliases, initializers, returns) is bounded
         // by memory instead of the native call stack. `floor` is the suffix
@@ -2726,26 +2812,35 @@ pub const Store = struct {
         // suspended for enclosing expressions and applied once a frame result
         // returns to them. Pushing a frame suspends the suffixes collected so
         // far, so `(a + b).c` applies `.c` to the sum and not to `a`.
-        var index = node_index;
-        var steps = depth;
-        var floor: usize = 0;
+        var index = state.index;
+        var steps = state.steps;
+        var floor = state.floor;
         // `null` means the operand could not be established. Operators decide
         // whether that is fatal: equality still maps a `null` literal to `Nil`,
         // while arithmetic and member access propagate the unknown result.
-        var value: ?Value = null;
-        var have_value = false;
+        var value = state.value;
+        var have_value = state.have_value;
+        var call: ?FunctionCall = null;
+        defer {
+            state.index = index;
+            state.steps = steps;
+            state.floor = floor;
+            state.value = value;
+            state.have_value = have_value;
+        }
         while (true) {
             if (have_value) {
                 while (suffixes.items.len > floor) {
                     const suffix = suffixes.pop().?;
                     value = switch (tree.nodes.items[suffix].value) {
-                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), false, api, steps + 1) else null,
+                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, api, steps + 1) else null,
                         .subscript => |access| (try self.dynamicChildrenSubscript(file, tree, suffix, access.index, api)) orelse if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
-                        .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps) else null,
+                        .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps, &call) else null,
                         else => unreachable,
                     };
+                    if (call) |pending| return .{ .call = pending };
                 }
-                const frame = frames.pop() orelse return value;
+                const frame = frames.pop() orelse return .{ .value = value };
                 switch (frame) {
                     .binary => |pending| {
                         try frames.append(self.allocator, .{ .binary_right = .{ .operation = pending.operation, .left = value, .floor = pending.floor } });
@@ -2755,7 +2850,7 @@ pub const Store = struct {
                         have_value = false;
                     },
                     .binary_right => |pending| {
-                        const catalog = api orelse return null;
+                        const catalog = api orelse return .{ .value = null };
                         value = try self.binaryValue(file, tree, pending.operation, pending.left, value, catalog);
                         floor = pending.floor;
                     },
@@ -2781,7 +2876,7 @@ pub const Store = struct {
                 }
                 continue;
             }
-            if (steps >= limit) return null;
+            if (steps >= limit) return .{ .value = null };
             scan: while (true) {
                 switch (tree.nodes.items[index].value) {
                     .group => |operand| index = operand,
@@ -2795,8 +2890,9 @@ pub const Store = struct {
                     },
                     .call => |callee| {
                         if (tree.nodes.items[callee].value != .member) {
-                            value = try self.expressionAtomValue(file, tree, index, api, steps);
+                            value = try self.expressionAtomValue(file, tree, index, api, steps, &call);
                             have_value = true;
+                            if (call) |pending| return .{ .call = pending };
                             break :scan;
                         }
                         const access = tree.nodes.items[callee].value.member;
@@ -2847,7 +2943,7 @@ pub const Store = struct {
                         steps += 1;
                     },
                     else => {
-                        value = try self.expressionAtomValue(file, tree, index, api, steps);
+                        value = try self.expressionAtomValue(file, tree, index, api, steps, &call);
                         have_value = true;
                         break :scan;
                     },
@@ -3014,7 +3110,7 @@ pub const Store = struct {
         return catalogValue(element, catalog);
     }
 
-    fn calledMemberValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, base: Value, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn calledMemberValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, base: Value, api: ?engine_api.Api, depth: usize, call: *?FunctionCall) Allocator.Error!?Value {
         const access = tree.nodes.items[tree.nodes.items[node_index].value.call].value.member;
         // `self.get_child(0)` names the engine method explicitly; a script
         // member of the same name is resolved below instead.
@@ -3035,10 +3131,10 @@ pub const Store = struct {
             if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
             return if (base.element == null) base else null;
         }
-        return self.memberValue(base, text(file, access.name), true, api, depth + 1);
+        return self.memberValue(base, text(file, access.name), call, api, depth + 1);
     }
 
-    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall) Allocator.Error!?Value {
         switch (tree.nodes.items[node_index].value) {
             .name => |index| return self.valueReceiver(file, index, api, depth + 1),
             .literal => |index| return literalValue(file, index, api orelse return null),
@@ -3095,7 +3191,8 @@ pub const Store = struct {
                     const script = enclosingClass(file, file.snapshot.tokens[index].start);
                     if (self.member(script, text(file, index), 0)) |target| {
                         if (file.snapshot.declarations[index]) |binding| if (target.file != file.id or binding != target.offset) return null;
-                        return try self.scriptMemberValue(target, true, api, depth + 1);
+                        call.* = .{ .target = target, .depth = depth + 1 };
+                        return null;
                     }
                     if (file.snapshot.declarations[index] != null) return null;
                     if ((is(file, index, "preload") or is(file, index, "load")) and tree.nodes.items[node_index].end == index + 4) {
@@ -3125,7 +3222,7 @@ pub const Store = struct {
                             }
                         }
                     }
-                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), true, api, depth + 1);
+                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), call, api, depth + 1);
                 },
                 else => return null,
             },
@@ -3756,7 +3853,7 @@ test "function return inference stops at direct and cross-file call cycles" {
                 "func direct():\n    return direct()\n" ++
                 "func mutual():\n    return Second.new().mutual()\n" ++
                 "func annotated() -> Control:\n    return annotated()\n" ++
-                "func independent(flag):\n    if flag:\n        return leaf()\n    return leaf()\n" ++
+                "func independent(flag):\n    if flag:\n        return (self.leaf() if flag else leaf()).get_parent()\n    return Node.new()\n" ++
                 "func leaf():\n    return Control.new()\n",
         ));
         try store.put(2, root ++ "/second.gd", std.unicode.utf8ToUtf16LeStringLiteral(
@@ -3774,9 +3871,8 @@ test "function return inference stops at direct and cross-file call cycles" {
         inline for (.{ "factory.direct().show", "factory.mutual().show" }) |expression| {
             try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
         }
-        inline for (.{ "factory.annotated().show", "factory.independent(true).show" }) |expression| {
-            try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "Control", true);
-        }
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.annotated().show"), catalog.value, "Control", true);
+        try expectNativeContext(&store, uri, source, std.unicode.utf8ToUtf16LeStringLiteral("factory.independent(true).show"), catalog.value, "Node", true);
         try store.put(4, root ++ "/second.gd", std.unicode.utf8ToUtf16LeStringLiteral(
             "class_name Second\nfunc mutual():\n    return Control.new()\n",
         ));
@@ -7856,6 +7952,33 @@ test "long local value alias chains resolve without consuming the native stack" 
     const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
     const offset = std.mem.indexOf(u16, source.items, probe).?;
     const context = try store.nativeContext("file:///aliases.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "long inferred function return chains resolve without consuming the native stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const links = 2048;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func value0():\n\treturn Node.new()\n"));
+    for (1..links) |index| {
+        const prefix: []const u8 = if (index % 2 == 0) "self." else "";
+        const line = try std.fmt.allocPrint(allocator, "func value{d}():\n\treturn {s}value{d}()\n", .{ index, prefix, index - 1 });
+        defer allocator.free(line);
+        const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+        defer allocator.free(units);
+        try source.appendSlice(allocator, units);
+    }
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvalue2047().probe\n"));
+    try store.put(1, "file:///returns.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
+    const offset = std.mem.indexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///returns.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
 }
