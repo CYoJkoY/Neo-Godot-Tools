@@ -1514,10 +1514,10 @@ Block `for name in <iterable>:` and `while <condition>:` headers open a loop fra
 once, and the loop is settled only when that pass left the tracked graph unchanged: a node created,
 attached or renamed in the body could be reached again on a later pass, so a loop that changes the
 graph is treated like an undecided branch and a later statement falls back to `Node`. A provably
-false `while` condition skips the body as dead. The exact `for name in range(1):` form is also
-recognized as one guaranteed iteration, so a single explicit attachment in its body remains
-available to later path queries. Literal integer `range(0)` and negative end values skip the body as
-dead; other ranges and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves
+false `while` condition skips the body as dead. Literal integer `range(stop)`, `range(start, stop)`
+and `range(start, stop, step)` forms are classified when their arguments are integer literals. Empty
+ranges skip the body, and ranges with exactly one iteration preserve a single explicit attachment;
+ranges that may repeat and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves
 attachments made above it, since they exist whenever the query line is reached. Loops in a factory or
 attachment helper follow the same rule, so a helper whose loop attaches nodes stays unproven.
 The constructor may also be a statically named scene: `preload("res://child.tscn").instantiate()` in
