@@ -6649,7 +6649,18 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             .{ "for item in [\"re\\tady\"]:\n\t\tif item == \"re\\tady\":\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
             .{ "for item in [true]:\n\t\tif item:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
             .{ "for item in []:\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            // A repeating array whose elements all fold to the same scalar
+            // decides the condition identically on every pass, so the else
+            // branch is unreachable and the loop settles: a later attachment
+            // stays provable. Without the binding the else branch could run
+            // on a later pass and the loop would stay uncertain.
+            .{ "for item in [4, 4]:\n\t\tif item == 4:\n\t\t\tpass\n\t\telse:\n\t\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            // An attachment in the taken branch still repeats on later
+            // passes, so the loop stays uncertain.
             .{ "for item in [4, 4]:\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
+            // Differing elements leave the condition undecided, so the else
+            // branch may run on a later pass and the loop stays unstable.
+            .{ "for item in [4, 5]:\n\t\tif item == 4:\n\t\t\tpass\n\t\telse:\n\t\t\tadd_child(child)\n", "Node" },
             // Reassigning the loop variable drops its sole-iteration value, so
             // the comparison below is no longer decidable.
             .{ "for item in range(4, 5):\n\t\titem = 7\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Node" },
