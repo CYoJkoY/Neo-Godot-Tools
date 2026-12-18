@@ -1524,7 +1524,10 @@ graph is treated like an undecided branch and a later statement falls back to `N
 false `while` condition skips the body as dead. Integer `range(stop)`, `range(start, stop)`
 and `range(start, stop, step)` forms are classified when their arguments are integer literals or
 unreassigned integer bindings with a provable scalar value, including factory/helper parameters. Empty
-ranges skip the body, and ranges with exactly one iteration preserve a single explicit attachment;
+ranges skip the body, and ranges with exactly one iteration bind the loop variable to its sole
+integer value while walking the body, so comparisons against that value can settle conditional
+attachments. The binding is removed when the loop suite closes. Single-iteration ranges also
+preserve a single explicit attachment;
 ranges that may repeat and runtime iterables retain the conservative loop rule. A query inside the loop body still resolves
 attachments made above it, since they exist whenever the query line is reached. Loops in a factory or
 attachment helper follow the same rule, so a helper whose loop attaches nodes stays unproven.

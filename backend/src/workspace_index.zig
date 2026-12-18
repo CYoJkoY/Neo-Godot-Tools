@@ -6638,6 +6638,8 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             .{ "for item in range(1):\n\t\tadd_child(child)\n", "Label" },
             .{ "for item in range(4, 5):\n\t\tadd_child(child)\n", "Label" },
             .{ "for item in range(5, 4, -1):\n\t\tadd_child(child)\n", "Label" },
+            .{ "for item in range(4, 5):\n\t\tif item == 4:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
+            .{ "for item in range(5, 4, -1):\n\t\tif item == 5:\n\t\t\tadd_child(child)\n\t\telse:\n\t\t\tpass\n", "Label" },
             // Unreassigned integer bindings carry the same range proof as
             // literals, including when the value is negated.
             .{ "const COUNT = 1\n\tfor item in range(COUNT):\n\t\tadd_child(child)\n", "Label" },
