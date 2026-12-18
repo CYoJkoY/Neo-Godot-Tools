@@ -3396,6 +3396,17 @@ pub const Store = struct {
         if (depth >= self.resolutionDepth() or start >= end) return null;
         var expression = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = start, .end = end }) orelse return null;
         defer expression.deinit();
+        const root = expression.nodes.items[expression.root].value;
+        if (root == .call) {
+            const callee = expression.nodes.items[root.call].value;
+            if (callee == .name) {
+                for (api.classes) |class| {
+                    if (!equalName(text(file, callee.name), class.name)) continue;
+                    if (engine_api.builtinType(api, class.name) != null) return class.name;
+                    break;
+                }
+            }
+        }
         const value = (try self.expressionValue(file, &expression, expression.root, api, depth + 1)) orelse return null;
         if (value.script != null or value.native == null) return null;
         return value.native;
@@ -7981,6 +7992,28 @@ test "long inferred function return chains resolve without consuming the native 
     const context = try store.nativeContext("file:///returns.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "nested constructor arguments retain builtin result types" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const levels = 32;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\t"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Vector2("));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Vector2()"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(")"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".length()\n"));
+    try store.put(1, "file:///constructors.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("length");
+    const offset = std.mem.indexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///constructors.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Vector2", context.owner.?);
 }
 
 test "native base resolution caches ancestor walks until the workspace changes" {

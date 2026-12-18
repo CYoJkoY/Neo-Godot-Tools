@@ -1860,8 +1860,12 @@ precedence; without one, every reachable return must resolve to the same value t
 track active declarations by file and offset, so direct and cross-file call cycles stay unresolved
 while independent calls can infer the same function again. Non-alias member/value lookups and
 descents through constructor arguments or container elements can still recurse through workspace
-resolution and consume the same shared budget. Built-in constructor checks fail closed when that
-budget is exhausted, leaving the expression unresolved instead of assuming its arguments are valid.
+resolution and consume the same shared budget. Nested built-in constructor arguments contribute their
+declared result type directly instead of recursively revalidating the entire nested expression tree;
+the outer constructor still applies its overload checks, while unsupported argument expressions remain
+unknown. Other built-in constructor checks fail closed when the shared budget is exhausted, leaving the
+expression unresolved instead of assuming its arguments are valid. A regression test verifies that a
+32-level nested `Vector2` constructor chain retains its result type for a following member lookup.
 Constant value resolution tracks active declarations as well, so direct and cross-file
 initializer cycles stop at the repeated declaration instead of consuming the full workspace budget.
 Scene inheritance expansion uses its own allocator-backed frame stack and cycle detection, with a
