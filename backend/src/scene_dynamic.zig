@@ -2362,16 +2362,14 @@ const Walk = struct {
             if (end == begin + 2) return false;
             if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
         } else return false;
-        const iteration_count = self.rangeIterationCount(begin, end);
-        if (iteration_count) |count| if (count <= 0) {
-            dead = true;
-        };
+        const range_iterations = self.rangeIterations(begin, end);
+        if (range_iterations == .zero) dead = true;
         const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
         try frames.append(self.allocator, .{
             .header_indent = input.tokens[begin].indent,
             .conditional = true,
             .loop = true,
-            .single_pass = iteration_count != null and iteration_count.? == 1,
+            .single_pass = range_iterations == .one,
             .trusted = true,
             .dead = dead,
             .snapshot = snapshot,
@@ -2379,16 +2377,45 @@ const Walk = struct {
         return true;
     }
 
-    fn rangeIterationCount(self: *const Walk, begin: usize, end: usize) ?i64 {
+    const RangeIterations = enum { unknown, zero, one, many };
+
+    fn rangeIterations(self: *const Walk, begin: usize, end: usize) RangeIterations {
         const input = self.input;
-        if (!input.is(begin, "for") or (end != begin + 8 and end != begin + 9) or
-            !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or
-            !input.is(end - 2, ")") or !input.is(end - 1, ":")) return null;
-        const value = self.numberOperand(begin + 5, end - 2) orelse return null;
-        return switch (value) {
-            .integer => |count| count,
-            .float => null,
+        if (!input.is(begin, "for") or !input.is(begin + 2, "in") or
+            !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or !input.is(end - 1, ":")) return .unknown;
+        const close = self.matching(begin + 4, end) orelse return .unknown;
+        if (close != end - 2) return .unknown;
+        const arguments = Segments{ .input = input, .begin = begin + 5, .end = close };
+        const count = arguments.count() orelse return .unknown;
+        if (count == 0 or count > 3) return .unknown;
+        const first = arguments.get(0) orelse return .unknown;
+        const first_value = self.numberOperand(first.start, first.end) orelse return .unknown;
+        const start: i64 = switch (first_value) {
+            .integer => |value| if (count == 1) 0 else value,
+            .float => return .unknown,
         };
+        const stop: i64 = if (count == 1) switch (first_value) {
+            .integer => |value| value,
+            .float => unreachable,
+        } else blk: {
+            const second = arguments.get(1) orelse return .unknown;
+            break :blk switch (self.numberOperand(second.start, second.end) orelse return .unknown) {
+                .integer => |value| value,
+                .float => return .unknown,
+            };
+        };
+        const step: i64 = if (count < 3) 1 else blk: {
+            const third = arguments.get(2) orelse return .unknown;
+            break :blk switch (self.numberOperand(third.start, third.end) orelse return .unknown) {
+                .integer => |value| value,
+                .float => return .unknown,
+            };
+        };
+        if (step == 0) return .unknown;
+        if ((step > 0 and start >= stop) or (step < 0 and start <= stop)) return .zero;
+        const next = std.math.add(i64, start, step) catch return .many;
+        if ((step > 0 and next >= stop) or (step < 0 and next <= stop)) return .one;
+        return .many;
     }
 
     /// Classifies a line of a `match` suite. Every line at the pattern indent

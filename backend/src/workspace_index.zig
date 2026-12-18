@@ -6533,14 +6533,20 @@ test "loop suites follow a stable first pass but never trust an unstable one" {
             // `range(1)` proves exactly one iteration, so its attachment is
             // neither optional nor repeatable.
             .{ "for item in range(1):\n\t\tadd_child(child)\n", "Label" },
+            .{ "for item in range(4, 5):\n\t\tadd_child(child)\n", "Label" },
+            .{ "for item in range(5, 4, -1):\n\t\tadd_child(child)\n", "Label" },
             // A longer range can repeat the attachment and stays uncertain.
             .{ "for item in range(2):\n\t\tadd_child(child)\n", "Node" },
+            .{ "for item in range(1, 4):\n\t\tadd_child(child)\n", "Node" },
+            .{ "for item in range(4, 1, -1):\n\t\tadd_child(child)\n", "Node" },
             // A provably false while body is dead and cannot run at all, so
             // the loop is settled and a later attachment stays provable.
             .{ "while false:\n\t\tpass\n\tadd_child(child)\n", "Label" },
             // Empty literal ranges skip their bodies entirely.
             .{ "for item in range(0):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
             .{ "for item in range(-1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            .{ "for item in range(4, 1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
+            .{ "for item in range(1, 4, -1):\n\t\tadd_child(child)\n\tadd_child(child)\n", "Label" },
         }) |case| {
             const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Control\nfunc run(items, flag):\n" ++
                 "\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Maybe\"\n\t" ++ case[0] ++
