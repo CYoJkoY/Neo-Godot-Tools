@@ -2362,13 +2362,16 @@ const Walk = struct {
             if (end == begin + 2) return false;
             if (self.conditionTruth(begin + 1, end - 1)) |truth| dead = !truth;
         } else return false;
-        const single_pass = self.singlePassRange(begin, end);
+        const iteration_count = self.rangeIterationCount(begin, end);
+        if (iteration_count) |count| if (count <= 0) {
+            dead = true;
+        };
         const snapshot = try snapshots.dupe(Node, self.result.nodes.items);
         try frames.append(self.allocator, .{
             .header_indent = input.tokens[begin].indent,
             .conditional = true,
             .loop = true,
-            .single_pass = single_pass,
+            .single_pass = iteration_count != null and iteration_count.? == 1,
             .trusted = true,
             .dead = dead,
             .snapshot = snapshot,
@@ -2376,15 +2379,15 @@ const Walk = struct {
         return true;
     }
 
-    fn singlePassRange(self: *const Walk, begin: usize, end: usize) bool {
+    fn rangeIterationCount(self: *const Walk, begin: usize, end: usize) ?i64 {
         const input = self.input;
-        if (!input.is(begin, "for") or end != begin + 8 or
+        if (!input.is(begin, "for") or (end != begin + 8 and end != begin + 9) or
             !input.is(begin + 3, "range") or !input.is(begin + 4, "(") or
-            !input.is(begin + 6, ")") or !input.is(end - 1, ":")) return false;
-        const value = self.numberOperand(begin + 5, begin + 6) orelse return false;
+            !input.is(end - 2, ")") or !input.is(end - 1, ":")) return null;
+        const value = self.numberOperand(begin + 5, end - 2) orelse return null;
         return switch (value) {
-            .integer => |count| count == 1,
-            .float => false,
+            .integer => |count| count,
+            .float => null,
         };
     }
 
