@@ -1861,8 +1861,8 @@ track active declarations by file and offset, so direct and cross-file call cycl
 while independent calls can infer the same function again. When a postfix chain selects elements
 from literals in its current expression tree, selection reuses that tree and suspends the remaining
 suffixes on the same evaluation stack. A regression test covers 512 alternating dictionary member
-and array subscript accesses. Non-alias member/value lookups and literals resolved from a separate
-expression tree can still recurse through workspace resolution. Built-in constructor checks suspend
+and array subscript accesses. Non-alias member/value lookups can still recurse through workspace
+resolution. Literal member lookups across expression trees and built-in constructor checks suspend
 the current expression and evaluate each argument on the same allocator-backed evaluation stack as
 script returns, under the shared resolution budget. Nested bare built-in constructor calls contribute their
 declared result type directly instead of recursively revalidating the entire nested expression tree;
@@ -1870,7 +1870,8 @@ the outer constructor still applies its overload checks, while unsupported argum
 unknown. Other built-in constructor checks fail closed when the shared budget is exhausted, leaving the
 expression unresolved instead of assuming its arguments are valid. A regression test verifies that a
 32-level nested `Vector2` constructor chain retains its result type for a following member lookup.
-Another regression exercises 2,048 nested `Vector2` arguments with intervening `.length()` calls.
+Another regression exercises 2,048 nested `Vector2` arguments with intervening `.length()` calls and
+512 dictionary-member lookups that each resolve through a separate literal expression tree.
 Constant value resolution tracks active declarations as well, so direct and cross-file
 initializer cycles stop at the repeated declaration instead of consuming the full workspace budget.
 Scene inheritance expansion uses its own allocator-backed frame stack and cycle detection, with a
