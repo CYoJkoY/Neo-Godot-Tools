@@ -1858,9 +1858,12 @@ postfix suffixes while an allocator-backed function frame evaluates the callee. 
 resolves 2,048 functions with alternating bare and `self` calls. Return annotations still take
 precedence; without one, every reachable return must resolve to the same value type. Function frames
 track active declarations by file and offset, so direct and cross-file call cycles stay unresolved
-while independent calls can infer the same function again. Non-alias member/value lookups and
-descents through constructor arguments or container elements can still recurse through workspace
-resolution and consume the same shared budget. Nested built-in constructor arguments contribute their
+while independent calls can infer the same function again. When a postfix chain selects elements
+from literals in its current expression tree, selection reuses that tree and suspends the remaining
+suffixes on the same evaluation stack. A regression test covers 512 alternating dictionary member
+and array subscript accesses. Non-alias member/value lookups, constructor arguments and literals
+resolved from a separate expression tree can still recurse through workspace resolution and consume
+the same shared budget. Nested built-in constructor arguments contribute their
 declared result type directly instead of recursively revalidating the entire nested expression tree;
 the outer constructor still applies its overload checks, while unsupported argument expressions remain
 unknown. Other built-in constructor checks fail closed when the shared budget is exhausted, leaving the

@@ -2828,13 +2828,46 @@ pub const Store = struct {
             state.value = value;
             state.have_value = have_value;
         }
-        while (true) {
+        evaluation: while (true) {
             if (have_value) {
                 while (suffixes.items.len > floor) {
                     const suffix = suffixes.pop().?;
-                    value = switch (tree.nodes.items[suffix].value) {
+                    const operation = tree.nodes.items[suffix].value;
+                    if (operation == .subscript) {
+                        if (try self.dynamicChildrenSubscript(file, tree, suffix, operation.subscript.index, api)) |child| {
+                            value = child;
+                            continue;
+                        }
+                    }
+                    const origin = tree.nodes.items[index];
+                    if (value) |base| if (base.literal) |literal| {
+                        if (origin.value == .container and literal.file == file.id and literal.bounds.start == origin.start and literal.bounds.end == origin.end and (operation == .member or operation == .subscript)) {
+                            const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else false, .allocator = self.allocator };
+                            const key: ?container_literal.Key = switch (operation) {
+                                .member => |access| .{ .string = text(file, access.name) },
+                                .subscript => |access| contents.key(access.index),
+                                else => unreachable,
+                            };
+                            if (key) |target| {
+                                if (steps + 2 < limit) if (try contents.select(index, target)) |selected| {
+                                    const fallback: ?LiteralFallback = if (operation == .member) .{ .native = base.native, .name = operation.member.name } else null;
+                                    try frames.append(self.allocator, .{ .literal = .{ .floor = floor, .steps = steps, .fallback = fallback } });
+                                    floor = suffixes.items.len;
+                                    index = selected;
+                                    steps += 2;
+                                    have_value = false;
+                                    continue :evaluation;
+                                };
+                            }
+                            var without_literal = base;
+                            without_literal.literal = null;
+                            value = if (operation == .member) try self.memberValue(without_literal, text(file, operation.member.name), null, api, steps + 1) else null;
+                            continue;
+                        }
+                    };
+                    value = switch (operation) {
                         .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, api, steps + 1) else null,
-                        .subscript => |access| (try self.dynamicChildrenSubscript(file, tree, suffix, access.index, api)) orelse if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
+                        .subscript => |access| if (value) |base| try self.subscriptValue(file, tree, access.index, base, api, steps) else null,
                         .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps, &call) else null,
                         else => unreachable,
                     };
@@ -2842,6 +2875,13 @@ pub const Store = struct {
                 }
                 const frame = frames.pop() orelse return .{ .value = value };
                 switch (frame) {
+                    .literal => |pending| {
+                        floor = pending.floor;
+                        steps = pending.steps;
+                        if (value == null) if (pending.fallback) |fallback| {
+                            value = try self.memberValue(.{ .native = fallback.native }, text(file, fallback.name), null, api, steps + 1);
+                        };
+                    },
                     .binary => |pending| {
                         try frames.append(self.allocator, .{ .binary_right = .{ .operation = pending.operation, .left = value, .floor = pending.floor } });
                         floor = suffixes.items.len;
@@ -2952,12 +2992,15 @@ pub const Store = struct {
         }
     }
 
+    const LiteralFallback = struct { native: ?[]const u8, name: usize };
+
     /// Operand of an expression whose result is still pending. Frames keep the
     /// operators in evaluation order while their operands are resolved on the
     /// same loop, so nested operands no longer consume the native stack.
     /// `floor` is the suffix baseline to restore once the frame's result is
     /// complete; suffixes above it belong to the pending operand.
     const ExpressionFrame = union(enum) {
+        literal: struct { floor: usize, steps: usize, fallback: ?LiteralFallback },
         unary: struct { operation: receiver_expression.Unary, floor: usize },
         await: struct { operation: receiver_expression.Await, floor: usize },
         binary: struct { operation: receiver_expression.Binary, floor: usize },
@@ -8014,6 +8057,29 @@ test "nested constructor arguments retain builtin result types" {
     const context = try store.nativeContext("file:///constructors.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Vector2", context.owner.?);
+}
+
+test "nested literal subscripts and members reuse the expression tree" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const levels = 512;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\t"));
+    for (0..levels / 2) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("{\"entry\": ["));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Node.new()"));
+    for (0..levels / 2) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("]}"));
+    for (0..levels / 2) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".entry[0]"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".probe\n"));
+    try store.put(1, "file:///nested-literals.gd", source.items);
+    const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
+    const offset = std.mem.indexOf(u16, source.items, probe).?;
+    const context = try store.nativeContext("file:///nested-literals.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Node", context.owner.?);
 }
 
 test "native base resolution caches ancestor walks until the workspace changes" {
