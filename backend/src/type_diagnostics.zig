@@ -35,10 +35,107 @@ const Context = struct {
         return value[start..end];
     }
 
+    const GenericType = struct {
+        base: []const u16,
+        first: []const u16,
+        second: ?[]const u16 = null,
+    };
+
+    const CheckTask = struct { expected: []const u16, expression: []const u16 };
+
+    fn genericType(expected: []const u16) ?GenericType {
+        const value = trim(expected);
+        const open = for (value, 0..) |unit, index| {
+            if (unit == '[') break index;
+        } else return null;
+        const base = trim(value[0..open]);
+        if (!asciiEquals(base, "Array") and !asciiEquals(base, "Dictionary")) return null;
+        var nesting: usize = 0;
+        var start = open + 1;
+        var first: ?[]const u16 = null;
+        var index = start;
+        while (index < value.len) : (index += 1) {
+            const unit = value[index];
+            if (unit == '[' or unit == '<') {
+                nesting += 1;
+            } else if (unit == ']' or unit == '>') {
+                if (nesting != 0) {
+                    nesting -= 1;
+                    continue;
+                }
+                const argument = trim(value[start..index]);
+                if (argument.len == 0) return null;
+                if (first) |first_argument| {
+                    if (!asciiEquals(base, "Dictionary")) return null;
+                    return .{ .base = base, .first = first_argument, .second = argument };
+                }
+                if (asciiEquals(base, "Dictionary")) return null;
+                return .{ .base = base, .first = argument };
+            } else if (unit == ',' and nesting == 0) {
+                if (first != null) return null;
+                first = trim(value[start..index]);
+                if (first.?.len == 0) return null;
+                start = index + 1;
+            }
+        }
+        return null;
+    }
+
     fn typeName(expected: []const u16) []const u16 {
+        if (genericType(expected)) |generic| return generic.base;
         const value = trim(expected);
         for (value, 0..) |unit, index| if (unit == '[' or unit == '<') return value[0..index];
         return value;
+    }
+
+    fn literalContainer(expression: []const u16, open: u16, close: u16) ?[]const u16 {
+        const value = trim(expression);
+        if (value.len < 2 or value[0] != open or value[value.len - 1] != close) return null;
+        return value[1 .. value.len - 1];
+    }
+
+    fn nextSegment(value: []const u16, cursor: *usize, delimiter: u16) ?[]const u16 {
+        if (cursor.* >= value.len) return null;
+        const start = cursor.*;
+        var nesting: usize = 0;
+        var quote: u16 = 0;
+        var escaped = false;
+        var index = start;
+        while (index < value.len) : (index += 1) {
+            const unit = value[index];
+            if (quote != 0) {
+                if (escaped) {
+                    escaped = false;
+                } else if (unit == '\\') {
+                    escaped = true;
+                } else if (unit == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (unit == '"' or unit == '\'') {
+                quote = unit;
+            } else if (unit == '[' or unit == '(' or unit == '{') {
+                nesting += 1;
+            } else if (unit == ']' or unit == ')' or unit == '}') {
+                if (nesting == 0) return null;
+                nesting -= 1;
+            } else if (unit == delimiter and nesting == 0) {
+                cursor.* = index + 1;
+                return trim(value[start..index]);
+            }
+        }
+        if (quote != 0 or nesting != 0) return null;
+        cursor.* = value.len;
+        return trim(value[start..]);
+    }
+
+    fn splitDictionaryEntry(entry: []const u16) ?struct { key: []const u16, value: []const u16 } {
+        var cursor: usize = 0;
+        const key = nextSegment(entry, &cursor, ':') orelse return null;
+        const value = trim(entry[cursor..]);
+        if (key.len == 0 or value.len == 0) return null;
+        return .{ .key = key, .value = value };
     }
 
     fn isInteger(value: []const u16) bool {
@@ -125,14 +222,44 @@ const Context = struct {
     fn checkValue(self: *Context, annotation: ?[]const u16, initializer: ?[]const u16, range: parser.Range) Allocator.Error!void {
         const expected = annotation orelse return;
         const value = initializer orelse return;
-        var actual_name: [128]u8 = undefined;
-        const actual = self.actualType(value, &actual_name) orelse return;
-        if (self.compatible(expected, actual)) return;
-        try self.diagnostics.append(self.allocator, .{
+        var pending: std.ArrayList(CheckTask) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, .{ .expected = expected, .expression = value });
+        while (pending.pop()) |task| {
+            if (genericType(task.expected)) |generic| {
+                const expected_array = asciiEquals(generic.base, "Array");
+                if (expected_array) {
+                    if (literalContainer(task.expression, '[', ']')) |items| {
+                        var cursor: usize = 0;
+                        while (cursor < items.len) {
+                            const item = nextSegment(items, &cursor, ',') orelse break;
+                            if (item.len != 0) try pending.append(self.allocator, .{ .expected = generic.first, .expression = item });
+                        }
+                        continue;
+                    }
+                } else if (generic.second) |value_type| {
+                    if (literalContainer(task.expression, '{', '}')) |items| {
+                        var cursor: usize = 0;
+                        while (cursor < items.len) {
+                            const item = nextSegment(items, &cursor, ',') orelse break;
+                            if (item.len == 0) continue;
+                            const entry = splitDictionaryEntry(item) orelse continue;
+                            try pending.append(self.allocator, .{ .expected = generic.first, .expression = entry.key });
+                            try pending.append(self.allocator, .{ .expected = value_type, .expression = entry.value });
+                        }
+                        continue;
+                    }
+                }
+            }
+            var actual_name: [128]u8 = undefined;
+            const actual = self.actualType(task.expression, &actual_name) orelse continue;
+            if (self.compatible(task.expected, actual)) continue;
+            try self.diagnostics.append(self.allocator, .{
             .code = "godot/type-incompatible-assignment",
             .message = "The assigned value does not match the declared engine type.",
             .range = range,
-        });
+            });
+        }
     }
 
     fn declarations(self: *Context, root: []const parser.Declaration) Allocator.Error!void {
@@ -191,4 +318,25 @@ test "checks function parameter defaults against their annotations" {
     defer std.testing.allocator.free(diagnostics);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
     try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
+}
+
+test "checks literal elements in typed arrays and dictionaries" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "var nodes: Array[Node] = [Node2D.new(), \"wrong\", Node.new()]\n" ++
+            "var nested: Array[Array[Node]] = [[Node2D.new()], [3]]\n" ++
+            "var mapping: Dictionary[String, Node] = {\"ok\": Node2D.new(), 4: Node.new()}\n" ++
+            "var unknown: Array[int] = [make_value(), 1.5]\n" ++
+            "var dynamic: Array[Node] = make_nodes()\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 4), diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics[1].range.start.line);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics[2].range.start.line);
+    try std.testing.expectEqual(@as(usize, 3), diagnostics[3].range.start.line);
 }
