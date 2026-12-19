@@ -11,6 +11,7 @@ const lexer = @import("lexer.zig");
 const formatter = @import("formatter.zig");
 const generation_diagnostics = @import("generation_diagnostics.zig");
 const return_diagnostics = @import("return_diagnostics.zig");
+const type_diagnostics = @import("type_diagnostics.zig");
 const completion_items = @import("completion_items.zig");
 const language_completions = @import("language_completions.zig");
 const annotation_arguments = @import("annotation_arguments.zig");
@@ -1438,6 +1439,9 @@ pub fn diagnostics(allocator: Allocator, arena: Allocator, publication: Diagnost
         for (generation_errors) |diagnostic| try writeDiagnostic(&json, .{ .range = diagnostic.range, .message = diagnostic.message, .code = diagnostic.code });
         const return_errors = try return_diagnostics.analyze(arena, .{ .source = active.source, .script = active.parsed.script, .generation = publication.generation });
         for (return_errors) |diagnostic| try writeDiagnostic(&json, .{ .range = diagnostic.range, .message = diagnostic.message, .code = diagnostic.code });
+        const catalog = try engine_api.load(arena, publication.generation == .godot3);
+        const type_errors = try type_diagnostics.analyze(arena, .{ .source = active.source, .script = active.parsed.script, .api = catalog.value });
+        for (type_errors) |diagnostic| try writeDiagnostic(&json, .{ .range = diagnostic.range, .message = diagnostic.message, .code = diagnostic.code });
     }
     try json.endArray();
     try json.endObject();
