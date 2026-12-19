@@ -2129,6 +2129,9 @@ selected engine catalog for inheritance and accepts integer to floating point pr
 for object classes. Literal `Array[T]` and `Dictionary[K, V]` initializers are checked element by
 element (and key by key), including nested containers, with an explicit work stack so nesting is
 bounded by the source rather than a fixed depth; entries whose type cannot be proven are skipped.
+Float literals are recognized in every form the tokenizer accepts: a decimal point on either side
+of the digits (`.5`, `1.`) and a signed exponent (`1e3`, `-2.5E+4`), so a float assigned to an `int`
+is reported instead of staying silent. A plain integer without a point or exponent is still `int`.
 Global engine functions of the embedded catalog resolve to their declared return type
 (`len("text")` is `int`, `char(65)` is `String`), except `Variant` and `void` results and names the
 script itself declares, which would shadow the global function. The same applies to parameter
