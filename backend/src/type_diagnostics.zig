@@ -150,17 +150,30 @@ const Context = struct {
         if (value.len == 0) return false;
         const start: usize = if (value[0] == '-' or value[0] == '+') 1 else 0;
         if (start == value.len) return false;
-        var dot = false;
-        var digit = false;
-        for (value[start..]) |unit| {
-            if (unit == '.') {
-                if (dot) return false;
-                dot = true;
-            } else if (unit >= '0' and unit <= '9') {
-                digit = true;
-            } else return false;
+        var index = start;
+        var mantissa_digits: usize = 0;
+        while (index < value.len and value[index] >= '0' and value[index] <= '9') : (index += 1) {
+            mantissa_digits += 1;
         }
-        return dot and digit;
+        var has_decimal = false;
+        if (index < value.len and value[index] == '.') {
+            has_decimal = true;
+            index += 1;
+            while (index < value.len and value[index] >= '0' and value[index] <= '9') : (index += 1) {
+                mantissa_digits += 1;
+            }
+        }
+        if (mantissa_digits == 0) return false;
+        var has_exponent = false;
+        if (index < value.len and (value[index] == 'e' or value[index] == 'E')) {
+            has_exponent = true;
+            index += 1;
+            if (index < value.len and (value[index] == '+' or value[index] == '-')) index += 1;
+            const exponent_start = index;
+            while (index < value.len and value[index] >= '0' and value[index] <= '9') : (index += 1) {}
+            if (index == exponent_start) return false;
+        }
+        return index == value.len and (has_decimal or has_exponent);
     }
 
     /// True when the script (or one of its inner classes) declares `name`
@@ -350,6 +363,23 @@ test "checks known global engine function return types" {
     defer std.testing.allocator.free(diagnostics);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
     try std.testing.expectEqual(@as(usize, 2), diagnostics[0].range.start.line);
+}
+
+test "recognizes exponent and edge-decimal float literals" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "var invalid: int = 1e3\n" ++
+            "var fraction: float = .5\n" ++
+            "var trailing: float = 1.\n" ++
+            "var signed: float = -2.5E+4\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
 }
 
 test "leaves a script function that shadows a global engine function unresolved" {
