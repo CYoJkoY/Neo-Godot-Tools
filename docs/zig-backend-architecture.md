@@ -1263,7 +1263,9 @@ symbol/reference/definition/rename use the native workspace
 index when it resolves a binding. It links global `class_name` declarations, named or path-based
 inheritance, typed script receivers, literal `preload`/`load` script aliases and variables initialized
 with an indexed script's `.new()`. Scripts without `class_name` can supply inherited members.
-Definitions on a script-path string open the indexed target, and signature help can follow a resolved
+Definitions on a script-path string open the indexed target. A resource-path string passed to a
+literal asset-loading call opens the indexed scene or resource file at its start; unindexed assets,
+non-literal arguments and shadowed loader names stay unresolved. Signature help can follow a resolved
 cross-file function. These links rebuild lazily after an indexed file changes or disappears. Duplicate
 global class names are left unresolved; inheritance and initializer traversal are bounded.
 Postfix script member chains also follow explicit method return annotations and typed or inferred
@@ -1800,7 +1802,8 @@ stopping at a configured limit, and a file that grows between the stat and the r
 rather than silently truncated. All of them use the same contained-file, no-symlink loading as script
 scanning.
 For literal `preload` and `load` calls, text `.tres` and binary `.res` files contribute the declared
-native resource type to member queries. The main resource's external `script` property also exposes
+native resource type to member queries, and a definition query on that string opens the indexed
+scene or resource file. The main resource's external `script` property also exposes
 members of an indexed GDScript when its native base is compatible with the resource type. Godot 4
 resolves registered external script UIDs before falling back to the declared path. Missing scripts,
 incompatible bases and unsupported property encodings fall back to the native resource type.
