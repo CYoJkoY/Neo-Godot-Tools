@@ -2295,6 +2295,17 @@ pub const Store = struct {
                     tree.deinit();
                     return value;
                 }
+                if (tree.nodes.items[expression].value == .member) {
+                    const access = tree.nodes.items[expression].value.member;
+                    const receiver = tree.nodes.items[access.base];
+                    if (receiver.value == .name and is(current_file, receiver.value.name, "self") and
+                        current_file.snapshot.declarations[access.name] != null)
+                    {
+                        current_index = access.name;
+                        tree.deinit();
+                        break;
+                    }
+                }
                 const value = try self.expressionValue(current_file, &tree, tree.root, api, depth + 1);
                 tree.deinit();
                 return value;
@@ -8134,6 +8145,35 @@ test "long local value alias chains resolve without consuming the native stack" 
     const probe = std.unicode.utf8ToUtf16LeStringLiteral("probe");
     const offset = std.mem.indexOf(u16, source.items, probe).?;
     const context = try store.nativeContext("file:///aliases.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "long self member alias chains resolve without consuming the native stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const aliases = 2048;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar value0 = Node.new()\n"));
+    for (1..aliases) |index| {
+        const line = try std.fmt.allocPrint(allocator, "var value{d} = self.value{d}\n", .{ index, index - 1 });
+        defer allocator.free(line);
+        const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+        defer allocator.free(units);
+        try source.appendSlice(allocator, units);
+    }
+    const probe_line = try std.fmt.allocPrint(allocator, "func run():\n\tvalue{d}.probe\n", .{ aliases - 1 });
+    defer allocator.free(probe_line);
+    const probe_units = try std.unicode.utf8ToUtf16LeAlloc(allocator, probe_line);
+    defer allocator.free(probe_units);
+    try source.appendSlice(allocator, probe_units);
+    try store.put(1, "file:///self-aliases.gd", source.items);
+    const offset = std.mem.indexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("probe")).?;
+    const context = try store.nativeContext("file:///self-aliases.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
 }
