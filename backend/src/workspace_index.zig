@@ -3140,7 +3140,7 @@ pub const Store = struct {
         // Godot 3's get_children() returns an untyped Array, so its element has
         // no static type; only Godot 4's Node[] result carries one.
         if (self.godot3) return null;
-        const selected = childIndex(file, tree, index) orelse return null;
+        const selected = self.childIndex(file, tree, index) orelse return null;
         // With a single child every in-range index selects it: `[0]` is the
         // first element and `[-1]` the last, so both need the same proof.
         if (selected != 0 and selected != -1) return null;
@@ -3156,38 +3156,18 @@ pub const Store = struct {
         // Godot 4's second argument is `include_internal`; only the default
         // `false` keeps the list free of internal children.
         if (!self.godot3 and arguments_end >= name + 4 and is(file, arguments_end - 1, "false") and is(file, arguments_end - 2, ",")) arguments_end -= 2;
-        const index = childArgument(file, name + 2, arguments_end) orelse return null;
+        var tree = try receiver_expression.between(self.allocator, file.document.source, file.snapshot.tokens, .{ .start = name + 2, .end = arguments_end }) orelse return null;
+        defer tree.deinit();
+        const index = self.childIndex(file, &tree, tree.root) orelse return null;
+        if (index != 0 and index != -1) return null;
         if (index < 0 and self.godot3) return null;
         return self.dynamicChildValue(file, name, api);
     }
 
-    /// Literal subscript written as `0` or `-1`; other indexes need the child
-    /// order or a runtime value this graph does not model.
-    fn childIndex(file: *const File, tree: *const receiver_expression.Tree, index: usize) ?i64 {
-        const node = tree.nodes.items[index];
-        if (node.value == .literal) {
-            if (node.end == node.start + 1 and is(file, node.start, "0")) return 0;
-            return null;
-        }
-        if (node.value != .unary) return null;
-        const operation = node.value.unary;
-        if (!is(file, operation.operator, "-")) return null;
-        const operand = tree.nodes.items[operation.operand];
-        if (operand.value != .literal or operand.end != operand.start + 1 or !is(file, operand.start, "1")) return null;
-        return -1;
-    }
-
-    /// Literal `get_child` index argument written as `0` or `-1`.
-    fn childArgument(file: *const File, start: usize, end: usize) ?i64 {
-        // Skip newlines between arguments; the expression must still be one
-        // literal token.
-        var lower = start;
-        while (lower < end and file.snapshot.tokens[lower].kind == .newline) lower += 1;
-        var upper = end;
-        while (upper > lower and file.snapshot.tokens[upper - 1].kind == .newline) upper -= 1;
-        if (lower + 1 == upper and is(file, lower, "0")) return 0;
-        if (lower + 2 == upper and is(file, lower, "-") and is(file, lower + 1, "1")) return -1;
-        return null;
+    fn childIndex(self: *Store, file: *const File, tree: *const receiver_expression.Tree, index: usize) ?i64 {
+        const contents = container_literal.Query{ .source = file.document.source, .tokens = file.snapshot.tokens, .tree = tree, .godot3 = self.godot3, .allocator = self.allocator };
+        const key = contents.key(index) orelse return null;
+        return if (key == .integer) key.integer else null;
     }
 
     /// True when `callee` is `name(...)` or `self.name(...)` and no script
@@ -7673,6 +7653,45 @@ test "dynamic scene nodes renamed after attachment keep their parent and reject 
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case.expected, result.resolved);
             if (case.expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+        }
+    }
+}
+
+test "scene child lookups narrow only for proven endpoint indexes" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const cases = [_]struct { expression: []const u8, godot3: bool, godot4: bool }{
+        .{ .expression = "get_child((0x2 - 2))", .godot3 = true, .godot4 = true },
+        .{ .expression = "self.get_child(~0, false)", .godot3 = false, .godot4 = true },
+        .{ .expression = "get_child(1 - 2)", .godot3 = false, .godot4 = true },
+        .{ .expression = "self.get_children()[2 >> 2]", .godot3 = false, .godot4 = true },
+        .{ .expression = "get_children()[~0]", .godot3 = false, .godot4 = true },
+        .{ .expression = "get_child(1 + runtime_index)", .godot3 = false, .godot4 = false },
+        .{ .expression = "get_child(0, true)", .godot3 = false, .godot4 = false },
+        .{ .expression = "get_child(1 + 0)", .godot3 = false, .godot4 = false },
+        .{ .expression = "get_child(0 / 0)", .godot3 = false, .godot4 = false },
+        .{ .expression = "get_children()[9223372036854775807 + 1]", .godot3 = false, .godot4 = false },
+    };
+    for ([_]bool{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(1)\n");
+        for (cases) |case| {
+            const script = try std.fmt.allocPrint(allocator, "extends Node\nfunc run(runtime_index):\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"A\"\n\tadd_child(child)\n\tvar selected = {s}\n\tselected.marker\n", .{case.expression});
+            defer allocator.free(script);
+            const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, script);
+            defer allocator.free(source);
+            try store.put(store.revision + 1, root ++ "/caller.gd", source);
+            const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+            const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+            const expected = if (godot3) case.godot3 else case.godot4;
+            try std.testing.expectEqual(expected, result.resolved);
+            if (expected) try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
         }
     }
 }

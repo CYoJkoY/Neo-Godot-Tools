@@ -22,53 +22,94 @@ pub const Query = struct {
     }
 
     pub fn key(self: Query, index: usize) ?Key {
-        const node = self.tree.nodes.items[index];
-        return switch (node.value) {
-            .group => |child| self.key(child),
-            .literal => |token| self.literalKey(token),
-            .unary => |operation| self.signedKey(operation),
-            .binary => |operation| self.binaryKey(operation) orelse if (self.is(operation.operator, "+")) .{ .string_expression = index } else null,
-            else => null,
+        const Frame = union(enum) {
+            unary: usize,
+            left: usize,
+            right: struct { node: usize, left: i64 },
         };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        var current = index;
+        var result: ?Key = null;
+        evaluate: while (true) {
+            switch (self.tree.nodes.items[current].value) {
+                .group => |child| {
+                    current = child;
+                    continue;
+                },
+                .unary => |operation| {
+                    frames.append(self.allocator, .{ .unary = operation.operator }) catch return null;
+                    current = operation.operand;
+                    continue;
+                },
+                .binary => |operation| {
+                    frames.append(self.allocator, .{ .left = current }) catch return null;
+                    current = operation.left;
+                    continue;
+                },
+                .literal => |token| result = self.literalKey(token),
+                else => result = null,
+            }
+            while (frames.pop()) |frame| {
+                const integer_value = if (result) |value| if (value == .integer) value.integer else null else null;
+                switch (frame) {
+                    .unary => |operator| result = if (integer_value) |value| self.signedKey(operator, value) else null,
+                    .left => |node| {
+                        const operation = self.tree.nodes.items[node].value.binary;
+                        if (integer_value) |left| {
+                            frames.append(self.allocator, .{ .right = .{ .node = node, .left = left } }) catch return null;
+                            current = operation.right;
+                            continue :evaluate;
+                        }
+                        result = self.stringKeyFallback(node, operation.operator);
+                    },
+                    .right => |pending| {
+                        const operator = self.tree.nodes.items[pending.node].value.binary.operator;
+                        result = if (integer_value) |right| self.binaryKey(operator, pending.left, right) else null;
+                        if (result == null) result = self.stringKeyFallback(pending.node, operator);
+                    },
+                }
+            }
+            return result;
+        }
     }
 
-    fn signedKey(self: Query, operation: @FieldType(@FieldType(receiver.Node, "value"), "unary")) ?Key {
-        const operand = self.key(operation.operand) orelse return null;
-        if (operand != .integer) return null;
-        const operator = self.text(operation.operator);
-        if (std.mem.eql(u16, operator, &.{'+'})) return operand;
-        if (std.mem.eql(u16, operator, &.{'~'})) return .{ .integer = ~operand.integer };
+    fn stringKeyFallback(self: Query, index: usize, operator: usize) ?Key {
+        return if (self.is(operator, "+")) .{ .string_expression = index } else null;
+    }
+
+    fn signedKey(self: Query, operator_index: usize, operand: i64) ?Key {
+        const operator = self.text(operator_index);
+        if (std.mem.eql(u16, operator, &.{'+'})) return .{ .integer = operand };
+        if (std.mem.eql(u16, operator, &.{'~'})) return .{ .integer = ~operand };
         if (!std.mem.eql(u16, operator, &.{'-'})) return null;
-        return .{ .integer = std.math.sub(i64, 0, operand.integer) catch return null };
+        return .{ .integer = std.math.sub(i64, 0, operand) catch return null };
     }
 
-    fn binaryKey(self: Query, operation: @FieldType(@FieldType(receiver.Node, "value"), "binary")) ?Key {
-        const left = self.key(operation.left) orelse return null;
-        const right = self.key(operation.right) orelse return null;
-        if (left != .integer or right != .integer) return null;
-        const operator = self.text(operation.operator);
-        if (std.mem.eql(u16, operator, &.{'+'})) return .{ .integer = std.math.add(i64, left.integer, right.integer) catch return null };
-        if (std.mem.eql(u16, operator, &.{'-'})) return .{ .integer = std.math.sub(i64, left.integer, right.integer) catch return null };
-        if (std.mem.eql(u16, operator, &.{'*'})) return .{ .integer = std.math.mul(i64, left.integer, right.integer) catch return null };
-        if (std.mem.eql(u16, operator, &.{'&'})) return .{ .integer = left.integer & right.integer };
-        if (std.mem.eql(u16, operator, &.{'|'})) return .{ .integer = left.integer | right.integer };
-        if (std.mem.eql(u16, operator, &.{'^'})) return .{ .integer = left.integer ^ right.integer };
+    fn binaryKey(self: Query, operator_index: usize, left: i64, right: i64) ?Key {
+        const operator = self.text(operator_index);
+        if (std.mem.eql(u16, operator, &.{'+'})) return .{ .integer = std.math.add(i64, left, right) catch return null };
+        if (std.mem.eql(u16, operator, &.{'-'})) return .{ .integer = std.math.sub(i64, left, right) catch return null };
+        if (std.mem.eql(u16, operator, &.{'*'})) return .{ .integer = std.math.mul(i64, left, right) catch return null };
+        if (std.mem.eql(u16, operator, &.{'&'})) return .{ .integer = left & right };
+        if (std.mem.eql(u16, operator, &.{'|'})) return .{ .integer = left | right };
+        if (std.mem.eql(u16, operator, &.{'^'})) return .{ .integer = left ^ right };
         // Variant integer shifts are only defined for a non-negative value and
         // a shift count below the i64 width. Godot 4 additionally rejects a
         // negative left operand in debug builds (release is undefined), so a
         // negative value stays unproven instead of being folded.
         if (std.mem.eql(u16, operator, &.{ '<', '<' }) or std.mem.eql(u16, operator, &.{ '>', '>' })) {
-            if (left.integer < 0 or right.integer < 0 or right.integer >= 64) return null;
-            const shift: u6 = @intCast(right.integer);
+            if (left < 0 or right < 0 or right >= 64) return null;
+            const shift: u6 = @intCast(right);
             // Shift the unsigned bit pattern: Zig checks signed shifts for
             // overflow, while Godot's Variant shift truncates.
-            const bits: u64 = @bitCast(left.integer);
+            const bits: u64 = @bitCast(left);
             return .{ .integer = @bitCast(if (std.mem.eql(u16, operator, &.{ '<', '<' })) bits << shift else bits >> shift) };
         }
-        if (right.integer == 0) return null;
-        if (left.integer == std.math.minInt(i64) and right.integer == -1) return null;
-        if (std.mem.eql(u16, operator, &.{'/'})) return .{ .integer = @divTrunc(left.integer, right.integer) };
-        if (std.mem.eql(u16, operator, &.{'%'})) return .{ .integer = @rem(left.integer, right.integer) };
+        if (right == 0) return null;
+        if (left == std.math.minInt(i64) and right == -1) return null;
+        if (std.mem.eql(u16, operator, &.{'/'})) return .{ .integer = @divTrunc(left, right) };
+        if (std.mem.eql(u16, operator, &.{'%'})) return .{ .integer = @rem(left, right) };
         return null;
     }
 
