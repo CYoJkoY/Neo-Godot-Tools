@@ -2124,11 +2124,11 @@ collected returns to agree. Missing or disagreeing branch results stay unknown.
 
 The LSP diagnostics path now adds a conservative engine-aware assignment check. It reports only
 explicitly typed variables and constants whose initializer is a recognized literal or an embedded
-engine constructor. It uses the selected engine catalog for inheritance and accepts integer to
-floating point promotion and `null` for object classes. Calls through user code, aliases, containers
-and other expressions remain unresolved so the official server can provide the richer diagnosis
-without speculative native errors. This is an incremental type-checking slice, not a replacement
-for the engine analyzer.
+engine constructor. Typed function parameters with default values use the same check. It uses the
+selected engine catalog for inheritance and accepts integer to floating point promotion and `null`
+for object classes. Calls through user code, aliases, containers and other expressions remain
+unresolved so the official server can provide the richer diagnosis without speculative native
+errors. This is an incremental type-checking slice, not a replacement for the engine analyzer.
 
 This index remains an initial semantic model rather than an engine type checker: dynamic calls,
 arbitrary initializer expressions, inherited type details and unopened-project
