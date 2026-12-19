@@ -2257,6 +2257,10 @@ tracks array element and dictionary key/value types separately and rejects neste
 The Zig index instead follows nested element/value annotations for the static annotations described
 above; the 3.6 profile keeps its untyped-container behavior. This does not reproduce the analyzer's
 type compatibility checks or its expression reduction.
+Typed array accessor methods (`front`, `back`, `get` and the other supported endpoint methods)
+resolve their element annotation under the same workspace depth budget as the surrounding
+expression. An exhausted or cyclic lookup therefore stays unknown instead of restarting at depth
+zero.
 Godot 3's `OP_INDEX` editor branch uses Variant lookup and its default-value fallback. The
 [3.6 Variant implementation](https://github.com/godotengine/godot/blob/3.6-stable/core/variant_op.cpp)
 defines pool-array values. Godot 4.5's `reduce_subscript` lists packed-array result types explicitly.
