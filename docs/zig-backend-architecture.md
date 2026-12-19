@@ -2129,10 +2129,12 @@ selected engine catalog for inheritance and accepts integer to floating point pr
 for object classes. Literal `Array[T]` and `Dictionary[K, V]` initializers are checked element by
 element (and key by key), including nested containers, with an explicit work stack so nesting is
 bounded by the source rather than a fixed depth; entries whose type cannot be proven are skipped.
-The same applies to parameter defaults. Calls through user code, aliases, untyped containers and
-other expressions remain unresolved so the official server can provide the richer diagnosis
-without speculative native errors. This is an incremental type-checking slice, not a replacement
-for the engine analyzer.
+Global engine functions of the embedded catalog resolve to their declared return type
+(`len("text")` is `int`, `char(65)` is `String`), except `Variant` and `void` results and names the
+script itself declares, which would shadow the global function. The same applies to parameter
+defaults. Calls through user code, aliases, untyped containers and other expressions remain
+unresolved so the official server can provide the richer diagnosis without speculative native
+errors. This is an incremental type-checking slice, not a replacement for the engine analyzer.
 
 This index remains an initial semantic model rather than an engine type checker: dynamic calls,
 arbitrary initializer expressions, inherited type details and unopened-project

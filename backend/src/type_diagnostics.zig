@@ -163,6 +163,30 @@ const Context = struct {
         return dot and digit;
     }
 
+    /// True when the script (or one of its inner classes) declares `name`
+    /// itself, so a global engine function of the same name may be shadowed.
+    fn declaresName(self: *const Context, name: []const u8) bool {
+        var pending: std.ArrayList([]const parser.Declaration) = .empty;
+        defer pending.deinit(self.allocator);
+        pending.append(self.allocator, self.input.script.declarations) catch return true;
+        while (pending.pop()) |items| {
+            for (items) |declaration| {
+                if (declaration.kind == .class) {
+                    pending.append(self.allocator, declaration.declarations) catch return true;
+                    continue;
+                }
+                if (declaration.kind == .enum_decl) {
+                    for (declaration.members) |member| if (asciiEquals(member.name, name)) return true;
+                    continue;
+                }
+                if (declaration.kind == .signal) continue;
+                const declared = declaration.name orelse continue;
+                if (asciiEquals(declared, name)) return true;
+            }
+        }
+        return false;
+    }
+
     fn actualType(self: *const Context, value: []const u16, ascii_name: *[128]u8) ?[]const u8 {
         const expression = trim(value);
         if (asciiEquals(expression, "null")) return "__null";
@@ -175,7 +199,7 @@ const Context = struct {
             if (unit == '(') break index;
         } else return null;
         if (open == 0) return null;
-        const name = expression[0..open];
+        const name = trim(expression[0..open]);
         if (name.len > ascii_name.len) return null;
         for (name, 0..) |unit, index| {
             if (unit > 127) return null;
@@ -184,7 +208,12 @@ const Context = struct {
         var class_name = ascii_name[0..name.len];
         if (std.mem.endsWith(u8, class_name, ".new")) class_name = class_name[0 .. class_name.len - 4];
         if (engine_api.findClass(self.input.api, class_name) != null) return class_name;
-        return null;
+        if (self.declaresName(class_name)) return null;
+        const function = engine_api.global(self.input.api, class_name) orelse return null;
+        if (!std.mem.eql(u8, function.kind, "function")) return null;
+        const return_type = function.returnType orelse return null;
+        if (std.mem.eql(u8, return_type, "Variant") or std.mem.eql(u8, return_type, "void")) return null;
+        return return_type;
     }
 
     fn compatible(self: *const Context, expected_units: []const u16, actual: []const u8) bool {
@@ -297,6 +326,36 @@ test "reports high confidence builtin assignment mismatches and accepts numeric 
 
 test "leaves unsupported expressions unresolved instead of guessing" {
     const source = std.unicode.utf8ToUtf16LeStringLiteral("var value: Node = make_node()\nvar other: int = values[index]\n");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics.len);
+}
+
+test "checks known global engine function return types" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "var count: int = len(\"text\")\n" ++
+            "var label: String = char(65)\n" ++
+            "var invalid: String = len(\"text\")\n" ++
+            "var dynamic: int = abs(-1)\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics[0].range.start.line);
+}
+
+test "leaves a script function that shadows a global engine function unresolved" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "func len(value):\n    return Node.new()\nvar shadowed: int = len(\"text\")\n",
+    );
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const parsed = try parser.parse(arena.allocator(), source);
