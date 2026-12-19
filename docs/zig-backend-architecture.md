@@ -1761,9 +1761,13 @@ parameter inside the helper, passing a runtime-computed parent, or passing a pat
 only calls `add_child(child)` without using the parameter stays unproven.
 The local walk grows its node, member, call, factory-parameter and helper-ancestor lists with the
 available memory. Helper cycles are rejected by tracking the active call chain of `(file, function)`
-origins. Recursive factory/helper expansion also has a 64-call native-stack guard: a deeper chain
+origins. Recursive factory/helper expansion still has a 64-call native-stack guard: a deeper chain
 stays conservative instead of risking process stack exhaustion. This guard applies to recursive call
 expansion, not the factory branch-suite frame stack, whose nesting remains bounded by source size.
+Nested declaration lookup follows containing class scopes iteratively; a 1,100-level regression test
+ensures supported parser nesting does not recurse through native lookup frames. The dynamic
+factory/helper call guard remains conservative until cross-function calls also use explicit evaluation
+frames.
 Token origins carry their file, so a node constructed or annotated inside an inherited helper is
 typed against that helper's script. In Godot 3 a dynamic parent path keeps `%Name` segments only
 inside a path string (`get_node("%Name")`, `$"%Name"`); the bare `%Name` shorthand is Godot 4
