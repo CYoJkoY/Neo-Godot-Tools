@@ -114,16 +114,24 @@ const Context = struct {
     }
 
     fn check(self: *Context, declaration: parser.Declaration) Allocator.Error!void {
+        if (declaration.kind == .function) {
+            for (declaration.parameters) |parameter| try self.checkValue(parameter.type_name, parameter.default_value, parameter.range);
+            return;
+        }
         if (declaration.kind != .variable and declaration.kind != .constant) return;
-        const expected = declaration.type_name orelse return;
-        const value = declaration.value orelse return;
+        try self.checkValue(declaration.type_name, declaration.value, declaration.range);
+    }
+
+    fn checkValue(self: *Context, annotation: ?[]const u16, initializer: ?[]const u16, range: parser.Range) Allocator.Error!void {
+        const expected = annotation orelse return;
+        const value = initializer orelse return;
         var actual_name: [128]u8 = undefined;
         const actual = self.actualType(value, &actual_name) orelse return;
         if (self.compatible(expected, actual)) return;
         try self.diagnostics.append(self.allocator, .{
             .code = "godot/type-incompatible-assignment",
             .message = "The assigned value does not match the declared engine type.",
-            .range = declaration.range,
+            .range = range,
         });
     }
 
@@ -169,4 +177,18 @@ test "leaves unsupported expressions unresolved instead of guessing" {
     const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
     defer std.testing.allocator.free(diagnostics);
     try std.testing.expectEqual(@as(usize, 0), diagnostics.len);
+}
+
+test "checks function parameter defaults against their annotations" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "func run(count: int = 1.5, node: Node = Node2D.new(), ratio: float = 2, label: String = 5, unknown = make()):\n    pass\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
 }
