@@ -25,7 +25,7 @@ pub const Query = struct {
         const Frame = union(enum) {
             unary: usize,
             left: usize,
-            right: struct { node: usize, left: i64 },
+            right: struct { node: usize, left: Key },
         };
         var frames: std.ArrayList(Frame) = .empty;
         defer frames.deinit(self.allocator);
@@ -51,12 +51,12 @@ pub const Query = struct {
                 else => result = null,
             }
             while (frames.pop()) |frame| {
-                const integer_value = if (result) |value| if (value == .integer) value.integer else null else null;
                 switch (frame) {
-                    .unary => |operator| result = if (integer_value) |value| self.signedKey(operator, value) else null,
+                    .unary => |operator| result = if (result) |value| self.signedKey(operator, value) else null,
                     .left => |node| {
                         const operation = self.tree.nodes.items[node].value.binary;
-                        if (integer_value) |left| {
+                        if (result != null and (result.? == .integer or result.? == .float)) {
+                            const left = result.?;
                             frames.append(self.allocator, .{ .right = .{ .node = node, .left = left } }) catch return null;
                             current = operation.right;
                             continue :evaluate;
@@ -65,7 +65,7 @@ pub const Query = struct {
                     },
                     .right => |pending| {
                         const operator = self.tree.nodes.items[pending.node].value.binary.operator;
-                        result = if (integer_value) |right| self.binaryKey(operator, pending.left, right) else null;
+                        result = if (result) |right| self.numericKey(operator, pending.left, right) else null;
                         if (result == null) result = self.stringKeyFallback(pending.node, operator);
                     },
                 }
@@ -78,12 +78,35 @@ pub const Query = struct {
         return if (self.is(operator, "+")) .{ .string_expression = index } else null;
     }
 
-    fn signedKey(self: Query, operator_index: usize, operand: i64) ?Key {
+    fn signedKey(self: Query, operator_index: usize, key_value: Key) ?Key {
+        if (key_value == .float) {
+            if (self.is(operator_index, "+")) return key_value;
+            if (self.is(operator_index, "-")) return .{ .float = -key_value.float };
+            return null;
+        }
+        if (key_value != .integer) return null;
+        const operand = key_value.integer;
         const operator = self.text(operator_index);
         if (std.mem.eql(u16, operator, &.{'+'})) return .{ .integer = operand };
         if (std.mem.eql(u16, operator, &.{'~'})) return .{ .integer = ~operand };
         if (!std.mem.eql(u16, operator, &.{'-'})) return null;
         return .{ .integer = std.math.sub(i64, 0, operand) catch return null };
+    }
+
+    fn numericKey(self: Query, operator: usize, left: Key, right: Key) ?Key {
+        if (left == .integer and right == .integer) return self.binaryKey(operator, left.integer, right.integer);
+        const left_number: f64 = switch (left) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return null,
+        };
+        const right_number: f64 = switch (right) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return null,
+        };
+        const value = if (self.is(operator, "+")) left_number + right_number else if (self.is(operator, "-")) left_number - right_number else if (self.is(operator, "*")) left_number * right_number else if (self.is(operator, "/") and right_number != 0) left_number / right_number else return null;
+        return if (std.math.isFinite(value)) .{ .float = value } else null;
     }
 
     fn binaryKey(self: Query, operator_index: usize, left: i64, right: i64) ?Key {
@@ -693,6 +716,40 @@ test "finite floating point literals are stable dictionary keys" {
         try expectSelectionFor("{1.5: 10, 2e1: 20}[1.5]", "10", godot3);
         try expectSelectionFor("{2e1: 20}[20.0]", "20", godot3);
         try expectSelectionFor("{1e999: 10}[1e999]", null, godot3);
+    }
+}
+
+test "finite numeric expressions select floating point dictionary keys" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("{-1.5: 10}[-1.5]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[+1.5]", "10", godot3);
+        try expectSelectionFor("{-1.5: 10}[-(+1.5)]", "10", godot3);
+        try expectSelectionFor("{0.0: 10}[-0.0]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[1.0 + 0.5]", "10", godot3);
+        try expectSelectionFor("{1.5 + 0.5: 10}[2.0]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[2 - 0.5]", "10", godot3);
+        try expectSelectionFor("{-3.0: 10}[-1.5 * 2]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[3 / 2.0]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[3.0 / 2]", "10", godot3);
+        try expectSelectionFor("{3.5: 10}[(1 + 2) + 0.5]", "10", godot3);
+        try expectSelectionFor("{1.5: 10}[3.0 * (1.5 - 1)]", "10", godot3);
+    }
+}
+
+test "numeric key folding rejects unsafe operations and preserves key types" {
+    inline for (.{ true, false }) |godot3| {
+        try expectSelectionFor("{1.0: 10}[1.0 / 0.0]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[1.0 / -0.0]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[1e308 * 2.0]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[1e308 + 1e308]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[1.0 % 2]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[~1.0]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[true + 0.0]", null, godot3);
+        try expectSelectionFor("{1.0: 10}['1' + 0.0]", null, godot3);
+        try expectSelectionFor("{1: 10}[0.5 + 0.5]", null, godot3);
+        try expectSelectionFor("{1.0: 10}[3 / 2]", null, godot3);
+        try expectSelectionFor("[10, 20][0.5 + 0.5]", null, godot3);
+        try expectSelectionFor("{-1.5: 10, -1.5: 20}[-1.5]", null, godot3);
     }
 }
 

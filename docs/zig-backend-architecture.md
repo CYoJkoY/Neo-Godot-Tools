@@ -1953,8 +1953,11 @@ unresolved. A regression follows a 1,024-level typed `Array` annotation through 
 `front()` chain to a `Control` member, so both annotation parsing and workspace queries are covered
 beyond shallow nested-container examples. Literal dictionary selection recognizes `null` as a stable key alongside integer,
 finite floating-point, boolean and decoded string keys in both Godot profiles; computed or otherwise
-unsupported key expressions remain unresolved. Floating-point keys compare only with another
-statically identical floating-point key; cross-type numeric key equivalence is not inferred.
+unsupported key expressions remain unresolved. Constant numeric key expressions fold too: unary sign,
+integer and mixed integer/floating-point `+ - * /` (with division by zero and non-finite results rejected),
+so `{-1.5: 10}[-1.5]` and `{1.5 + 0.5: 10}[2.0]` resolve while `{1: 10}[0.5 + 0.5]` does not.
+Floating-point keys compare only with another statically identical floating-point key; cross-type
+numeric key equivalence is not inferred.
 For Godot 3 `Pool*Array` and Godot 4 `Packed*Array`,
 the catalog type determines the subscript result. For example, `String.split(",")[0]` on a string
 instance yields `String` under either profile, and `PackedVector4Array` yields `Vector4` in 4.5.
