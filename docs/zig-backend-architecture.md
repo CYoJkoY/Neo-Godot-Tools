@@ -1827,7 +1827,9 @@ sub-resource, retaining the source at `<resource-uri>#<sub-resource-id>` for def
 lookup. The text reader preserves literal line breaks in quoted `script/source` values and decodes
 Godot Variant string escapes. Text `.tres` and binary `.res` paths share this model, and changing or
 deleting a watched resource refreshes or removes its virtual script. The value of the definition
-range is relative to the extracted GDScript source. General Variant values and resource instantiation remain
+range is relative to the extracted GDScript source. Resource headers also retain external dependency
+paths and UIDs, exposed through `workspace_index.Store.resourceDependencies`. Inline subresources remain
+part of their owning resource rather than project files. General Variant values and resource instantiation remain
 outside this path. Binary support follows the pinned Godot 3.6.2 and 4.5.1 reader's internal resource
 index/ID convention. The process tests use compressed `.res` fixtures saved and reloaded by each
 official release, with both external and internal script attachments.

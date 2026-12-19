@@ -141,6 +141,7 @@ const ResourceLiteral = struct { type_name: []const u8, script: ?Key = null };
 const ResourceTarget = struct {
     type_name: []const u8,
     script: ?union(enum) { external: scene_metadata.ScriptReference, embedded: []const u8 } = null,
+    dependencies: []scene_metadata.ResourceDependency = &.{},
 };
 
 pub const Store = struct {
@@ -386,7 +387,10 @@ pub const Store = struct {
             break :blk try self.allocator.dupe(u8, uri);
         } else null;
         errdefer if (key) |owned| self.allocator.free(owned);
-        var value: ResourceTarget = .{ .type_name = try self.allocator.dupe(u8, info.type_name) };
+        var value: ResourceTarget = .{
+            .type_name = try self.allocator.dupe(u8, info.type_name),
+            .dependencies = try self.copyResourceDependencies(info.dependencies),
+        };
         errdefer self.freeResource(value);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
@@ -431,10 +435,31 @@ pub const Store = struct {
 
     fn freeResource(self: *Store, info: ResourceTarget) void {
         self.allocator.free(info.type_name);
+        for (info.dependencies) |dependency| self.allocator.free(dependency.path);
+        if (info.dependencies.len != 0) self.allocator.free(info.dependencies);
         if (info.script) |script| self.allocator.free(switch (script) {
             .external => |external| external.path,
             .embedded => |uri| uri,
         });
+    }
+
+    fn copyResourceDependencies(self: *Store, dependencies: []const scene_metadata.ResourceDependency) Allocator.Error![]scene_metadata.ResourceDependency {
+        if (dependencies.len == 0) return &.{};
+        const copied = try self.allocator.alloc(scene_metadata.ResourceDependency, dependencies.len);
+        var count: usize = 0;
+        errdefer {
+            for (copied[0..count]) |dependency| self.allocator.free(dependency.path);
+            self.allocator.free(copied);
+        }
+        for (dependencies, 0..) |dependency, index| {
+            copied[index] = .{ .path = try self.allocator.dupe(u8, dependency.path), .uid = dependency.uid };
+            count = index + 1;
+        }
+        return copied;
+    }
+
+    pub fn resourceDependencies(self: *const Store, uri: []const u8) []const scene_metadata.ResourceDependency {
+        return if (self.resource_types.get(uri)) |resource| resource.dependencies else &.{};
     }
 
     fn clearResourceTypes(self: *Store) void {
@@ -8731,6 +8756,26 @@ test "indexed asset preload definitions" {
     const missing = std.unicode.utf8ToUtf16LeStringLiteral("res://missing.tres");
     const missing_offset = std.mem.indexOf(u16, source, missing).? + 2;
     try std.testing.expect(!(try store.query(1, caller_uri, missing_offset, true, true)).resolved);
+}
+
+test "resource dependency indexes grow with text resource headers" {
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const resource_uri = root ++ "/material.tres";
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.setResource(resource_uri, .{
+        .type_name = "Material",
+        .dependencies = &.{
+            .{ .path = "res://icon.svg" },
+            .{ .path = "res://material.gd", .uid = resource_uid.parse("uid://b") },
+        },
+    });
+    const dependencies = store.resourceDependencies(resource_uri);
+    try std.testing.expectEqual(@as(usize, 2), dependencies.len);
+    try std.testing.expectEqualStrings("res://icon.svg", dependencies[0].path);
+    try std.testing.expectEqualStrings("res://material.gd", dependencies[1].path);
+    try std.testing.expectEqual(@as(?u64, resource_uid.parse("uid://b")), dependencies[1].uid);
 }
 
 test "workspace file and resource indexes grow beyond eight thousand entries" {
