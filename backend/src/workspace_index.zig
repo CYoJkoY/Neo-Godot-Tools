@@ -5570,6 +5570,52 @@ test "dynamic factory branch frames grow past the former nesting limit" {
     }
 }
 
+test "delayed node creation remains provable after a generation sync point" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    inline for (.{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+        const source_text = if (godot3)
+            "extends Control\nfunc run():\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Delayed\"\n\tyield(get_tree(), \"idle_frame\")\n\tadd_child(child)\n\t$Delayed.marker\n"
+        else
+            "extends Control\nfunc run():\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Delayed\"\n\tawait get_tree().process_frame\n\tadd_child(child)\n\t$Delayed.marker\n";
+        const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, source_text);
+        defer allocator.free(source);
+        try store.put(2, root ++ "/caller.gd", source);
+        const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+        const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+        try std.testing.expect(result.resolved);
+        try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+        try std.testing.expectEqualStrings(root ++ "/widget.gd", result.locations[0].uri);
+    }
+}
+
+test "awaited calls with unknown node graph effects stay conservative" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, root ++ "/widget.gd", std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+    const source_text = "extends Control\nfunc remove_later(child):\n\tchild.free()\n\treturn get_tree().process_frame\nfunc run():\n\tvar child = preload(\"res://widget.gd\").new()\n\tchild.name = \"Delayed\"\n\tadd_child(child)\n\tawait remove_later(child)\n\t$Delayed.marker\n";
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, source_text);
+    defer allocator.free(source);
+    try store.put(2, root ++ "/caller.gd", source);
+    const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+    const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
+    try std.testing.expect(!result.resolved);
+}
+
 test "dynamic scene factories forward parameters and require matching return origins" {
     @setEvalBranchQuota(200000);
     const allocator = std.testing.allocator;

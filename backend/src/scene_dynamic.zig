@@ -2763,6 +2763,25 @@ const Walk = struct {
         const tokens = input.tokens;
         const result = self.result;
         if (end == begin + 1 and input.is(begin, "pass")) return true;
+        if (!input.files.godot3 and input.is(begin, "await") and end == begin + 6 and
+            input.is(begin + 1, "get_tree") and input.is(begin + 2, "(") and
+            (self.matching(begin + 2, end) orelse return false) == begin + 3 and
+            input.is(begin + 4, ".") and (input.is(begin + 5, "process_frame") or input.is(begin + 5, "physics_frame")))
+        {
+            return true;
+        }
+        if (input.files.godot3 and input.is(begin, "yield") and end == begin + 8 and
+            input.is(begin + 1, "(") and (self.matching(begin + 1, end) orelse return false) == end - 1 and
+            input.is(begin + 2, "get_tree") and input.is(begin + 3, "(") and
+            (self.matching(begin + 3, end) orelse return false) == begin + 4 and
+            input.is(begin + 5, ",") and tokens[begin + 6].kind == .string)
+        {
+            const signal = (try self.decodedString(begin + 6)) orelse return false;
+            defer self.allocator.free(signal.text);
+            const value = signal.slice();
+            if (std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("idle_frame")) or
+                std.mem.eql(u16, value, std.unicode.utf8ToUtf16LeStringLiteral("physics_frame"))) return true;
+        }
         // A constant declaration never changes the node graph. Its value is
         // re-checked by `constantPath` when a later path uses the name, so an
         // unprovable constant simply stays unusable instead of halting the walk.

@@ -1464,6 +1464,10 @@ destroys the node and its subtree immediately, so a freed binding never produces
 when a later `add_child` names it; bindings to attached descendants are invalidated as well.
 `queue_free()` is deferred to the end of the frame, so the node
 may still exist afterwards; it stays unmodeled and keeps the analysis conservative.
+The walk continues across recognized built-in frame-sync statements, allowing a statically proven
+construction and attachment later in the same method to participate in path completion and
+cross-file member resolution. Suspensions around unknown expressions stay conservative because
+user code may mutate the node graph before resuming.
 An `if` whose condition provably cannot hold (`false`, `"a" == "b"`, `"a" != "a"`, `not true`) is
 skipped instead, so a node attached only in that dead suite is not proven and the path resolves to no
 receiver. A lone name in a factory condition is decided when it has a provable scalar value: a
