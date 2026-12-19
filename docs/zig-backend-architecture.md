@@ -1387,7 +1387,10 @@ child, an unknown attachment, a shadowed method or local, a runtime index, or a 
 stays at the catalog's general element type. This does not infer child order: the unique-child
 proof makes ordering irrelevant. Godot 4's `Node[]` result carries the element type;
 Godot 3's `get_children()` returns an untyped `Array`, so only `get_child` is inferred there.
-The result supplies the node's native type and indexed external script members to completion, hover,
+Constant integer endpoint expressions use the same growable literal-key evaluator as container
+subscripts, so grouping and integer operators can be folded without native recursion. Overflow,
+division by zero, bindings and runtime-valued indexes remain unresolved rather than narrowing the
+child type. The result supplies the node's native type and indexed external script members to completion, hover,
 signature help and cross-file definition, reference and rename queries. Local or script declarations with
 the same name as a lookup method suppress the special inference. Node paths and resource literals of any
 length are converted into allocator-backed buffers from a graph containing all parsed child records per scene; text scenes are no longer silently truncated at 8,192 nodes, and node paths are not capped at 1,024 bytes either: parent chains and inherited branches of any length are joined in the scene arena. Static `parent` and `owner` paths are normalized segment by segment: `.` segments are dropped and `..` pops the previous segment, so a node with `parent="Sub/.."` is recorded at the scene root; a path escaping the scene root is not indexed, and a node whose owner path escapes keeps no unique-name scope. The reverse script-attachment lookup
