@@ -895,6 +895,36 @@ pub const Store = struct {
         } };
     }
 
+    fn resourceDefinition(self: *Store, file: *const File, index: usize) Allocator.Error!?Location {
+        if (index < 2 or !is(file, index - 1, "(") or
+            (!is(file, index - 2, "preload") and !is(file, index - 2, "load")) or
+            file.snapshot.declarations[index - 2] != null or
+            (index > 2 and is(file, index - 3, ".")) or
+            !is(file, index + 1, ")"))
+        {
+            return null;
+        }
+        const token = file.snapshot.tokens[index];
+        if (token.kind != .string or token.end > file.document.source.len or token.end <= token.start + 2) return null;
+        const literal = file.document.source[token.start..token.end];
+        if ((literal[0] != '"' and literal[0] != '\'') or literal[literal.len - 1] != literal[0] or
+            std.mem.indexOfAny(u16, literal, &.{ '\\', '\r', '\n' }) != null)
+        {
+            return null;
+        }
+        const allocator = self.queries.allocator();
+        const path = std.unicode.utf16LeToUtf8Alloc(allocator, literal[1 .. literal.len - 1]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const uri = self.resolveResourceUri(allocator, file.uri, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (!self.scenes.contains(uri) and !self.resource_types.contains(uri)) return null;
+        return .{ .uri = uri, .range = .{ .start = .{ .offset = 0, .line = 0, .character = 0 }, .end = .{ .offset = 0, .line = 0, .character = 0 } } };
+    }
+
     fn ensureLookup(self: *Store) Allocator.Error!void {
         if (self.lookup_ready) return;
         errdefer self.invalidate();
@@ -3612,6 +3642,11 @@ pub const Store = struct {
                         if (symbol.name_offset == script.offset) range = symbol.range;
                     }
                     results[0] = .{ .uri = declaring.uri, .range = range };
+                    return .{ .resolved = true, .locations = results };
+                }
+                if (try self.resourceDefinition(file, index)) |definition| {
+                    const results = try self.queries.allocator().alloc(Location, 1);
+                    results[0] = definition;
                     return .{ .resolved = true, .locations = results };
                 }
             }
@@ -8606,6 +8641,36 @@ test "workspace prefers resource uids in godot 4 scenes and ignores them in godo
     try std.testing.expect(decoy.resolved);
     try std.testing.expectEqualStrings(decoy_uri, decoy.locations[0].uri);
     try std.testing.expect(!(try store.query(3, caller_uri, health_offset, true, true)).resolved);
+}
+
+test "indexed asset preload definitions" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const caller_uri = root ++ "/caller.gd";
+    const scene_uri = root ++ "/main.tscn";
+    const resource_uri = root ++ "/theme.tres";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.setScene(scene_uri, "[gd_scene format=3]\n[node name=\"Root\" type=\"Node\"]\n");
+    try store.setResource(resource_uri, .{ .type_name = "StyleBoxFlat", .uid = resource_uid.parse("uid://b") });
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tpreload(\"res://main.tscn\")\n\tload(\"res://theme.tres\")\n\tpreload(\"uid://b\")\n\tload(\"res://missing.tres\")\n");
+    try store.put(1, caller_uri, source);
+    for ([_]struct { literal: []const u16, uri: []const u8 }{
+        .{ .literal = std.unicode.utf8ToUtf16LeStringLiteral("res://main.tscn"), .uri = scene_uri },
+        .{ .literal = std.unicode.utf8ToUtf16LeStringLiteral("res://theme.tres"), .uri = resource_uri },
+        .{ .literal = std.unicode.utf8ToUtf16LeStringLiteral("uid://b"), .uri = resource_uri },
+    }) |item| {
+        const offset = std.mem.indexOf(u16, source, item.literal).? + 2;
+        const definition = try store.query(1, caller_uri, offset, true, true);
+        try std.testing.expect(definition.resolved);
+        try std.testing.expectEqual(@as(usize, 1), definition.locations.len);
+        try std.testing.expectEqualStrings(item.uri, definition.locations[0].uri);
+        try std.testing.expectEqual(@as(usize, 0), definition.locations[0].range.start.offset);
+    }
+    const missing = std.unicode.utf8ToUtf16LeStringLiteral("res://missing.tres");
+    const missing_offset = std.mem.indexOf(u16, source, missing).? + 2;
+    try std.testing.expect(!(try store.query(1, caller_uri, missing_offset, true, true)).resolved);
 }
 
 test "workspace file and resource indexes grow beyond eight thousand entries" {
