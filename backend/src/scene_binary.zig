@@ -174,15 +174,24 @@ fn readTables(header: *Reader, allocator: Allocator, flags: u32) Error!Tables {
 fn readResourceMetadata(header: *Reader, allocator: Allocator) Error!metadata.ResourceHeader {
     const info = try readHeader(header, allocator);
     var result = info.resource;
-    result.script = readBinaryResourceScript(header, allocator, info) catch |err| switch (err) {
+    const tables = readTables(header, allocator, info.flags) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidScene, error.Unsupported => return result,
+    };
+    const dependencies = try allocator.alloc(metadata.ResourceDependency, tables.externals.paths.len);
+    for (dependencies, 0..) |*dependency, index| {
+        dependency.path = tables.externals.paths[index];
+        dependency.uid = tables.externals.uids[index];
+    }
+    result.dependencies = dependencies;
+    result.script = readBinaryResourceScript(header, allocator, info, tables) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidScene, error.Unsupported => null,
     };
     return result;
 }
 
-fn readBinaryResourceScript(header: *Reader, allocator: Allocator, info: Header) Error!?metadata.AttachedScript {
-    const tables = try readTables(header, allocator, info.flags);
+fn readBinaryResourceScript(header: *Reader, allocator: Allocator, info: Header, tables: Tables) Error!?metadata.AttachedScript {
     if (tables.offsets.len == 0) return error.InvalidScene;
     const main_offset = tables.offsets[tables.offsets.len - 1];
     if (main_offset < header.offset or main_offset > header.source.len) return error.InvalidScene;
@@ -814,6 +823,20 @@ fn nameAt(names: []Value, value: Value) Error![]const u8 {
 test "binary resource decoder rejects malformed and unsupported inputs safely" {
     try std.testing.expectError(error.Unsupported, create(std.testing.allocator, "not a scene"));
     try std.testing.expectError(error.InvalidScene, create(std.testing.allocator, "RSRC"));
+}
+
+test "binary resource headers retain external dependencies" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const fixture_path = try std.fs.path.join(std.testing.allocator, &.{ "../test_fixtures", "scene_semantics", "resources", "scripted_style4.res" });
+    defer std.testing.allocator.free(fixture_path);
+    const source = cwd.readFileAlloc(io, fixture_path, std.testing.allocator, .limited(1 << 20)) catch return error.SkipZigTest;
+    defer std.testing.allocator.free(source);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resource = try readResourceHeader(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 1), resource.dependencies.len);
+    try std.testing.expectEqualStrings("res://resources/indexed_style.gd", resource.dependencies[0].path);
 }
 
 test "compressed containers decode zlib and gzip blocks" {

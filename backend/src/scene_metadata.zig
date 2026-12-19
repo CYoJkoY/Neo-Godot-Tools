@@ -41,15 +41,18 @@ pub const ResourceHeader = struct {
     type_name: []const u8,
     uid: ?u64 = null,
     script: ?AttachedScript = null,
+    dependencies: []const ResourceDependency = &.{},
 };
 
 pub const ScriptReference = struct { path: []const u8, uid: ?u64 = null };
+pub const ResourceDependency = struct { path: []const u8, uid: ?u64 = null };
 pub const EmbeddedScript = struct { id: []const u8, source: []const u8 };
 pub const AttachedScript = union(enum) { external: ScriptReference, embedded: EmbeddedScript };
 
 const Token = struct { kind: enum { atom, string, punctuation, eof }, text: []const u8 };
 const Value = struct { kind: enum { atom, string, external, internal, other }, text: []const u8 = "" };
 const Resource = struct { path: []const u8, kind: []const u8, uid: ?[]const u8 };
+const ResourceBody = struct { script: ?AttachedScript = null, dependencies: []const ResourceDependency = &.{} };
 
 const Slot = usize;
 
@@ -392,14 +395,14 @@ pub fn readResourceHeader(allocator: Allocator, source: []const u8) ParseError!R
         if (std.mem.eql(u8, field.text, "uid")) uid = @import("resource_uid.zig").parse(assigned.text);
     }
     const native_type = type_name orelse return error.InvalidScene;
-    const script = readResourceScript(&reader) catch |err| switch (err) {
+    const body = readResourceBody(&reader) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidScene => null,
+        error.InvalidScene => ResourceBody{},
     };
-    return .{ .type_name = native_type, .uid = uid, .script = script };
+    return .{ .type_name = native_type, .uid = uid, .script = body.script, .dependencies = body.dependencies };
 }
 
-fn readResourceScript(reader: *Reader) ParseError!?AttachedScript {
+fn readResourceBody(reader: *Reader) ParseError!ResourceBody {
     var externals = std.StringHashMap(Resource).init(reader.allocator);
     var embedded = std.StringHashMap([]const u8).init(reader.allocator);
     var current_script: ?[]const u8 = null;
@@ -407,7 +410,19 @@ fn readResourceScript(reader: *Reader) ParseError!?AttachedScript {
     var script: ?AttachedScript = null;
     while (true) {
         const token = try reader.next();
-        if (token.kind == .eof) return if (main) script else null;
+        if (token.kind == .eof) {
+            if (!main) return .{};
+            var dependencies: std.ArrayList(ResourceDependency) = .empty;
+            var iterator = externals.valueIterator();
+            while (iterator.next()) |resource| {
+                if (resource.path.len == 0 and resource.uid == null) continue;
+                try dependencies.append(reader.allocator, .{
+                    .path = resource.path,
+                    .uid = if (resource.uid) |value| @import("resource_uid.zig").parse(value) else null,
+                });
+            }
+            return .{ .script = script, .dependencies = try dependencies.toOwnedSlice(reader.allocator) };
+        }
         if (token.kind == .atom) {
             try reader.expect("=");
             const assigned = try reader.value();
@@ -654,6 +669,24 @@ test "standalone resources resolve scripts attached to internal GDScript resourc
     try std.testing.expect(resource.script.? == .embedded);
     try std.testing.expectEqualStrings("GDScript_style", resource.script.?.embedded.id);
     try std.testing.expectEqualStrings("extends StyleBoxFlat\nvar embedded_marker = 42\nvar text = \"hi\"\n", resource.script.?.embedded.source);
+}
+
+test "standalone resource headers retain every external dependency" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const resource = try readResourceHeader(arena.allocator(),
+        "[gd_resource type=\"Material\" load_steps=3 format=3]\n" ++
+        "[ext_resource type=\"Texture2D\" path=\"res://icon.svg\" id=\"1_texture\"]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://material.gd\" uid=\"uid://material\" id=\"2_script\"]\n" ++
+        "[resource]\ntexture = ExtResource(\"1_texture\")\nscript = ExtResource(\"2_script\")\n");
+    try std.testing.expectEqual(@as(usize, 2), resource.dependencies.len);
+    var texture = false;
+    var script = false;
+    for (resource.dependencies) |dependency| {
+        if (std.mem.eql(u8, dependency.path, "res://icon.svg")) texture = true;
+        if (std.mem.eql(u8, dependency.path, "res://material.gd")) script = true;
+    }
+    try std.testing.expect(texture and script);
 }
 
 test "Godot text strings read physical line breaks and Variant escapes" {
