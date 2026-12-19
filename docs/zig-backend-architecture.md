@@ -845,6 +845,11 @@ belong to the TypeScript workspace index and the adapter treats a native answer 
 within one file. When the offset does not name a resolvable binding the response has
 `resolved: false` and an empty list instead of an error.
 
+Nested declaration lookup and scope construction use growable explicit frame stacks rather than
+native recursion. This keeps deeply nested class declarations from consuming the process stack;
+the regression suite exercises 2,048 nested classes. Stack growth is bounded by available memory,
+and allocation failures still propagate from scope construction as ordinary allocator errors.
+
 `src/backend/zig_backend_references.test.ts` is the differential boundary: it queries every UTF-16
 offset with both `includeDeclaration` values against `SemanticQueryEngine.getReferences` on fixtures
 covering locals, member access through inheritance and `super`, enums, shadowing and non-BMP text.

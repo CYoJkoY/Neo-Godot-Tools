@@ -207,18 +207,43 @@ fn signatureLabel(
     return label.toOwnedSlice(allocator);
 }
 
+const DeclarationFrame = struct {
+    declarations: []const parser.Declaration,
+    index: usize = 0,
+};
+
 fn findFunction(declarations: []const parser.Declaration, name_offset: usize) ?parser.Declaration {
-    for (declarations) |declaration| {
+    var frames: std.ArrayList(DeclarationFrame) = .empty;
+    defer frames.deinit(std.heap.page_allocator);
+    frames.append(std.heap.page_allocator, .{ .declarations = declarations }) catch return null;
+    while (frames.items.len != 0) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.index == frame.declarations.len) {
+            _ = frames.pop();
+            continue;
+        }
+        const declaration = frame.declarations[frame.index];
+        frame.index += 1;
         if (declaration.kind == .function and declaration.name_offset == name_offset) return declaration;
-        if (findFunction(declaration.declarations, name_offset)) |found| return found;
+        if (declaration.declarations.len != 0) frames.append(std.heap.page_allocator, .{ .declarations = declaration.declarations }) catch return null;
     }
     return null;
 }
 
 fn findDeclaration(declarations: []const parser.Declaration, name_offset: usize) ?parser.Declaration {
-    for (declarations) |declaration| {
+    var frames: std.ArrayList(DeclarationFrame) = .empty;
+    defer frames.deinit(std.heap.page_allocator);
+    frames.append(std.heap.page_allocator, .{ .declarations = declarations }) catch return null;
+    while (frames.items.len != 0) {
+        const frame = &frames.items[frames.items.len - 1];
+        if (frame.index == frame.declarations.len) {
+            _ = frames.pop();
+            continue;
+        }
+        const declaration = frame.declarations[frame.index];
+        frame.index += 1;
         if (declaration.name_offset != null and declaration.name_offset.? == name_offset) return declaration;
-        if (findDeclaration(declaration.declarations, name_offset)) |found| return found;
+        if (declaration.declarations.len != 0) frames.append(std.heap.page_allocator, .{ .declarations = declaration.declarations }) catch return null;
     }
     return null;
 }
@@ -599,16 +624,32 @@ const Engine = struct {
     }
 
     fn visitDeclarations(self: *Engine, declarations: []const parser.Declaration, parent: usize) Allocator.Error!void {
-        for (declarations) |declaration| {
+        const Frame = struct {
+            declarations: []const parser.Declaration,
+            parent: usize,
+            index: usize = 0,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.allocator);
+        try frames.append(self.allocator, .{ .declarations = declarations, .parent = parent });
+        while (frames.items.len != 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (frame.index == frame.declarations.len) {
+                _ = frames.pop();
+                continue;
+            }
+            const declaration = frame.declarations[frame.index];
+            frame.index += 1;
+            const owner = frame.parent;
             if (declaration.kind == .class) {
                 const class_symbol = self.classSymbolFor(declaration);
-                const scope = try self.createScope(declaration.range, .class, parent);
+                const scope = try self.createScope(declaration.range, .class, owner);
                 try self.addSymbols(scope, class_symbol);
-                try self.visitDeclarations(declaration.declarations, scope);
+                try frames.append(self.allocator, .{ .declarations = declaration.declarations, .parent = scope });
                 continue;
             }
             if (declaration.kind == .function) {
-                const scope = try self.createScope(declaration.range, .function, parent);
+                const scope = try self.createScope(declaration.range, .function, owner);
                 try self.addParameters(scope, declaration.parameters);
                 if (declaration.body_range) |body| {
                     const nested = try lambdasIn(self.tokens, self.source, self.allocator, body.start.offset, body.end.offset);
@@ -621,7 +662,7 @@ const Engine = struct {
                 try self.addLambdas(declaration.range, scope);
                 continue;
             }
-            try self.addLambdas(declaration.range, parent);
+            try self.addLambdas(declaration.range, owner);
         }
     }
 
@@ -1441,6 +1482,26 @@ test "definition resolves parameters members and lambdas to their declaration" {
 
     const lambda_parameter = try definitionAt(arena.allocator(), document, sourceIndexOf(source, "return inner") + "return ".len);
     try expectDefinitionOffset(lambda_parameter, sourceIndexOf(source, "inner: int"));
+}
+
+test "deeply nested class declarations build without consuming the native stack" {
+    const depth = 2048;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    for (0..depth) |level| {
+        try source.appendNTimes(std.testing.allocator, '\t', level);
+        try source.appendSlice(std.testing.allocator, "class Nested:\n");
+    }
+    try source.appendNTimes(std.testing.allocator, '\t', depth);
+    try source.appendSlice(std.testing.allocator, "var leaf: int\n");
+
+    var store = documents.Store.init(std.testing.allocator);
+    defer store.deinit();
+    const document = try parseTestDocument(&store, source.items);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const definition = try definitionAt(arena.allocator(), document, sourceIndexOf(source.items, "leaf: int"));
+    try expectDefinitionOffset(definition, sourceIndexOf(source.items, "leaf: int"));
 }
 
 test "hover reports the declaration detail and kind of the resolved binding" {
