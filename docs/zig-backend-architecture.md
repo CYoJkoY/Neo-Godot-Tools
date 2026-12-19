@@ -2123,9 +2123,13 @@ later unreachable returns do not change its type. Across reachable branches, inf
 collected returns to agree. Missing or disagreeing branch results stay unknown.
 
 The LSP diagnostics path now adds a conservative engine-aware assignment check. It reports only
-explicitly typed variables and constants whose initializer is a recognized literal or an embedded
-engine constructor. Typed function parameters with default values use the same check. It uses the
-selected engine catalog for inheritance and accepts integer to floating point promotion and `null`
+explicitly typed variables and constants whose initializer is a recognized literal, embedded engine
+constructor, global engine function, or a fully known chain of engine members. Member calls and
+properties are resolved iteratively through the selected engine catalog, including inherited members
+and grouped expressions such as `(Vector2(...).normalized()).x`; the type of a constructor prefix is
+never treated as the type of a larger expression if an operator, subscript, unknown call, or
+unresolved member intervenes. Typed function parameters with default values use the same check. It
+uses the selected engine catalog for inheritance and accepts integer to floating point promotion and `null`
 for object classes. Literal `Array[T]` and `Dictionary[K, V]` initializers are checked element by
 element (and key by key), including nested containers, with an explicit work stack so nesting is
 bounded by the source rather than a fixed depth; entries whose type cannot be proven are skipped.
@@ -2134,8 +2138,9 @@ of the digits (`.5`, `1.`) and a signed exponent (`1e3`, `-2.5E+4`), so a float 
 is reported instead of staying silent. A plain integer without a point or exponent is still `int`.
 Global engine functions of the embedded catalog resolve to their declared return type
 (`len("text")` is `int`, `char(65)` is `String`), except `Variant` and `void` results and names the
-script itself declares, which would shadow the global function. The same applies to parameter
-defaults. Calls through user code, aliases, untyped containers and other expressions remain
+script itself declares, which would shadow the global function. Member methods with `Variant` or
+`void` results, overloaded members with conflicting return types, and unknown members remain
+unresolved. Calls through user code, aliases, untyped containers and other expressions remain
 unresolved so the official server can provide the richer diagnosis without speculative native
 errors. This is an incremental type-checking slice, not a replacement for the engine analyzer.
 

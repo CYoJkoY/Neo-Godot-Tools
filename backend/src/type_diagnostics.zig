@@ -1,6 +1,8 @@
 const std = @import("std");
 const parser = @import("parser.zig");
 const engine_api = @import("engine_api.zig");
+const lexer = @import("lexer.zig");
+const receiver_expression = @import("receiver_expression.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -200,33 +202,121 @@ const Context = struct {
         return false;
     }
 
-    fn actualType(self: *const Context, value: []const u16, ascii_name: *[128]u8) ?[]const u8 {
+    fn tokenName(source: []const u16, token: lexer.Token, buffer: *[128]u8) ?[]const u8 {
+        if (token.end > source.len) return null;
+        const text = source[token.start..token.end];
+        if (text.len > buffer.len) return null;
+        for (text, 0..) |unit, index| {
+            if (unit > 127) return null;
+            buffer[index] = @intCast(unit);
+        }
+        return buffer[0..text.len];
+    }
+
+    fn memberType(self: *const Context, owner: []const u8, name: []const u8, called: bool) ?[]const u8 {
+        var ancestors = engine_api.ancestors(self.input.api, owner);
+        while (ancestors.next()) |class| {
+            var result: ?[]const u8 = null;
+            var found = false;
+            for (class.members) |member| {
+                if (!std.mem.eql(u8, member.name, name)) continue;
+                found = true;
+                const candidate = if (called) candidate: {
+                    if (!std.mem.eql(u8, member.kind, "function")) return null;
+                    break :candidate member.returnType orelse return null;
+                } else candidate: {
+                    if (!std.mem.eql(u8, member.kind, "variable") and !std.mem.eql(u8, member.kind, "constant")) return null;
+                    break :candidate member.type orelse return null;
+                };
+                if (std.mem.eql(u8, candidate, "Variant") or std.mem.eql(u8, candidate, "void")) return null;
+                if (result) |previous| if (!std.mem.eql(u8, previous, candidate)) return null;
+                result = candidate;
+            }
+            if (found) return result;
+        }
+        return null;
+    }
+
+    fn actualType(self: *const Context, value: []const u16) Allocator.Error!?[]const u8 {
         const expression = trim(value);
         if (asciiEquals(expression, "null")) return "__null";
         if (asciiEquals(expression, "true") or asciiEquals(expression, "false")) return "bool";
-        if (expression.len >= 2 and expression[0] == '"' and expression[expression.len - 1] == '"') return "String";
-        if (expression.len >= 2 and (expression[0] == '&' or expression[0] == '^') and expression[1] == '"') return "StringName";
         if (isInteger(expression)) return "int";
         if (isFloat(expression)) return "float";
-        const open = for (expression, 0..) |unit, index| {
-            if (unit == '(') break index;
-        } else return null;
-        if (open == 0) return null;
-        const name = trim(expression[0..open]);
-        if (name.len > ascii_name.len) return null;
-        for (name, 0..) |unit, index| {
-            if (unit > 127) return null;
-            ascii_name[index] = @intCast(unit);
+        const tokens = try lexer.lex(self.allocator, expression);
+        defer self.allocator.free(tokens);
+        var tree = try receiver_expression.between(self.allocator, expression, tokens, .{ .start = 0, .end = tokens.len - 1 }) orelse return null;
+        defer tree.deinit();
+        const Access = struct { name: usize, called: bool };
+        var accesses: std.ArrayList(Access) = .empty;
+        defer accesses.deinit(self.allocator);
+        var current = tree.root;
+        var buffer: [128]u8 = undefined;
+        var actual: []const u8 = atom: while (true) {
+            const node = tree.nodes.items[current];
+            switch (node.value) {
+                .group => |inner| current = inner,
+                .member => |access| {
+                    try accesses.append(self.allocator, .{ .name = access.name, .called = false });
+                    current = access.base;
+                },
+                .call => |callee| {
+                    const target = tree.nodes.items[callee];
+                    switch (target.value) {
+                        .name => |index| {
+                            const name = tokenName(expression, tokens[index], &buffer) orelse return null;
+                            if (self.declaresName(name)) return null;
+                            if (engine_api.builtinType(self.input.api, name)) |class| break :atom class.name;
+                            const function = engine_api.global(self.input.api, name) orelse return null;
+                            if (!std.mem.eql(u8, function.kind, "function")) return null;
+                            const result = function.returnType orelse return null;
+                            if (std.mem.eql(u8, result, "Variant") or std.mem.eql(u8, result, "void")) return null;
+                            break :atom result;
+                        },
+                        .member => |access| {
+                            const name = tokenName(expression, tokens[access.name], &buffer) orelse return null;
+                            if (std.mem.eql(u8, name, "new")) {
+                                const base = tree.nodes.items[access.base];
+                                if (base.value != .name) return null;
+                                const owner = tokenName(expression, tokens[base.value.name], &buffer) orelse return null;
+                                if (self.declaresName(owner)) return null;
+                                const class = engine_api.findClass(self.input.api, owner) orelse return null;
+                                if (!engine_api.isSubclass(self.input.api, class.name, "Object")) return null;
+                                break :atom class.name;
+                            }
+                            try accesses.append(self.allocator, .{ .name = access.name, .called = true });
+                            current = access.base;
+                        },
+                        else => return null,
+                    }
+                },
+                .literal => |index| {
+                    const token = tokens[index];
+                    if (token.end > expression.len) return null;
+                    const text = expression[token.start..token.end];
+                    if (token.kind == .string) {
+                        if (text.len < 2 or text[text.len - 1] != text[0]) return null;
+                        if (node.start < index) {
+                            const prefix = expression[tokens[node.start].start..tokens[node.start].end];
+                            if (asciiEquals(prefix, "&")) break :atom "StringName";
+                            if (asciiEquals(prefix, "^") or asciiEquals(prefix, "@")) break :atom "NodePath";
+                        }
+                        break :atom "String";
+                    }
+                    if (asciiEquals(text, "null")) break :atom "__null";
+                    if (asciiEquals(text, "true") or asciiEquals(text, "false")) break :atom "bool";
+                    if (isInteger(text)) break :atom "int";
+                    if (isFloat(text)) break :atom "float";
+                    return null;
+                },
+                else => return null,
+            }
+        };
+        while (accesses.pop()) |access| {
+            const name = tokenName(expression, tokens[access.name], &buffer) orelse return null;
+            actual = self.memberType(actual, name, access.called) orelse return null;
         }
-        var class_name = ascii_name[0..name.len];
-        if (std.mem.endsWith(u8, class_name, ".new")) class_name = class_name[0 .. class_name.len - 4];
-        if (engine_api.findClass(self.input.api, class_name) != null) return class_name;
-        if (self.declaresName(class_name)) return null;
-        const function = engine_api.global(self.input.api, class_name) orelse return null;
-        if (!std.mem.eql(u8, function.kind, "function")) return null;
-        const return_type = function.returnType orelse return null;
-        if (std.mem.eql(u8, return_type, "Variant") or std.mem.eql(u8, return_type, "void")) return null;
-        return return_type;
+        return actual;
     }
 
     fn compatible(self: *const Context, expected_units: []const u16, actual: []const u8) bool {
@@ -293,8 +383,7 @@ const Context = struct {
                     }
                 }
             }
-            var actual_name: [128]u8 = undefined;
-            const actual = self.actualType(task.expression, &actual_name) orelse continue;
+            const actual = try self.actualType(task.expression) orelse continue;
             if (self.compatible(task.expected, actual)) continue;
             try self.diagnostics.append(self.allocator, .{
             .code = "godot/type-incompatible-assignment",
@@ -363,6 +452,51 @@ test "checks known global engine function return types" {
     defer std.testing.allocator.free(diagnostics);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
     try std.testing.expectEqual(@as(usize, 2), diagnostics[0].range.start.line);
+}
+
+test "checks complete engine member chains in both catalog generations" {
+    @setEvalBranchQuota(10_000);
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "var magnitude: float = Vector2(1, 2).length()\n" ++
+            "var component: float = (Vector2(1, 2).normalized()).x\n" ++
+            "var count: int = char(65).to_upper().length()\n" ++
+            "var label: String = Node.new().get_class()\n" ++
+            "var quoted: int = 'text'.length()\n" ++
+            "var invalid: String = Vector2(1, 2).length()\n" ++
+            "var invalid_member_chain: String = char(65).length()\n",
+    );
+    for ([_]bool{ true, false }) |godot3| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const parsed = try parser.parse(arena.allocator(), source);
+        const catalog = try engine_api.load(arena.allocator(), godot3);
+        const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+        defer std.testing.allocator.free(diagnostics);
+        try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+        try std.testing.expectEqual(@as(usize, 5), diagnostics[0].range.start.line);
+        try std.testing.expectEqual(@as(usize, 6), diagnostics[1].range.start.line);
+    }
+}
+
+test "does not mistake a constructor prefix for a complete expression type" {
+    @setEvalBranchQuota(10_000);
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "var unknown: int = Vector2().unknown_method()\n" ++
+            "var dynamic: int = Node.new().get(\"value\")\n" ++
+            "var operator: int = Vector2() + runtime_value\n" ++
+            "var subscript: int = Vector2()[runtime_index]\n" ++
+            "var literal_operator: int = \"text\" + runtime_text + \"end\"\n" ++
+            "var user_call: int = make_vector().length()\n" ++
+            "var void_result: int = Node.new().queue_free()\n" ++
+            "var method_value: int = Vector2().length\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics.len);
 }
 
 test "recognizes exponent and edge-decimal float literals" {
