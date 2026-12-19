@@ -869,14 +869,14 @@ pub const Store = struct {
         return null;
     }
 
-    fn scriptMemberValue(self: *Store, target: Key, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn scriptMemberValue(self: *Store, target: Key, api: ?engine_api.Api, depth: usize, pending: ?*?BindingCall) Allocator.Error!?Value {
         if (depth >= self.resolutionDepth()) return null;
         const file = self.fileFor(target.file) orelse return null;
         const declaration = findDeclaration(file.document.parsed.script.declarations, target.offset) orelse return null;
         if (declaration.kind == .class) return self.valueForScript(target, api, depth + 1);
         if (declaration.kind != .variable and declaration.kind != .constant) return null;
         for (file.snapshot.tokens, 0..) |token, index| {
-            if (token.start == target.offset) return try self.valueReceiver(file, index, api, depth + 1);
+            if (token.start == target.offset) return try self.valueReceiver(file, index, api, depth + 1, pending);
         }
         return null;
     }
@@ -2336,7 +2336,7 @@ pub const Store = struct {
         return catalogValue(literal.type_name, api orelse return null);
     }
 
-    fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
+    fn valueReceiver(self: *Store, file: *const File, index: usize, api: ?engine_api.Api, depth: usize, pending: ?*?BindingCall) Allocator.Error!?Value {
         if (depth >= self.resolutionDepth() or index >= file.snapshot.tokens.len) return null;
         const current_file = file;
         var current_index = index;
@@ -2371,6 +2371,11 @@ pub const Store = struct {
                         break;
                     }
                     current_index = alias_index;
+                    if (pending) |binding| {
+                        binding.* = .{ .target = target, .depth = depth + 1 };
+                        tree.deinit();
+                        return null;
+                    }
                     const value = try self.expressionValue(current_file, &tree, tree.root, api, depth + 1);
                     tree.deinit();
                     return value;
@@ -2386,6 +2391,11 @@ pub const Store = struct {
                         break;
                     }
                 }
+                if (pending) |binding| {
+                    binding.* = .{ .target = target, .depth = depth + 1 };
+                    tree.deinit();
+                    return null;
+                }
                 const value = try self.expressionValue(current_file, &tree, tree.root, api, depth + 1);
                 tree.deinit();
                 return value;
@@ -2400,7 +2410,7 @@ pub const Store = struct {
         }
         const name = text(current_file, current_index);
         const key = std.mem.sliceAsBytes(name);
-        if (scopeBaseMember(self, current_file, scope_owner, name)) |target| return try self.scriptMemberValue(target, api, depth + 1);
+        if (scopeBaseMember(self, current_file, scope_owner, name)) |target| return try self.scriptMemberValue(target, api, depth + 1, pending);
         if (self.globalOwner(name)) |owner| return self.valueForScript(owner, api, depth + 1);
         if (self.classes.contains(key)) return null;
         const catalog = api orelse return null;
@@ -2642,7 +2652,7 @@ pub const Store = struct {
         return .{ .native = class.name };
     }
 
-    fn memberValue(self: *Store, base: Value, name: []const u16, call: ?*?FunctionCall, literal: ?*?LiteralCall, api: ?engine_api.Api, recursion: usize) Allocator.Error!?Value {
+    fn memberValue(self: *Store, base: Value, name: []const u16, call: ?*?FunctionCall, literal: ?*?LiteralCall, api: ?engine_api.Api, recursion: usize, binding: ?*?BindingCall) Allocator.Error!?Value {
         const called = call != null;
         if (!called and base.literal != null) {
             if (literal) |pending| {
@@ -2668,7 +2678,7 @@ pub const Store = struct {
                 pending.* = .{ .target = target, .depth = recursion + 1 };
                 return null;
             }
-            return self.scriptMemberValue(target, api, recursion + 1);
+            return self.scriptMemberValue(target, api, recursion + 1, binding);
         };
         const catalog = api orelse return null;
         var walk = engine_api.ancestors(catalog, base.native orelse return null);
@@ -2803,9 +2813,11 @@ pub const Store = struct {
 
     const FunctionCall = struct { target: Key, depth: usize };
 
+    const BindingCall = struct { target: Key, depth: usize };
+
     const ConstructorCall = struct { node: usize, class: engine_api.Class, depth: usize };
 
-    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall, constructor: ConstructorCall, literal: LiteralCall };
+    const ExpressionResult = union(enum) { value: ?Value, call: FunctionCall, constructor: ConstructorCall, literal: LiteralCall, binding: BindingCall };
 
     const ExpressionState = struct {
         frames: std.ArrayList(ExpressionFrame) = .empty,
@@ -2873,12 +2885,14 @@ pub const Store = struct {
         function: FunctionFrame,
         constructor: ConstructorFrame,
         literal: LiteralFrame,
+        binding: BindingFrame,
 
         fn deinit(frame: *EvaluationFrame, store: *Store) void {
             switch (frame.*) {
                 .function => |*function| function.deinit(store),
                 .constructor => |*constructor| constructor.deinit(store.allocator),
                 .literal => |*literal| literal.deinit(store.allocator),
+                .binding => |*binding| binding.deinit(store),
             }
         }
 
@@ -2888,6 +2902,33 @@ pub const Store = struct {
             };
         }
     };
+
+    const BindingFrame = struct {
+        target: Key,
+        file: *const File,
+        tree: receiver_expression.Tree,
+        expression: ExpressionState,
+
+        fn deinit(frame: *BindingFrame, store: *Store) void {
+            frame.expression.deinit(store.allocator);
+            frame.tree.deinit();
+            _ = store.active_value_inferences.remove(frame.target);
+        }
+    };
+
+    fn beginBinding(self: *Store, call: BindingCall) Allocator.Error!?BindingFrame {
+        if (call.depth >= self.resolutionDepth() or self.active_value_inferences.contains(call.target)) return null;
+        const file = self.fileFor(call.target.file) orelse return null;
+        for (file.snapshot.tokens, 0..) |token, index| {
+            if (token.start != call.target.offset) continue;
+            if (!is(file, index + 1, "=") and !is(file, index + 1, ":=")) return null;
+            var tree = try receiver_expression.initializer(self.allocator, file.document.source, file.snapshot.tokens, index + 2) orelse return null;
+            errdefer tree.deinit();
+            try self.active_value_inferences.put(self.allocator, call.target, {});
+            return .{ .target = call.target, .file = file, .tree = tree, .expression = .{ .index = tree.root, .steps = call.depth } };
+        }
+        return null;
+    }
 
     fn beginFunction(self: *Store, call: FunctionCall, api: ?engine_api.Api, value: *?Value) Allocator.Error!?FunctionFrame {
         value.* = null;
@@ -2928,11 +2969,13 @@ pub const Store = struct {
                 .function => |*item| item.file,
                 .constructor => |*item| item.file,
                 .literal => |*item| item.file,
+                .binding => |*item| item.file,
             } else file;
             const current_tree = if (current) |frame| switch (frame.*) {
                 .function => |*item| &item.tree,
                 .constructor => |*item| &item.tree,
                 .literal => |*item| &item.tree,
+                .binding => |*item| &item.tree,
             } else tree;
             const result = try self.advanceExpression(current_file, current_tree, api, state);
             switch (result) {
@@ -2957,6 +3000,13 @@ pub const Store = struct {
                         try evaluations.append(self.allocator, child);
                     }
                 },
+                .binding => |call| {
+                    if (try self.beginBinding(call)) |frame| {
+                        var child: EvaluationFrame = .{ .binding = frame };
+                        errdefer child.deinit(self);
+                        try evaluations.append(self.allocator, child);
+                    }
+                },
                 .value => |value| {
                     const evaluation = current orelse return value;
                     var inferred: ?Value = null;
@@ -2966,6 +3016,7 @@ pub const Store = struct {
                             if (try self.nextConstructorArgument(frame, api.?, &inferred)) continue;
                         },
                         .literal => inferred = value,
+                        .binding => inferred = value,
                         .function => |*frame| if (value != null and (frame.inferred == null or std.meta.eql(frame.inferred, value))) {
                             inferred = value;
                             if (frame.next_return < frame.flow.returns.items.len) {
@@ -3016,6 +3067,7 @@ pub const Store = struct {
         var call: ?FunctionCall = null;
         var constructor: ?ConstructorCall = null;
         var literal_call: ?LiteralCall = null;
+        var binding: ?BindingCall = null;
         defer {
             state.index = index;
             state.steps = steps;
@@ -3056,18 +3108,20 @@ pub const Store = struct {
                             }
                             var without_literal = base;
                             without_literal.literal = null;
-                            value = if (operation == .member) try self.memberValue(without_literal, text(file, operation.member.name), null, null, api, steps + 1) else null;
+                            value = if (operation == .member) try self.memberValue(without_literal, text(file, operation.member.name), null, null, api, steps + 1, &binding) else null;
+                            if (binding) |pending| return .{ .binding = pending };
                             continue;
                         }
                     };
                     value = switch (operation) {
-                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, &literal_call, api, steps + 1) else null,
+                        .member => |access| if (value) |base| try self.memberValue(base, text(file, access.name), null, &literal_call, api, steps + 1, &binding) else null,
                         .subscript => |access| if (value) |base| try self.subscriptValue(file, tree, access.index, base, &literal_call, api, steps) else null,
                         .call => if (value) |base| try self.calledMemberValue(file, tree, suffix, base, api, steps, &call) else null,
                         else => unreachable,
                     };
                     if (call) |pending| return .{ .call = pending };
                     if (literal_call) |pending| return .{ .literal = pending };
+                    if (binding) |pending| return .{ .binding = pending };
                 }
                 const frame = frames.pop() orelse return .{ .value = value };
                 switch (frame) {
@@ -3075,7 +3129,8 @@ pub const Store = struct {
                         floor = pending.floor;
                         steps = pending.steps;
                         if (value == null) if (pending.fallback) |fallback| {
-                            value = try self.memberValue(.{ .native = fallback.native }, text(file, fallback.name), null, null, api, steps + 1);
+                            value = try self.memberValue(.{ .native = fallback.native }, text(file, fallback.name), null, null, api, steps + 1, &binding);
+                            if (binding) |pending_binding| return .{ .binding = pending_binding };
                         };
                     },
                     .binary => |pending| {
@@ -3126,10 +3181,11 @@ pub const Store = struct {
                     },
                     .call => |callee| {
                         if (tree.nodes.items[callee].value != .member) {
-                            value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor);
+                            value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor, &binding);
                             have_value = true;
                             if (call) |pending| return .{ .call = pending };
                             if (constructor) |pending| return .{ .constructor = pending };
+                            if (binding) |pending| return .{ .binding = pending };
                             break :scan;
                         }
                         const access = tree.nodes.items[callee].value.member;
@@ -3180,8 +3236,9 @@ pub const Store = struct {
                         steps += 1;
                     },
                     else => {
-                        value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor);
+                        value = try self.expressionAtomValue(file, tree, index, api, steps, &call, &constructor, &binding);
                         have_value = true;
+                        if (binding) |pending| return .{ .binding = pending };
                         break :scan;
                     },
                 }
@@ -3349,12 +3406,12 @@ pub const Store = struct {
             if (base.script) |script| if (self.member(script, text(file, access.name), 0) != null) return null;
             return if (base.element == null) base else null;
         }
-        return self.memberValue(base, text(file, access.name), call, null, api, depth + 1);
+        return self.memberValue(base, text(file, access.name), call, null, api, depth + 1, null);
     }
 
-    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall, constructor: *?ConstructorCall) Allocator.Error!?Value {
+    fn expressionAtomValue(self: *Store, file: *const File, tree: *const receiver_expression.Tree, node_index: usize, api: ?engine_api.Api, depth: usize, call: *?FunctionCall, constructor: *?ConstructorCall, binding: *?BindingCall) Allocator.Error!?Value {
         switch (tree.nodes.items[node_index].value) {
-            .name => |index| return self.valueReceiver(file, index, api, depth + 1),
+            .name => |index| return self.valueReceiver(file, index, api, depth + 1, binding),
             .literal => |index| return literalValue(file, index, api orelse return null),
             .node_path => |bounds| {
                 const path = (try self.nodePathUnits(file, bounds)) orelse return null;
@@ -3408,7 +3465,7 @@ pub const Store = struct {
                     }
                     const script = enclosingClass(file, file.snapshot.tokens[index].start);
                     if (self.member(script, text(file, index), 0)) |target| {
-                        if (file.snapshot.declarations[index]) |binding| if (target.file != file.id or binding != target.offset) return null;
+                        if (file.snapshot.declarations[index]) |declared| if (target.file != file.id or declared != target.offset) return null;
                         call.* = .{ .target = target, .depth = depth + 1 };
                         return null;
                     }
@@ -3440,7 +3497,7 @@ pub const Store = struct {
                             }
                         }
                     }
-                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), call, null, api, depth + 1);
+                    return self.memberValue(self.valueForScript(script, api, depth + 1), text(file, index), call, null, api, depth + 1, null);
                 },
                 else => return null,
             },
@@ -8356,6 +8413,48 @@ test "long local value alias chains resolve without consuming the native stack" 
     const context = try store.nativeContext("file:///aliases.gd", offset, catalog.value);
     try std.testing.expect(context.member);
     try std.testing.expectEqualStrings("Node", context.owner.?);
+}
+
+test "non-alias initializer chains resolve without consuming the native stack" {
+    const allocator = std.testing.allocator;
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(allocator);
+        defer store.deinit();
+        const links = 1024;
+        var source: std.ArrayList(u16) = .empty;
+        defer source.deinit(allocator);
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvar value0 = 1\n"));
+        for (1..links) |index| {
+            const line = try std.fmt.allocPrint(allocator, "\tvar value{d} = +value{d}\n", .{ index, index - 1 });
+            defer allocator.free(line);
+            const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, line);
+            defer allocator.free(units);
+            try source.appendSlice(allocator, units);
+        }
+        try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\tvalue1023.probe\n"));
+        try store.put(1, "file:///initializers.gd", source.items);
+        const offset = std.mem.indexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("probe")).?;
+        const context = try store.nativeContext("file:///initializers.gd", offset, catalog.value);
+        try std.testing.expect(context.member);
+        try std.testing.expectEqualStrings("int", context.owner.?);
+    }
+}
+
+test "cyclic non-alias initializers stay conservative" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, "func run():\n\tvar first = +second\n\tvar second = +first\n\tfirst.probe\n");
+    defer allocator.free(source);
+    try store.put(1, "file:///cyclic.gd", source);
+    const offset = std.mem.indexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("probe")).?;
+    const context = try store.nativeContext("file:///cyclic.gd", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expect(context.owner == null);
 }
 
 test "long self member alias chains resolve without consuming the native stack" {

@@ -1891,7 +1891,10 @@ from literals in its current expression tree, selection reuses that tree and sus
 suffixes on the same evaluation stack. A regression test covers 512 alternating dictionary member
 and array subscript accesses. Direct `self.member` value aliases are folded by the same iterative binding
 walk as bare aliases, so long chains of class members do not consume the native stack. Non-alias
-member/value lookups can still recurse through workspace resolution. Literal member and subscript lookups
+member/value initializer lookups now suspend the current expression and evaluate the declaration
+initializer on the same allocator-backed expression stack. Active declaration tracking stops
+non-alias initializer cycles; regression tests resolve 1,024 unary-operator initializers under both
+Godot profiles and keep a cyclic pair unresolved. Literal member and subscript lookups
 across expression trees suspend the current expression
 and evaluate the selected element on the same allocator-backed stack as script returns. Subscript string
 keys are decoded in the caller's expression tree before selecting from the declaring literal. A regression
