@@ -643,13 +643,38 @@ pub const Store = struct {
     }
 
     fn findDeclaration(declarations: []const parser.Declaration, offset: usize) ?parser.Declaration {
-        for (declarations) |declaration| {
-            if (declaration.name_offset == offset) return declaration;
-            if (declaration.kind == .class and declaration.range.start.offset <= offset and offset < declaration.range.end.offset) {
-                if (findDeclaration(declaration.declarations, offset)) |nested| return nested;
+        var current = declarations;
+        while (true) {
+            var nested: ?[]const parser.Declaration = null;
+            for (current) |declaration| {
+                if (declaration.name_offset == offset) return declaration;
+                if (declaration.kind == .class and declaration.range.start.offset <= offset and offset < declaration.range.end.offset) {
+                    nested = declaration.declarations;
+                    break;
+                }
             }
+            current = nested orelse return null;
         }
-        return null;
+    }
+
+    test "nested declaration lookup is iterative beyond one thousand classes" {
+        const allocator = std.testing.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var source: std.ArrayList(u16) = .empty;
+        for (0..1100) |level| {
+            try source.appendNTimes(scratch, '\t', level);
+            const header = try std.fmt.allocPrint(scratch, "class Nested{d}:\n", .{level});
+            try source.appendSlice(scratch, try std.unicode.utf8ToUtf16LeAlloc(scratch, header));
+        }
+        const source_start = source.items.len;
+        try source.appendNTimes(scratch, '\t', 1100);
+        try source.appendSlice(scratch, std.unicode.utf8ToUtf16LeStringLiteral("var marker: int\n"));
+        const parsed = try parser.parse(scratch, source.items);
+        const declaration = findDeclaration(parsed.script.declarations, source_start + 1100 + 4) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(parser.Kind.variable, declaration.kind);
+        try std.testing.expectEqualStrings("marker", try std.unicode.utf16LeToUtf8Alloc(scratch, declaration.name.?));
     }
 
     const ClassScope = struct { symbol: ?usize };
