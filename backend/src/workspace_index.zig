@@ -5634,7 +5634,7 @@ test "dynamic factory branch frames grow past the former nesting limit" {
     }
 }
 
-test "deep dynamic factory chains stop conservatively before exhausting the native stack" {
+test "deep dynamic factory chains follow the source-derived call budget" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
     const widget = root ++ "/widget.gd";
@@ -5664,7 +5664,9 @@ test "deep dynamic factory chains stop conservatively before exhausting the nati
     try store.put(2, caller, source);
     const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
     const result = try store.query(store.revision, caller, offset, true, true);
-    try std.testing.expect(!result.resolved);
+    try std.testing.expect(result.resolved);
+    try std.testing.expectEqual(@as(usize, 1), result.locations.len);
+    try std.testing.expectEqualStrings(widget, result.locations[0].uri);
 }
 
 test "delayed node creation remains provable after a generation sync point" {

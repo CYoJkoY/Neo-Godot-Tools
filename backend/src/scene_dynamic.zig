@@ -334,8 +334,6 @@ pub fn analyze(allocator: std.mem.Allocator, file: u32, source: []const u16, tok
 }
 
 const Walk = struct {
-    const max_recursive_call_depth = 64;
-
     allocator: std.mem.Allocator,
     input: Input,
     resolver: ResolveHelper,
@@ -870,7 +868,7 @@ const Walk = struct {
     }
 
     fn enter(self: *Walk, start: Origin, depth: usize) std.mem.Allocator.Error!bool {
-        if (depth >= @min(self.token_budget, max_recursive_call_depth)) return false;
+        if (depth >= self.token_budget) return false;
         for (self.active.items[0..@min(depth, self.active.items.len)]) |ancestor| {
             if (ancestor.file == start.file and ancestor.index == start.index) return false;
         }
