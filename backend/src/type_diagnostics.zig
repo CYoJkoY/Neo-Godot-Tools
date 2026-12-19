@@ -345,10 +345,59 @@ const Context = struct {
     fn check(self: *Context, declaration: parser.Declaration) Allocator.Error!void {
         if (declaration.kind == .function) {
             for (declaration.parameters) |parameter| try self.checkValue(parameter.type_name, parameter.default_value, parameter.range);
+            try self.checkReturns(declaration);
             return;
         }
         if (declaration.kind != .variable and declaration.kind != .constant) return;
         try self.checkValue(declaration.type_name, declaration.value, declaration.range);
+    }
+
+    fn lineRange(source: []const u16, start: usize, end: usize) parser.Range {
+        var line: usize = 0;
+        var line_start: usize = 0;
+        var cursor: usize = 0;
+        while (cursor < start) : (cursor += 1) {
+            if (source[cursor] != '\n' and source[cursor] != '\r') continue;
+            if (source[cursor] == '\r' and cursor + 1 < source.len and source[cursor + 1] == '\n') cursor += 1;
+            line += 1;
+            line_start = cursor + 1;
+        }
+        const end_offset = @min(end, source.len);
+        return .{
+            .start = .{ .offset = start, .line = line, .character = start - line_start },
+            .end = .{ .offset = end_offset, .line = line, .character = end_offset - line_start },
+        };
+    }
+
+    fn returnExpression(line: []const u16) ?[]const u16 {
+        const value = trim(line);
+        if (value.len < 6 or !asciiEquals(value[0..6], "return")) return null;
+        if (value.len > 6 and value[6] != ' ' and value[6] != '\t') return null;
+        if (value.len == 6) return &.{};
+        return trim(value[6..]);
+    }
+
+    fn checkReturns(self: *Context, declaration: parser.Declaration) Allocator.Error!void {
+        const expected = declaration.return_type orelse return;
+        const body = declaration.body_range orelse return;
+        var line_start = body.start.offset;
+        const body_end = @min(body.end.offset, self.input.source.len);
+        while (line_start < body_end) {
+            var line_end = line_start;
+            while (line_end < body_end and self.input.source[line_end] != '\n' and self.input.source[line_end] != '\r') : (line_end += 1) {}
+            if (returnExpression(self.input.source[line_start..line_end])) |expression| {
+                if (expression.len != 0) if (try self.actualType(expression)) |actual| if (!self.compatible(expected, actual)) {
+                    try self.diagnostics.append(self.allocator, .{
+                        .code = "godot/type-incompatible-return",
+                        .message = "The returned value does not match the declared engine type.",
+                        .range = lineRange(self.input.source, line_start, line_end),
+                    });
+                };
+            }
+            line_start = line_end;
+            if (line_start < body_end and self.input.source[line_start] == '\r') line_start += 1;
+            if (line_start < body_end and self.input.source[line_start] == '\n') line_start += 1;
+        }
     }
 
     fn checkValue(self: *Context, annotation: ?[]const u16, initializer: ?[]const u16, range: parser.Range) Allocator.Error!void {
@@ -541,6 +590,29 @@ test "checks function parameter defaults against their annotations" {
     defer std.testing.allocator.free(diagnostics);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
     try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
+}
+
+test "checks explicit function returns against their annotations" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "func count() -> int:\n" ++
+            "    return 1.5\n" ++
+            "func node() -> Node:\n" ++
+            "    return Node2D.new()\n" ++
+            "func label() -> String:\n" ++
+            "    return 1\n" ++
+            "func dynamic() -> int:\n" ++
+            "    return make_value()\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+    try std.testing.expectEqualStrings("godot/type-incompatible-return", diagnostics[0].code);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics[0].range.start.line);
+    try std.testing.expectEqual(@as(usize, 5), diagnostics[1].range.start.line);
 }
 
 test "checks literal elements in typed arrays and dictionaries" {

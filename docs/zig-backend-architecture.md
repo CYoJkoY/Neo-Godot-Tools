@@ -2136,6 +2136,12 @@ bounded by the source rather than a fixed depth; entries whose type cannot be pr
 Float literals are recognized in every form the tokenizer accepts: a decimal point on either side
 of the digits (`.5`, `1.`) and a signed exponent (`1e3`, `-2.5E+4`), so a float assigned to an `int`
 is reported instead of staying silent. A plain integer without a point or exponent is still `int`.
+Functions with an explicit return annotation now use the same high-confidence check for each
+standalone `return` expression in their body. A recognized literal or complete engine expression
+that is incompatible with the annotation reports `godot/type-incompatible-return`; dynamic calls,
+locals and other unresolved expressions remain unknown so they can be diagnosed by the official
+server. `null` continues to be accepted for object return types, and `int` to `float` promotion
+is shared with variable and parameter checks.
 Global engine functions of the embedded catalog resolve to their declared return type
 (`len("text")` is `int`, `char(65)` is `String`), except `Variant` and `void` results and names the
 script itself declares, which would shadow the global function. Member methods with `Variant` or
