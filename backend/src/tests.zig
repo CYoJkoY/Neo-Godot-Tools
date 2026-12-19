@@ -8,6 +8,7 @@ test {
     _ = @import("control_flow.zig");
     _ = @import("container_literal.zig");
     _ = @import("return_diagnostics.zig");
+    _ = @import("type_diagnostics.zig");
     _ = @import("scalar_expression.zig");
     _ = @import("workspace_index.zig");
     _ = @import("formatter.zig");
