@@ -369,34 +369,42 @@ const Context = struct {
         };
     }
 
-    fn returnExpression(line: []const u16) ?[]const u16 {
-        const value = trim(line);
-        if (value.len < 6 or !asciiEquals(value[0..6], "return")) return null;
-        if (value.len > 6 and value[6] != ' ' and value[6] != '\t') return null;
-        if (value.len == 6) return &.{};
-        return trim(value[6..]);
-    }
-
     fn checkReturns(self: *Context, declaration: parser.Declaration) Allocator.Error!void {
         const expected = declaration.return_type orelse return;
         const body = declaration.body_range orelse return;
-        var line_start = body.start.offset;
+        const tokens = try lexer.lex(self.allocator, self.input.source);
+        defer self.allocator.free(tokens);
         const body_end = @min(body.end.offset, self.input.source.len);
-        while (line_start < body_end) {
-            var line_end = line_start;
-            while (line_end < body_end and self.input.source[line_end] != '\n' and self.input.source[line_end] != '\r') : (line_end += 1) {}
-            if (returnExpression(self.input.source[line_start..line_end])) |expression| {
-                if (expression.len != 0) if (try self.actualType(expression)) |actual| if (!self.compatible(expected, actual)) {
-                    try self.diagnostics.append(self.allocator, .{
-                        .code = "godot/type-incompatible-return",
-                        .message = "The returned value does not match the declared engine type.",
-                        .range = lineRange(self.input.source, line_start, line_end),
-                    });
-                };
+        for (tokens, 0..) |token, index| {
+            if (token.start < body.start.offset or token.end > body_end or token.kind != .identifier) continue;
+            if (token.end - token.start != 6 or !asciiEquals(self.input.source[token.start..token.end], "return")) continue;
+            var expression_end = token.end;
+            var cursor = index + 1;
+            var nesting: usize = 0;
+            while (cursor < tokens.len) : (cursor += 1) {
+                const next = tokens[cursor];
+                if (next.start >= body_end or next.kind == .eof) break;
+                if (next.kind == .newline) break;
+                const text = self.input.source[next.start..@min(next.end, self.input.source.len)];
+                if (next.kind == .punctuation) {
+                    if (asciiEquals(text, "(") or asciiEquals(text, "[") or asciiEquals(text, "{")) {
+                        nesting += 1;
+                    } else if (asciiEquals(text, ")") or asciiEquals(text, "]") or asciiEquals(text, "}")) {
+                        if (nesting > 0) nesting -= 1;
+                    } else if (nesting == 0 and asciiEquals(text, ";")) {
+                        break;
+                    }
+                }
+                expression_end = @min(next.end, body_end);
             }
-            line_start = line_end;
-            if (line_start < body_end and self.input.source[line_start] == '\r') line_start += 1;
-            if (line_start < body_end and self.input.source[line_start] == '\n') line_start += 1;
+            const expression = trim(self.input.source[token.end..expression_end]);
+            if (expression.len != 0) if (try self.actualType(expression)) |actual| if (!self.compatible(expected, actual)) {
+                try self.diagnostics.append(self.allocator, .{
+                    .code = "godot/type-incompatible-return",
+                    .message = "The returned value does not match the declared engine type.",
+                    .range = lineRange(self.input.source, token.start, expression_end),
+                });
+            };
         }
     }
 
@@ -613,6 +621,25 @@ test "checks explicit function returns against their annotations" {
     try std.testing.expectEqualStrings("godot/type-incompatible-return", diagnostics[0].code);
     try std.testing.expectEqual(@as(usize, 1), diagnostics[0].range.start.line);
     try std.testing.expectEqual(@as(usize, 5), diagnostics[1].range.start.line);
+}
+
+test "checks inline and semicolon separated returns" {
+    const source = std.unicode.utf8ToUtf16LeStringLiteral(
+        "func inline() -> int:\n" ++
+            "    if enabled: return 1.5\n" ++
+            "    return 1\n" ++
+            "func semicolon() -> String:\n" ++
+            "    return \"ok\"; return 2\n",
+    );
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try parser.parse(arena.allocator(), source);
+    const catalog = try engine_api.load(arena.allocator(), false);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = source, .script = parsed.script, .api = catalog.value });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics[0].range.start.line);
+    try std.testing.expectEqual(@as(usize, 4), diagnostics[1].range.start.line);
 }
 
 test "checks literal elements in typed arrays and dictionaries" {

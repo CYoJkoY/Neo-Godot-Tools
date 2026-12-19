@@ -2141,7 +2141,10 @@ standalone `return` expression in their body. A recognized literal or complete e
 that is incompatible with the annotation reports `godot/type-incompatible-return`; dynamic calls,
 locals and other unresolved expressions remain unknown so they can be diagnosed by the official
 server. `null` continues to be accepted for object return types, and `int` to `float` promotion
-is shared with variable and parameter checks.
+is shared with variable and parameter checks. Return scanning follows lexer tokens rather than only
+line starts, so inline suites (`if ready: return value`) and semicolon-separated returns are checked
+with the same expression inference; strings containing the word `return` are ignored. The reported
+range covers the return statement through its expression.
 Global engine functions of the embedded catalog resolve to their declared return type
 (`len("text")` is `int`, `char(65)` is `String`), except `Variant` and `void` results and names the
 script itself declares, which would shadow the global function. Member methods with `Variant` or
