@@ -4,11 +4,6 @@ const std = @import("std");
 /// the caller; an `integer` and a `float` are plain values.
 pub const Argument = union(enum) { string: []const u16, integer: i64, float: f64, boolean: bool };
 
-/// A conservative cap on the folded output. The engine would build the padded
-/// string in memory, so a format that asks for more is left unproven rather
-/// than allocating an unbounded buffer.
-const max_output = 1 << 16;
-
 /// The state `String::sprintf` keeps between a `%` and its directive. Every
 /// `%` resets it to these defaults.
 const Spec = struct {
@@ -32,8 +27,9 @@ const Spec = struct {
 /// Godot 3 and 32 in Godot 4, then padded back to the requested precision),
 /// because the engine rounds through the platform C library's `printf`,
 /// whose tie behavior is not ours to guess. `%v`, dynamic `*` width, the
-/// `%i` directive and argument-count mismatches stay unproven, as does a
-/// format longer than `max_output`.
+/// `%i` directive and argument-count mismatches stay unproven. Folded output
+/// grows through the caller's allocator; only `usize` arithmetic overflow or
+/// allocation failure prevents a result.
 ///
 /// Godot prints a negative integer as a sign followed by the magnitude in the
 /// requested base, so `%x` of -7 is `-7` rather than a two's complement, and
@@ -116,18 +112,16 @@ pub fn format(allocator: std.mem.Allocator, base: []const u16, arguments: []cons
     return try output.toOwnedSlice(allocator);
 }
 
-/// Grows a width or precision digit by digit, refusing values the output cap
-/// could never satisfy.
+/// Grows a width or precision digit by digit, refusing `usize` overflow.
 fn grow(value: usize, digit: usize) ?usize {
-    if (value > (max_output - digit) / 10) return null;
+    if (value > (std.math.maxInt(usize) - digit) / 10) return null;
     return value * 10 + digit;
 }
 
 /// Pads `text` to `width` with `character`, on the right when `left`.
 fn padOwned(allocator: std.mem.Allocator, text: []const u16, width: usize, character: u16, left: bool) std.mem.Allocator.Error!?[]const u16 {
     const padding = if (width > text.len) width - text.len else 0;
-    const total = text.len + padding;
-    if (total > max_output) return null;
+    const total = std.math.add(usize, text.len, padding) catch return null;
     const result = try allocator.alloc(u16, total);
     if (left) {
         @memcpy(result[0..text.len], text);
@@ -253,14 +247,14 @@ fn formattedFloat(allocator: std.mem.Allocator, argument: Argument, spec: Spec, 
     const buffer_limit: usize = if (godot3) 256 else 325;
     const text = (try exactFixed(allocator, @abs(value), printed_decimals, buffer_limit)) orelse return null;
     const extra = spec.min_decimals - printed_decimals;
-    if (text.len + extra > max_output) {
+    const total = std.math.add(usize, text.len, extra) catch {
         allocator.free(text);
         return null;
-    }
+    };
     var full = text;
     var padded: ?[]const u16 = null;
     if (extra > 0) {
-        const result = try allocator.alloc(u16, text.len + extra);
+        const result = try allocator.alloc(u16, total);
         @memcpy(result[0..text.len], text);
         @memset(result[text.len..], '0');
         padded = result;
@@ -650,6 +644,9 @@ test "format expressions keep unsupported directives and arity mismatches unprov
     try expectUnproven(false, literal("%s %s"), &.{.{ .string = literal("x") }});
     // A trailing percent is an incomplete format.
     try expectUnproven(false, literal("%"), &.{});
-    // A width beyond the output cap is not folded.
-    try expectUnproven(false, literal("%99999d"), &.{.{ .integer = 1 }});
+    const wide = try format(std.testing.allocator, literal("%99999d"), &.{.{ .integer = 1 }}, false);
+    defer std.testing.allocator.free(wide.?);
+    try std.testing.expectEqual(@as(usize, 99999), wide.?.len);
+    try std.testing.expectEqual(@as(u16, ' '), wide.?[0]);
+    try std.testing.expectEqual(@as(u16, '1'), wide.?[wide.?.len - 1]);
 }
