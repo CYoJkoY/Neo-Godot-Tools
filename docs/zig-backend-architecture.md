@@ -1949,7 +1949,9 @@ supported literal origin, unknown elements and `Variant` elements do not produce
 subscript on a scalar script receiver has no element owner. Declared element types propagate
 independently of index expressions, dictionary keys or container literal contents. Outside the
 typed-array methods listed above, container methods declared to return `Variant` leave the element
-unresolved. Literal dictionary selection recognizes `null` as a stable key alongside integer,
+unresolved. A regression follows a 1,024-level typed `Array` annotation through the matching
+`front()` chain to a `Control` member, so both annotation parsing and workspace queries are covered
+beyond shallow nested-container examples. Literal dictionary selection recognizes `null` as a stable key alongside integer,
 finite floating-point, boolean and decoded string keys in both Godot profiles; computed or otherwise
 unsupported key expressions remain unresolved. Floating-point keys compare only with another
 statically identical floating-point key; cross-type numeric key equivalence is not inferred.

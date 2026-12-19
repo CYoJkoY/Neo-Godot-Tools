@@ -4725,6 +4725,30 @@ test "typed containers retain element types across annotations native returns an
     }
 }
 
+test "deep typed container references resolve without consuming the native stack" {
+    const allocator = std.testing.allocator;
+    const catalog = try engine_api.load(allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    store.setGodot3(false);
+    const levels = 1024;
+    var source: std.ArrayList(u16) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar nested: "));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Array["));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("Control"));
+    for (0..levels) |_| try source.append(allocator, ']');
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral("\nfunc run():\n\tnested"));
+    for (0..levels) |_| try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".front()"));
+    try source.appendSlice(allocator, std.unicode.utf8ToUtf16LeStringLiteral(".show()\n"));
+    try store.put(1, "deep_containers", source.items);
+    const offset = std.mem.indexOf(u16, source.items, std.unicode.utf8ToUtf16LeStringLiteral("show")).?;
+    const context = try store.nativeContext("deep_containers", offset, catalog.value);
+    try std.testing.expect(context.member);
+    try std.testing.expectEqualStrings("Control", context.owner.?);
+}
+
 test "literal containers select exact elements through aliases nested keys and generation catalogs" {
     @setEvalBranchQuota(30000);
     inline for (.{ true, false }) |godot3| {
