@@ -2570,7 +2570,7 @@ pub const Store = struct {
                 return null;
             }
         }
-        if (called) if (try self.genericArrayMember(base, name, api)) |value| return value;
+        if (called) if (try self.genericArrayMember(base, name, api, recursion + 1)) |value| return value;
         // `dict.name` is element access for a Dictionary, so a typed entry
         // yields the value type when its key type can hold a string. A key
         // type that provably cannot (int, a script class) is an engine error.
@@ -2603,14 +2603,14 @@ pub const Store = struct {
         return null;
     }
 
-    fn genericArrayMember(self: *Store, base: Value, name: []const u16, api: ?engine_api.Api) Allocator.Error!?Value {
+    fn genericArrayMember(self: *Store, base: Value, name: []const u16, api: ?engine_api.Api, depth: usize) Allocator.Error!?Value {
         const godot3 = if (api) |catalog| std.mem.startsWith(u8, catalog.version, "3.") else self.godot3;
         if (godot3) return null;
         const element = base.element orelse return null;
         if (base.native == null or !std.mem.eql(u8, base.native.?, "Array")) return null;
         inline for (.{ "back", "front", "get", "max", "min", "pick_random", "pop_at", "pop_back", "pop_front" }) |method| {
             if (std.mem.eql(u16, name, std.unicode.utf8ToUtf16LeStringLiteral(method))) {
-                return self.referenceValue(element, api, 0);
+                return self.referenceValue(element, api, depth);
             }
         }
         return null;
@@ -3833,6 +3833,30 @@ test "generic array arguments satisfy array constructor parameters" {
         try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, "float", true);
     }
     try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("Array(1).size"), catalog.value, null, true);
+}
+
+test "generic array member resolution preserves the shared depth budget" {
+    const catalog = try engine_api.load(std.testing.allocator, false);
+    defer catalog.deinit();
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    const source = std.unicode.utf8ToUtf16LeStringLiteral("extends Node\nvar values: Array[Node]\n");
+    try store.put(1, "caller", source);
+    const file = store.files.get("caller").?;
+    const array_index = for (file.snapshot.tokens, 0..) |token, index| {
+        if (token.kind == .identifier and Store.is(&file, index, "Array")) break index;
+    } else return error.TestExpectedEqual;
+    const annotation = Store.typeAnnotation(std.testing.allocator, &file, array_index) orelse return error.TestExpectedEqual;
+    const element = annotation.element orelse return error.TestExpectedEqual;
+    const base: Store.Value = .{
+        .native = "Array",
+        .element = .{ .annotation = .{ .file = file.id, .index = element } },
+    };
+    const method = std.unicode.utf8ToUtf16LeStringLiteral("front");
+    const limit = store.resolutionDepth();
+    try std.testing.expect((try store.genericArrayMember(base, method, catalog.value, limit - 1)) == null);
+    const resolved = (try store.genericArrayMember(base, method, catalog.value, 0)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("Node", resolved.native.?);
 }
 
 test "native postfix inference follows method returns property chains and grouped initializers in both generations" {
