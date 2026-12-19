@@ -5609,6 +5609,39 @@ test "dynamic factory branch frames grow past the former nesting limit" {
     }
 }
 
+test "deep dynamic factory chains stop conservatively before exhausting the native stack" {
+    const allocator = std.testing.allocator;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const widget = root ++ "/widget.gd";
+    const caller = root ++ "/caller.gd";
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.setRoot(root);
+    try store.put(1, widget, std.unicode.utf8ToUtf16LeStringLiteral("extends Label\nvar marker: int\n"));
+    try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+        "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+        "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n");
+
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(allocator);
+    try script.appendSlice(allocator,
+        "extends Control\nfunc run():\n\tvar child = make_0()\n\tchild.name = \"Deep\"\n\tadd_child(child)\n\t$Deep.marker\n",
+    );
+    const chain_length = 256;
+    for (0..chain_length) |index| {
+        const function = try std.fmt.allocPrint(allocator, "func make_{d}():\n\treturn make_{d}()\n", .{ index, index + 1 });
+        defer allocator.free(function);
+        try script.appendSlice(allocator, function);
+    }
+    try script.appendSlice(allocator, "func make_256():\n\treturn preload(\"res://widget.gd\").new()\n");
+    const source = try std.unicode.utf8ToUtf16LeAlloc(allocator, script.items);
+    defer allocator.free(source);
+    try store.put(2, caller, source);
+    const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
+    const result = try store.query(store.revision, caller, offset, true, true);
+    try std.testing.expect(!result.resolved);
+}
+
 test "delayed node creation remains provable after a generation sync point" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
