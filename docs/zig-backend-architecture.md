@@ -1291,7 +1291,9 @@ nesting runs on an allocator-backed frame stack, so it grows with the source and
 instead of a fixed depth. Return positions, statement delimiter stacks and suite frames grow with
 the allocator rather than stopping at 128 returns or 32 delimiter pairs; allocation
 failures propagate and partial storage is released. This does not expand expression inference's
-separate recursion budget. Supported typed
+separate recursion budget. Nested class declarations are visited through an allocator-backed frame
+stack rather than recursive descent, so a 1,100-level nested class still reports the missing return
+at the leaf function instead of exhausting the native stack. Supported typed
 non-void functions with incomplete return coverage publish `godot3/missing-return` or
 `godot4/missing-return`; Godot 4's `_init` exception follows its analyzer. Unsupported suites do not
 produce speculative missing-return diagnostics. This is not a general control-flow graph or an

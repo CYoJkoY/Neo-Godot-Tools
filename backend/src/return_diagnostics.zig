@@ -44,10 +44,15 @@ const Context = struct {
         try self.diagnostics.append(self.allocator, .{ .code = rule.code, .message = rule.message, .range = .{ .start = position, .end = end } });
     }
 
-    fn declarations(self: *Context, items: []const parser.Declaration) std.mem.Allocator.Error!void {
-        for (items) |declaration| {
-            try self.checkFunction(declaration);
-            if (declaration.kind == .class) try self.declarations(declaration.declarations);
+    fn declarations(self: *Context, root: []const parser.Declaration) std.mem.Allocator.Error!void {
+        var pending: std.ArrayList([]const parser.Declaration) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |items| {
+            for (items) |declaration| {
+                try self.checkFunction(declaration);
+                if (declaration.kind == .class) try pending.append(self.allocator, declaration.declarations);
+            }
         }
     }
 };
@@ -129,4 +134,27 @@ test "typed return diagnostics retain coverage beyond 128 returns" {
         try std.testing.expectEqualStrings(rules.get(generation).code, diagnostics[0].code);
         try std.testing.expectEqual(@as(usize, 0), diagnostics[0].range.start.line);
     }
+}
+
+test "typed return diagnostics walk nested classes without native recursion" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    const depth = 1100;
+    for (0..depth) |level| {
+        try source.appendNTimes(std.testing.allocator, '\t', level);
+        try source.appendSlice(std.testing.allocator, "class Nested:\n");
+    }
+    try source.appendNTimes(std.testing.allocator, '\t', depth);
+    try source.appendSlice(std.testing.allocator, "func missing() -> Node:\n");
+    try source.appendNTimes(std.testing.allocator, '\t', depth + 1);
+    try source.appendSlice(std.testing.allocator, "pass\n");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const units = try std.unicode.utf8ToUtf16LeAlloc(arena.allocator(), source.items);
+    const parsed = try parser.parse(arena.allocator(), units);
+    const diagnostics = try analyze(std.testing.allocator, .{ .source = units, .script = parsed.script, .generation = .godot4 });
+    defer std.testing.allocator.free(diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+    try std.testing.expectEqualStrings("godot4/missing-return", diagnostics[0].code);
 }
