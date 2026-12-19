@@ -1618,7 +1618,9 @@ precision follow the engine's `String::sprintf`. Godot 4 counts Unicode code poi
 `%c` field widths, including non-BMP characters represented by two UTF-16 units in the backend;
 combining characters count separately. Godot 3 uses platform-dependent `wchar_t` strings, so a
 non-BMP string needing padding stays unproven, while unpadded strings and BMP padding still fold.
-Regression tests cover left/right padding and workspace definition lookup through a padded path.
+The folded result uses a growable allocator-backed buffer with no fixed 64 KiB ceiling; only
+allocation failure or `usize` overflow keeps a supported width unproven. Regression tests cover
+left/right padding, a 99,999-unit padded result and workspace definition lookup through a padded path.
 `%c` truncates finite float arguments toward zero
 before applying Godot 3's byte or Godot 4's Unicode scalar range. `%s` float arguments fold only when
 their decimal expansion needs no rounding (six fractional places in Godot 3, fourteen in Godot 4 for
