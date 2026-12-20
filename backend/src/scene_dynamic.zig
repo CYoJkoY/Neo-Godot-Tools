@@ -324,7 +324,7 @@ pub fn analyze(allocator: std.mem.Allocator, file: u32, source: []const u16, tok
     if (offset <= tokens[start].end) return result;
     var walk = Walk{ .allocator = allocator, .input = input, .resolver = resolver, .result = &result, .parameters = .empty, .token_budget = @max(resolver.files.budget, 1) };
     try walk.members(start);
-    result.complete = try walk.body(start, offset, 0);
+    result.complete = try walk.body(start, offset);
     // Queries only care whether the graph could change before the offset. When
     // the function never attaches a node up to that point, an unrelated
     // statement that cannot be modeled must not turn the result into an
@@ -338,20 +338,14 @@ const Walk = struct {
     input: Input,
     resolver: ResolveHelper,
     result: *Analysis,
-    /// Active helper ancestors for cycle detection. Storage grows with the
-    /// analyzed call chain; recursion is bounded by the source token count.
+    /// Active helper and factory ancestors, indexed by lookup depth.
     active: std.ArrayList(Origin) = .empty,
-    /// Helper bodies currently being walked, innermost last. An unconditional
-    /// `return` in one hands control back to its caller and ends the walk.
-    helper_stack: std.ArrayList(Origin) = .empty,
     /// Set by an unconditional `return` in a helper; the body loop consumes
     /// it at the level where it occurred.
     halted: bool = false,
     member_mode: bool = false,
     parameters: std.ArrayList(Parameter),
-    /// Workspace-wide token bound for helper depth. Cycle detection already
-    /// terminates a walk; this keeps a pathological chain from exhausting the
-    /// native stack.
+    /// Workspace-wide bound on nested lookups, independent of cycle detection.
     token_budget: usize = 1,
 
     const Parameter = struct {
@@ -447,7 +441,7 @@ const Walk = struct {
             const before_calls = self.result.calls.items.len;
             const before_touched = self.result.touched;
             self.member_mode = true;
-            const accepted = try self.statement(index, end, before, member_depth);
+            const accepted = try self.statement(index, end, before, member_depth, null);
             self.member_mode = false;
             if (accepted) continue;
             self.result.nodes.shrinkRetainingCapacity(before);
@@ -872,10 +866,14 @@ const Walk = struct {
         for (self.active.items[0..@min(depth, self.active.items.len)]) |ancestor| {
             if (ancestor.file == start.file and ancestor.index == start.index) return false;
         }
+        try self.recordAncestor(start, depth);
+        return true;
+    }
+
+    fn recordAncestor(self: *Walk, start: Origin, depth: usize) std.mem.Allocator.Error!void {
         try self.active.ensureTotalCapacity(self.allocator, depth + 1);
         while (self.active.items.len <= depth) self.active.appendAssumeCapacity(.{});
         self.active.items[depth] = start;
-        return true;
     }
 
     fn lineEnd(self: *const Walk, start: usize) usize {
@@ -2309,29 +2307,103 @@ const Walk = struct {
         return self.conditionTruth(begin + 1, colon);
     }
 
-    fn body(self: *Walk, start: usize, limit: ?usize, depth: usize) std.mem.Allocator.Error!bool {
-        if (!try self.enter(.{ .file = self.input.file, .index = start }, depth)) return false;
+    const BodyTarget = struct { input: Input, start: usize };
+
+    const BodyFrame = struct {
+        target: BodyTarget,
+        limit: ?usize,
+        depth: usize,
+        first: usize,
+        cursor: usize,
+        suites: std.ArrayList(Frame) = .empty,
+        snapshots: std.heap.ArenaAllocator,
+        unsettled: bool = false,
+        close_inline_suite: bool = false,
+
+        fn deinit(self: *BodyFrame, allocator: std.mem.Allocator) void {
+            self.suites.deinit(allocator);
+            self.snapshots.deinit();
+            if (self.depth != 0) allocator.free(self.target.input.bindings);
+        }
+    };
+
+    const BodyStep = union(enum) { done: bool, call: BodyTarget };
+
+    fn pushBody(self: *Walk, bodies: *std.ArrayList(BodyFrame), active_bodies: *std.AutoHashMapUnmanaged(Origin, void), target: BodyTarget, limit: ?usize) std.mem.Allocator.Error!bool {
+        const depth = bodies.items.len;
+        const caller = self.input;
+        self.input = target.input;
+        defer self.input = caller;
+        const header_end = self.lineEnd(target.start);
+        var frame = BodyFrame{
+            .target = target,
+            .limit = limit,
+            .depth = depth,
+            .first = self.result.nodes.items.len,
+            .cursor = header_end + 1,
+            .snapshots = .init(self.allocator),
+        };
+        var pushed = false;
+        defer if (!pushed) frame.deinit(self.allocator);
+        if (depth >= self.token_budget or (limit == null and !self.plainHeader(target.start, header_end))) return false;
+        const origin = Origin{ .file = target.input.file, .index = target.start };
+        const active = try active_bodies.getOrPut(self.allocator, origin);
+        if (active.found_existing) return false;
+        try self.recordAncestor(origin, depth);
+        try frame.suites.append(self.allocator, .{ .header_indent = target.input.tokens[target.start].indent });
+        try bodies.append(self.allocator, frame);
+        pushed = true;
+        return true;
+    }
+
+    fn body(self: *Walk, start: usize, limit: usize) std.mem.Allocator.Error!bool {
+        var bodies: std.ArrayList(BodyFrame) = .empty;
+        defer {
+            for (bodies.items) |*frame| frame.deinit(self.allocator);
+            bodies.deinit(self.allocator);
+        }
+        var active_bodies: std.AutoHashMapUnmanaged(Origin, void) = .empty;
+        defer active_bodies.deinit(self.allocator);
         const input = self.input;
+        defer self.input = input;
+        if (!try self.pushBody(&bodies, &active_bodies, .{ .input = input, .start = start }, limit)) return false;
+        while (bodies.items.len != 0) {
+            const frame = &bodies.items[bodies.items.len - 1];
+            self.input = frame.target.input;
+            switch (try self.advanceBody(frame)) {
+                .done => |accepted| {
+                    if (!accepted) return false;
+                    _ = active_bodies.remove(.{ .file = self.input.file, .index = frame.target.start });
+                    frame.deinit(self.allocator);
+                    _ = bodies.pop();
+                },
+                .call => |target| if (!try self.pushBody(&bodies, &active_bodies, target, null)) return false,
+            }
+        }
+        return true;
+    }
+
+    fn advanceBody(self: *Walk, state: *BodyFrame) std.mem.Allocator.Error!BodyStep {
+        const input = state.target.input;
         const tokens = input.tokens;
-        const first = self.result.nodes.items.len;
-        const header_end = self.lineEnd(start);
-        if (limit == null and !self.plainHeader(start, header_end)) return false;
-        var cursor = header_end + 1;
+        const start = state.target.start;
+        const limit = state.limit;
+        const depth = state.depth;
+        const first = state.first;
+        var cursor = state.cursor;
         // One frame per open suite, innermost last. A dead branch is skipped
         // line by line: `add_child` and renames mutate existing bindings in
         // place, so a provably unreachable statement cannot be replayed later.
         // A branch whose condition is undecidable is walked for the statements
         // inside it, but the chain is remembered as uncertain: a later
         // statement, or the body result, no longer trusts the attachment.
-        var frames: std.ArrayList(Frame) = .empty;
-        defer frames.deinit(self.allocator);
-        // Loop-entry snapshots are owned by this body and released on every
-        // return path, including a halted helper.
-        var snapshots = std.heap.ArenaAllocator.init(self.allocator);
-        defer snapshots.deinit();
-        try frames.append(self.allocator, .{ .header_indent = tokens[start].indent });
+        const frames = &state.suites;
         // Set when a chain that may or may not have run is closed.
-        var unsettled = false;
+        var unsettled = state.unsettled;
+        if (state.close_inline_suite) {
+            unsettled = self.popFrame(frames) or unsettled;
+            state.close_inline_suite = false;
+        }
         while (cursor < tokens.len and tokens[cursor].kind != .eof) {
             if (tokens[cursor].kind == .newline) {
                 cursor += 1;
@@ -2339,68 +2411,80 @@ const Walk = struct {
             }
             const begin = cursor;
             const indent = tokens[begin].indent;
-            if (limit) |offset| if (tokens[begin].start > offset) return stopped(frames, unsettled, indent);
-            if (indent <= tokens[start].indent) return self.finish(&frames, unsettled) and (limit != null or frames.items[0].suite_indent != 0);
+            if (limit) |offset| if (tokens[begin].start > offset) return .{ .done = stopped(frames.*, unsettled, indent) };
+            if (indent <= tokens[start].indent) return .{ .done = self.finish(frames, unsettled) and (limit != null or frames.items[0].suite_indent != 0) };
             // `elif`/`else` belong to the nearest open chain at their indent;
             // frames above it close, but the chain frame itself is reused.
             var sibling = false;
             if (input.is(begin, "elif") or input.is(begin, "else")) {
-                while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = self.popFrame(&frames) or unsettled;
+                while (frames.items.len > 1 and frames.items[frames.items.len - 1].header_indent > indent) unsettled = self.popFrame(frames) or unsettled;
                 sibling = frames.items[frames.items.len - 1].conditional and !frames.items[frames.items.len - 1].matching and !frames.items[frames.items.len - 1].loop and frames.items[frames.items.len - 1].header_indent == indent;
             }
             if (!sibling) {
-                while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = self.popFrame(&frames) or unsettled;
+                while (frames.items.len > 1 and indent <= frames.items[frames.items.len - 1].header_indent) unsettled = self.popFrame(frames) or unsettled;
                 const frame = &frames.items[frames.items.len - 1];
                 if (frame.dead and indent > frame.header_indent) {
                     while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
-                    if (limit) |offset| if (tokens[cursor - 1].end >= offset) return stopped(frames, unsettled, indent);
+                    if (limit) |offset| if (tokens[cursor - 1].end >= offset) return .{ .done = stopped(frames.*, unsettled, indent) };
                     continue;
                 }
                 if (frame.suite_indent == 0) {
-                    if (indent <= frame.header_indent) return false;
+                    if (indent <= frame.header_indent) return .{ .done = false };
                     frame.suite_indent = indent;
-                } else if (indent != frame.suite_indent) return false;
+                } else if (indent != frame.suite_indent) return .{ .done = false };
             } else {
                 // A branch header is a line of the enclosing suite.
-                if (frames.items[frames.items.len - 2].suite_indent != indent) return false;
+                if (frames.items[frames.items.len - 2].suite_indent != indent) return .{ .done = false };
             }
             while (cursor < tokens.len and tokens[cursor].kind != .newline and tokens[cursor].kind != .eof) : (cursor += 1) {}
-            if (limit) |offset| if (tokens[cursor - 1].end >= offset) return stopped(frames, unsettled, indent);
+            if (limit) |offset| if (tokens[cursor - 1].end >= offset) return .{ .done = stopped(frames.*, unsettled, indent) };
             if (input.is(begin, "match") and input.is(cursor - 1, ":")) {
                 try frames.append(self.allocator, .{ .header_indent = indent, .conditional = true, .matching = true });
                 continue;
             }
-            if (try self.loopHeader(begin, cursor, &frames, snapshots.allocator())) continue;
-            if (try self.pattern(begin, cursor, &frames)) |colon| {
+            if (try self.loopHeader(begin, cursor, frames, state.snapshots.allocator())) continue;
+            if (try self.pattern(begin, cursor, frames)) |colon| {
                 // A Godot 4 inline suite puts one statement after the pattern's
                 // colon. It runs only when the branch can run; a dead branch's
                 // statement is skipped exactly like the lines of its suite.
                 if (colon + 1 < cursor) {
                     if (!frames.items[frames.items.len - 1].dead) {
-                        if (!try self.statement(colon + 1, cursor, first, depth)) return false;
+                        var target: ?BodyTarget = null;
+                        if (!try self.statement(colon + 1, cursor, first, depth, &target)) return .{ .done = false };
+                        if (target) |callee| {
+                            state.cursor = cursor;
+                            state.unsettled = unsettled;
+                            state.close_inline_suite = true;
+                            return .{ .call = callee };
+                        }
                         if (self.halted) {
                             self.halted = false;
-                            return self.finish(&frames, unsettled);
+                            return .{ .done = self.finish(frames, unsettled) };
                         }
                     }
                     // The inline branch has no suite, so it closes right away
                     // and the chain state carries over to the next pattern.
-                    unsettled = self.popFrame(&frames) or unsettled;
+                    unsettled = self.popFrame(frames) or unsettled;
                 }
                 continue;
             }
-            if (try self.branch(begin, cursor, &frames)) continue;
-            if (!try self.statement(begin, cursor, first, depth)) return false;
+            if (try self.branch(begin, cursor, frames)) continue;
+            var target: ?BodyTarget = null;
+            if (!try self.statement(begin, cursor, first, depth, &target)) return .{ .done = false };
+            if (target) |callee| {
+                state.cursor = cursor;
+                state.unsettled = unsettled;
+                return .{ .call = callee };
+            }
             if (self.halted) {
                 self.halted = false;
-                return self.finish(&frames, unsettled);
+                return .{ .done = self.finish(frames, unsettled) };
             }
         }
         const top = frames.items[frames.items.len - 1];
         const awaiting_suite = top.suite_indent == 0 and top.conditional and !top.dead;
-        if (awaiting_suite) return false;
-        if (!self.finish(&frames, unsettled)) return false;
-        return limit != null or frames.items[0].suite_indent != 0;
+        if (awaiting_suite) return .{ .done = false };
+        return .{ .done = self.finish(frames, unsettled) and (limit != null or frames.items[0].suite_indent != 0) };
     }
 
     /// Closes every open suite at the end of a walk, so a loop's stability is
@@ -2758,7 +2842,7 @@ const Walk = struct {
         return true;
     }
 
-    fn statement(self: *Walk, begin: usize, end: usize, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+    fn statement(self: *Walk, begin: usize, end: usize, first: usize, depth: usize, target: ?*?BodyTarget) std.mem.Allocator.Error!bool {
         const input = self.input;
         const tokens = input.tokens;
         const result = self.result;
@@ -2789,17 +2873,15 @@ const Walk = struct {
         // An unconditional return in a helper ends its body: later statements
         // at the same level are unreachable, so the caller's graph stays as
         // established up to here.
-        if (self.helper_stack.items.len != 0 and input.is(begin, "return")) {
+        if (depth != 0 and !self.member_mode and input.is(begin, "return")) {
             self.halted = true;
             return true;
         }
         if (input.is(begin, "var") and begin + 1 < end and tokens[begin + 1].kind == .identifier) {
             if (input.localOnly(result, first, depth, begin + 1) != null) return false;
             // Re-declaring a helper parameter shadows the caller's binding.
-            if (self.helper_stack.items.len != 0) {
-                for (input.bindings) |binding| {
-                    if (binding.depth == depth and std.mem.eql(u16, input.text(binding.name), input.text(begin + 1))) return false;
-                }
+            for (input.bindings) |binding| {
+                if (binding.depth == depth and std.mem.eql(u16, input.text(binding.name), input.text(begin + 1))) return false;
             }
             var after_name = begin + 2;
             var annotation: ?receiver.Bounds = null;
@@ -3004,7 +3086,7 @@ const Walk = struct {
         }
         if (input.is(call, "remove_child")) return self.detach(end, call, parent, first, depth);
         if (input.is(call, "call_deferred")) return self.deferredAttach(end, call, begin, parent, first, depth);
-        if (!input.is(call, "add_child")) return self.helperCall(call, end, parent, first, depth);
+        if (!input.is(call, "add_child")) return self.prepareHelper(call, end, parent, first, depth, target orelse return false);
         return self.attach(end, call, parent, first, depth);
     }
 
@@ -3047,7 +3129,7 @@ const Walk = struct {
     /// helper parameter so the helper body sees it as its own local. A path
     /// argument can only serve as an attachment parent. Other argument
     /// expressions stay unproven.
-    fn helperCall(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
+    fn prepareHelper(self: *Walk, call: usize, end: usize, parent: []const u16, first: usize, depth: usize, prepared: *?BodyTarget) std.mem.Allocator.Error!bool {
         const caller = self.input;
         const result = self.result;
         if (parent.len != 0 or !caller.is(call + 1, "(")) return false;
@@ -3067,7 +3149,7 @@ const Walk = struct {
         const supplied = arguments.count() orelse return false;
         if (supplied > total and parameters.rest == null) return false;
         const bindings = try self.allocator.alloc(Binding, total);
-        defer self.allocator.free(bindings);
+        defer if (prepared.* == null) self.allocator.free(bindings);
         for (0..total) |index| {
             const declaration = expected.get(index) orelse return false;
             // Omitted trailing parameters follow the factory rules: a
@@ -3159,10 +3241,9 @@ const Walk = struct {
             }
             self.input = target_input;
         }
-        self.input = .{ .file = target.file, .source = data.source, .tokens = data.tokens, .files = caller.files, .bindings = bindings };
-        try self.helper_stack.append(self.allocator, target);
-        defer _ = self.helper_stack.pop();
-        return try self.body(target.index, null, depth + 1);
+        self.input.bindings = bindings;
+        prepared.* = .{ .input = self.input, .start = target.index };
+        return true;
     }
 
     fn attach(self: *Walk, end: usize, call: usize, parent: []const u16, first: usize, depth: usize) std.mem.Allocator.Error!bool {
@@ -3590,6 +3671,52 @@ const Walk = struct {
         return self.nodePath(begin, end);
     }
 };
+
+test "deep attachment helpers resume callers and stop at cycles" {
+    const depth = 12_000;
+    const root = std.unicode.utf8ToUtf16LeStringLiteral("func run():\n\tvar made = Label.new()\n\tnext(made)\n\tmade.name = \"Renamed\"\n\t$Renamed\n");
+    const forwarding = std.unicode.utf8ToUtf16LeStringLiteral("func attach(child):\n\tnext(child)\n");
+    const terminal = std.unicode.utf8ToUtf16LeStringLiteral("func attach(child):\n\tchild.name = \"Attached\"\n\tadd_child(child)\n\tnext(child)\n\treturn\n\tunknown_call()\n");
+    const returning = std.unicode.utf8ToUtf16LeStringLiteral("func attach(child):\n\tchild.name = \"Attached\"\n\tadd_child(child)\n\treturn\n\tunknown_call()\n");
+    const Context = struct {
+        forwarding: FileData,
+        terminal: FileData,
+        cycle: bool,
+
+        fn get(context: *const anyopaque, file: u32) ?FileData {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            return if (file == depth) self.terminal else self.forwarding;
+        }
+
+        fn find(context: *const anyopaque, call: Origin) ?Origin {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            if (call.file == depth and !self.cycle) return null;
+            return .{ .file = if (call.file == depth) depth - 1 else call.file + 1, .index = 0 };
+        }
+    };
+    for ([_]bool{ false, true }) |cycle| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const last = if (cycle) terminal else returning;
+        const context = Context{
+            .forwarding = .{ .source = forwarding, .tokens = try lexer.lex(allocator, forwarding) },
+            .terminal = .{ .source = last, .tokens = try lexer.lex(allocator, last) },
+            .cycle = cycle,
+        };
+        const result = try analyze(allocator, 0, root, try lexer.lex(allocator, root), root.len - 2, .{
+            .context = &context,
+            .files = .{ .context = &context, .get = Context.get, .budget = depth * forwarding.len },
+            .find = Context.find,
+        });
+        try std.testing.expect(result.touched);
+        try std.testing.expectEqual(!cycle, result.complete);
+        if (!cycle) {
+            try std.testing.expectEqual(@as(usize, 1), result.nodes.items.len);
+            try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Renamed"), result.nodes.items[0].path.?);
+        }
+    }
+}
 
 test "dynamic path wrappers preserve helper bindings without spending lookup depth" {
     const allocator = std.testing.allocator;

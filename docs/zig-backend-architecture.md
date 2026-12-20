@@ -1763,13 +1763,15 @@ called as `attach_to($Panel, made)` attaches the node under that existing scene 
 carried on the parameter binding only; it never becomes a dynamic node itself. Rebinding the
 parameter inside the helper, passing a runtime-computed parent, or passing a path where the helper
 only calls `add_child(child)` without using the parameter stays unproven.
-The local walk grows its node, member, call, factory-parameter and helper-ancestor lists with the
-available memory. Helper cycles are rejected by tracking the active call chain of `(file, function)`
-origins. Factory/helper expansion is bounded by the source-derived token budget (`token_budget`,
-one step per indexed source unit) instead of a fixed call-depth cap, so long call chains resolve as
-far as the workspace source allows while a cycle still terminates. This budget applies to recursive
-call expansion, not the factory branch-suite frame stack, whose nesting remains bounded by source
-size.
+The local walk grows its node, member, call, factory-parameter and helper-frame storage with the
+available memory. Attachment helper calls suspend the caller's cursor and open suites in an
+allocator-backed frame; on return, the caller resumes with its own bindings. An active set of
+`(file, function)` origins rejects cycles without rejecting later calls to a helper that already
+returned. Both helper and factory expansion use a source-derived lookup budget (`token_budget`,
+one step per indexed source unit) instead of a fixed call-depth cap. The helper walk no longer
+consumes native stack space per call: regression coverage walks 12,000 helper frames, then checks
+caller resumption and conservative cycle handling. The lookup budget does not cap the factory
+branch-suite frame stack, whose nesting remains bounded by source size.
 Nested declaration lookup follows containing class scopes iteratively; a 1,100-level regression test
 ensures supported parser nesting does not recurse through native lookup frames. A 256-call factory
 chain regression resolves the constructed node, confirming the call budget is not a fixed depth cap.
