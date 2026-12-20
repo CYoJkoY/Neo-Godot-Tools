@@ -1612,8 +1612,10 @@ integers in decimal and floats whose Variant-to-String output is exact at the en
 precision; boolean arguments also fold from literals and visible, unchanged boolean constants. `%d`, `%o`,
 `%x`, `%X`, `%c` (string, integer, or finite float truncated to a valid character code) and `%f`
 (float only at an exactly representable precision), plus `%u` on Godot 4;
-numeric arguments may be signed or unsigned integer literals, float literals, or visible, unchanged
-constants initialized by one integer literal accepted by the selected generation. Flags, width and
+numeric arguments may be signed or unsigned integer literals, float literals, visible, unchanged
+integer constants initialized by one integer literal, or visible, unchanged constants bound to
+one finite float literal (with an inferred type or an explicit `float` annotation). A shadowing
+parameter or variable prevents the workspace from using the outer float constant. Flags, width and
 precision follow the engine's `String::sprintf`. Godot 4 counts Unicode code points for `%s` and
 `%c` field widths, including non-BMP characters represented by two UTF-16 units in the backend;
 combining characters count separately. Godot 3 uses platform-dependent `wchar_t` strings, so a

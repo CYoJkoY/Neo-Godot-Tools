@@ -2083,6 +2083,12 @@ pub const Store = struct {
                             try tasks.append(work_allocator, .{ .format = format_frame });
                             continue;
                         }
+                        if (self.constantFloatValue(file, bounds.start)) |value| {
+                            try format_frame.arguments.append(work_allocator, .{ .float = value });
+                            format_frame.cursor = next_cursor;
+                            try tasks.append(work_allocator, .{ .format = format_frame });
+                            continue;
+                        }
                     }
                     if (sign != null) return null;
                     if (bounds.end == bounds.start + 1) {
@@ -2135,6 +2141,34 @@ pub const Store = struct {
         if (is(file, value_index, "true")) return true;
         if (is(file, value_index, "false")) return false;
         return null;
+    }
+
+    fn constantFloatValue(self: *Store, file: *const File, index: usize) ?f64 {
+        const tokens = file.snapshot.tokens;
+        if (index >= tokens.len or tokens[index].kind != .identifier) return null;
+        const offset = file.snapshot.declarations[index] orelse return null;
+        const name_index = tokenAt(file, offset) orelse return null;
+        if (name_index == 0 or name_index >= index) return null;
+        const declaration = name_index - 1;
+        if (!is(file, declaration, "const")) return null;
+        var value_start = name_index + 1;
+        const end = lineEnd(file, declaration);
+        if (value_start < end and is(file, value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or !is(file, value_start, "float")) return null;
+            value_start += 1;
+        }
+        if (value_start + 1 >= end or (!is(file, value_start, "=") and !is(file, value_start, ":="))) return null;
+        if (reassigned(file, text(file, index), value_start + 1)) return null;
+        var literal_start = value_start + 1;
+        var negative = false;
+        if (is(file, literal_start, "-") or is(file, literal_start, "+")) {
+            negative = is(file, literal_start, "-");
+            literal_start += 1;
+        }
+        if (literal_start + 1 != end or tokens[literal_start].kind != .number) return null;
+        const value = container_literal.floatLiteral(self.allocator, text(file, literal_start), self.godot3) orelse return null;
+        return if (negative) -value else value;
     }
 
     fn constantIntegerValue(self: *Store, file: *const File, index: usize) Allocator.Error!?i64 {
@@ -6738,6 +6772,52 @@ test "provable format expressions fold into static scene paths" {
             const offset = std.mem.lastIndexOf(u16, source, std.unicode.utf8ToUtf16LeStringLiteral("marker")).?;
             const result = try store.query(store.revision, root ++ "/caller.gd", offset, true, true);
             try std.testing.expectEqual(case[2], result.resolved);
+        }
+    }
+}
+
+test "scene path formatting uses only proven float constant bindings" {
+    @setEvalBranchQuota(100_000);
+    const allocator = std.testing.allocator;
+    const literal = std.unicode.utf8ToUtf16LeStringLiteral;
+    const root = if (@import("builtin").os.tag == .windows) "file:///E:/project" else "file:///project";
+    const uri = root ++ "/caller.gd";
+    for ([_]bool{ true, false }) |godot3| {
+        var store = Store.init(allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        try store.setRoot(root);
+        try store.put(1, root ++ "/widget.gd", literal("extends Label\nvar marker: int\n"));
+        try store.setScene(root ++ "/main.tscn", "[gd_scene format=2]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
+            "[ext_resource type=\"Script\" path=\"res://widget.gd\" id=2]\n" ++
+            "[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(1)\n" ++
+            "[node name=\"ItemA\" type=\"Label\" parent=\".\"]\nscript = ExtResource(2)\n");
+        const cases = [_]struct { source: []const u16, expected: ?[]const u16 }{
+            .{ .source = literal("const VALUE = 1.25\nfunc run():\n\tget_node(\"Item%s\" % VALUE).marker\n"), .expected = literal("Item1.25") },
+            .{ .source = literal("const VALUE: float = -1.25\nfunc run():\n\tget_node(\"Item%f\" % VALUE).marker\n"), .expected = literal("Item-1.250000") },
+            .{ .source = literal("const VALUE = 0.1\nfunc run():\n\tget_node(\"Item%f\" % VALUE).marker\n"), .expected = null },
+            .{ .source = literal("const VALUE = 65.5\nfunc run():\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = literal("ItemA") },
+            .{ .source = literal("func run():\n\tconst VALUE := 65.5\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = literal("ItemA") },
+            .{ .source = literal("const VALUE = 65.5\nfunc run(VALUE):\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = null },
+            .{ .source = literal("const VALUE = 65.5\nfunc run():\n\tvar VALUE = input\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = null },
+            .{ .source = literal("const VALUE = 65.5\nfunc run():\n\tVALUE = input\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = null },
+            .{ .source = literal("const VALUE: int = 65.5\nfunc run():\n\tget_node(\"Item%c\" % VALUE).marker\n"), .expected = null },
+        };
+        for (cases, 0..) |case, case_index| {
+            try store.put(store.revision + 1, uri, case.source);
+            const file = store.files.getPtr(uri).?;
+            const start = Store.tokenAt(file, std.mem.indexOfScalar(u16, case.source, '"').?).?;
+            const end = Store.tokenAt(file, std.mem.lastIndexOfScalar(u16, case.source, ')').?).?;
+            const path = try store.staticScenePath(file, start, end);
+            defer if (path) |value| allocator.free(value);
+            errdefer std.debug.print("float format case {d} (3.x profile: {})\n", .{ case_index, godot3 });
+            if (case.expected) |expected| {
+                try std.testing.expectEqualSlices(u16, expected, path orelse return error.TestUnexpectedResult);
+            } else try std.testing.expect(path == null);
+            const offset = std.mem.lastIndexOf(u16, case.source, literal("marker")).?;
+            const result = try store.query(store.revision, uri, offset, true, true);
+            try std.testing.expectEqual(if (case.expected) |expected| std.mem.eql(u16, expected, literal("ItemA")) else false, result.resolved);
         }
     }
 }
