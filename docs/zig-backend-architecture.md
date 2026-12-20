@@ -1760,9 +1760,11 @@ node unattached.
 A helper argument may also be a literal node path such as `$Panel`,
 `get_node("Panel")` or Godot 4's `%Unique`: `func attach_to(parent, child): parent.add_child(child)`
 called as `attach_to($Panel, made)` attaches the node under that existing scene node. The path is
-carried on the parameter binding only; it never becomes a dynamic node itself. Rebinding the
-parameter inside the helper, passing a runtime-computed parent, or passing a path where the helper
-only calls `add_child(child)` without using the parameter stays unproven.
+carried on the parameter binding only; it never becomes a dynamic node itself. A bare parameter
+argument forwards that binding to another helper, which can attach with `target.add_child(child)`
+or `target.call_deferred("add_child", child)`. A plain string is not a node receiver. Rebinding the
+parameter or passing a runtime-computed parent stays unproven. If the helper calls bare
+`add_child(child)`, the unused parent argument does not change where the child is attached.
 The local walk grows its node, member, call, factory-parameter and helper-frame storage with the
 available memory. Attachment helper calls suspend the caller's cursor and open suites in an
 allocator-backed frame; on return, the caller resumes with its own bindings. An active set of

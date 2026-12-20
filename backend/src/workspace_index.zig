@@ -7865,6 +7865,10 @@ test "helper parameters accept literal parent paths while runtime parents stay u
         inline for (.{
             .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
             .{ "\tattach_to(get_node(\"Panel\"), made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", true },
+            .{ "\tforward($Panel, made)\n\t$Panel/Helper.marker\n", "func forward(parent, child):\n\tattach_to(parent, child)\nfunc attach_to(target, child):\n\ttarget.add_child(child)\n", true },
+            .{ "\tforward($Panel, made)\n\t$Panel/Helper.marker\n", "func forward(parent, child):\n\tattach_to(parent, child)\nfunc attach_to(target, child):\n\ttarget.call_deferred(\"add_child\", child)\n", true },
+            .{ "\tforward(\"Panel\", made)\n\t$Panel/Helper.marker\n", "func forward(parent, child):\n\tattach_to(parent, child)\nfunc attach_to(target, child):\n\ttarget.add_child(child)\n", false },
+            .{ "\tforward($Panel, made)\n\t$Panel/Helper.marker\n", "func forward(parent, child):\n\tparent = compute()\n\tattach_to(parent, child)\nfunc attach_to(target, child):\n\ttarget.add_child(child)\n", false },
             .{ "\tattach_to($Panel, made)\n\t$Panel/Helper.marker\n", "func attach_to(parent, child):\n\tparent = $Missing\n\tparent.add_child(child)\n", false },
             .{ "\tvar runtime_parent = compute()\n\tattach_to(runtime_parent, made)\n\t$Helper.marker\n", "func attach_to(parent, child):\n\tparent.add_child(child)\n", false },
             .{ "\tattach_to($Panel, made)\n\t$Helper.marker\n", "func attach_to(parent, child):\n\tadd_child(child)\n", true },

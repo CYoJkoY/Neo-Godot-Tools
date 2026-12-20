@@ -3192,6 +3192,10 @@ const Walk = struct {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .node = result.nodes.items[binding].alias_of orelse binding };
                     continue;
                 }
+                if (caller.bindingPath(depth, argument.start)) |path| {
+                    bindings[index] = .{ .name = declaration.start, .depth = depth + 1, .path = path };
+                    continue;
+                }
                 if (caller.is(argument.start, "null")) {
                     bindings[index] = .{ .name = declaration.start, .depth = depth + 1 };
                     continue;
