@@ -1609,7 +1609,7 @@ element of an array literal per placeholder), `%%` is a literal percent, and `+`
 (`"Panel/" + "%s" % NAME`). Supported `%s` arguments include strings, booleans (`true`/`false`, or
 `True`/`False` under Godot 3's Variant-to-String rules),
 integers in decimal and floats whose Variant-to-String output is exact at the engine's default
-precision; `%d`, `%o`,
+precision; boolean arguments also fold from literals and visible, unchanged boolean constants. `%d`, `%o`,
 `%x`, `%X`, `%c` (string, integer, or finite float truncated to a valid character code) and `%f`
 (float only at an exactly representable precision), plus `%u` on Godot 4;
 numeric arguments may be signed or unsigned integer literals, float literals, or visible, unchanged

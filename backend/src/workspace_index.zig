@@ -2070,6 +2070,20 @@ pub const Store = struct {
                         try tasks.append(work_allocator, .{ .format = format_frame });
                         continue;
                     }
+                    if (sign == null and bounds.end == bounds.start + 1) {
+                        if (is(file, bounds.start, "true") or is(file, bounds.start, "false")) {
+                            try format_frame.arguments.append(work_allocator, .{ .boolean = is(file, bounds.start, "true") });
+                            format_frame.cursor = next_cursor;
+                            try tasks.append(work_allocator, .{ .format = format_frame });
+                            continue;
+                        }
+                        if (try self.constantBooleanValue(file, bounds.start)) |value| {
+                            try format_frame.arguments.append(work_allocator, .{ .boolean = value });
+                            format_frame.cursor = next_cursor;
+                            try tasks.append(work_allocator, .{ .format = format_frame });
+                            continue;
+                        }
+                    }
                     if (sign != null) return null;
                     if (bounds.end == bounds.start + 1) {
                         if (try self.constantIntegerValue(file, bounds.start)) |value| {
@@ -2093,6 +2107,34 @@ pub const Store = struct {
         }
         if (values.items.len != 1) return null;
         return try self.allocator.dupe(u16, values.items[0]);
+    }
+
+    fn constantBooleanValue(_: *Store, file: *const File, index: usize) Allocator.Error!?bool {
+        if (index >= file.snapshot.tokens.len or file.snapshot.tokens[index].kind != .identifier) return null;
+        const name = text(file, index);
+        var nearest: ?usize = null;
+        for (file.snapshot.tokens, 0..) |_, declaration| {
+            if (declaration >= index) break;
+            if (declaration == 0 or declaration + 1 >= file.snapshot.tokens.len) continue;
+            if (!is(file, declaration - 1, "const")) continue;
+            if (std.mem.eql(u16, text(file, declaration), name)) nearest = declaration;
+        }
+        const name_index = nearest orelse return null;
+        const declaration = name_index - 1;
+        if (!visibleConstant(file, declaration, index)) return null;
+        var value_start = name_index + 1;
+        const end = lineEnd(file, declaration);
+        if (value_start < end and is(file, value_start, ":")) {
+            value_start += 1;
+            if (value_start >= end or file.snapshot.tokens[value_start].kind != .identifier) return null;
+            value_start += 1;
+        }
+        if (value_start >= end or !is(file, value_start, "=")) return null;
+        const value_index = value_start + 1;
+        if (value_index + 1 != end or reassigned(file, name, value_index)) return null;
+        if (is(file, value_index, "true")) return true;
+        if (is(file, value_index, "false")) return false;
+        return null;
     }
 
     fn constantIntegerValue(self: *Store, file: *const File, index: usize) Allocator.Error!?i64 {
@@ -6609,6 +6651,10 @@ test "provable format expressions fold into static scene paths" {
             "[ext_resource type=\"Script\" path=\"res://caller.gd\" id=1]\n" ++
             "[node name=\"Root\" type=\"Control\"]\nscript = ExtResource(1)\n" ++
             "[node name=\"Panel\" type=\"Control\" parent=\".\"]\n" ++
+            "[node name=\"True\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"False\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"true\" type=\"Control\" parent=\"Panel\"]\n" ++
+            "[node name=\"false\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Item1\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"Itemff\" type=\"Control\" parent=\"Panel\"]\n" ++
             "[node name=\"ItemFF\" type=\"Control\" parent=\"Panel\"]\n" ++
@@ -6624,6 +6670,10 @@ test "provable format expressions fold into static scene paths" {
         inline for (.{
             // A single `%s` and a literal `%%` fold to a concrete path.
             .{ "", "\tget_node(\"Panel/%s\" % \"Marker\").add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
+            .{ "", "\tget_node(\"Panel/%s\" % true).add_child(child)\n\t$Panel/True/Made.marker\n", godot3 },
+            .{ "", "\tget_node(\"Panel/%s\" % true).add_child(child)\n\t$Panel/true/Made.marker\n", !godot3 },
+            .{ "const ENABLED = true\n", "\tget_node(\"Panel/%s\" % ENABLED).add_child(child)\n\t$Panel/True/Made.marker\n", godot3 },
+            .{ "const ENABLED = true\n", "\tget_node(\"Panel/%s\" % ENABLED).add_child(child)\n\t$Panel/true/Made.marker\n", !godot3 },
             .{ "", "\tget_node(NodePath(\"Panel/Marker\")).add_child(child)\n\t$Panel/Marker/Made.marker\n", true },
             .{ "", "\tget_node(\"%%Unique\" % []).add_child(child)\n\t$Unique/Made.marker\n", true },
             // A constant argument folds like a literal.
