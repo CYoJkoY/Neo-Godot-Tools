@@ -54,6 +54,7 @@ const File = struct {
     uri: []const u8,
     document: documents.Document,
     snapshot: bindings.BindingSnapshot,
+    written_containers: std.AutoHashMapUnmanaged(usize, void) = .empty,
 };
 
 fn sceneResourceUri(allocator: Allocator, root: []const u8, scene_uri: []const u8, resource: []const u8) ![]const u8 {
@@ -555,15 +556,22 @@ pub const Store = struct {
         var document = try documents.Document.create(self.allocator, source, revision);
         errdefer document.arena.deinit();
         const snapshot = try bindings.bindingSnapshot(document.arena.allocator(), &document);
+        const written_containers = try containerWrites(self.allocator, document.arena.allocator(), &.{
+            .id = if (old) |file| file.id else self.next_id,
+            .uri = uri,
+            .document = document,
+            .snapshot = snapshot,
+        });
         if (old) |file| {
             self.invalidate();
             file.document.arena.deinit();
             file.document = document;
             file.snapshot = snapshot;
+            file.written_containers = written_containers;
         } else {
             const owned_uri = try self.allocator.dupe(u8, uri);
             errdefer self.allocator.free(owned_uri);
-            try self.files.put(owned_uri, .{ .id = self.next_id, .uri = owned_uri, .document = document, .snapshot = snapshot });
+            try self.files.put(owned_uri, .{ .id = self.next_id, .uri = owned_uri, .document = document, .snapshot = snapshot, .written_containers = written_containers });
             self.next_id += 1;
             self.invalidate();
         }
@@ -2389,6 +2397,76 @@ pub const Store = struct {
         literal: ?struct { file: u32, bounds: receiver_expression.Bounds } = null,
     };
 
+    fn containerWrites(scratch: Allocator, allocator: Allocator, file: *const File) Allocator.Error!std.AutoHashMapUnmanaged(usize, void) {
+        var origins: std.AutoHashMapUnmanaged(usize, usize) = .empty;
+        defer origins.deinit(scratch);
+        var written: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        for (file.snapshot.tokens, file.snapshot.declarations, 0..) |token, declared, index| {
+            const declaration = declared orelse continue;
+            if (token.start == declaration) {
+                if (index == 0 or (!is(file, index - 1, "var") and !is(file, index - 1, "const"))) continue;
+                if (!is(file, index + 1, "=") and !is(file, index + 1, ":=")) continue;
+                const origin = containerInitializerOrigin(file, index + 2, origins) orelse continue;
+                try origins.put(scratch, declaration, origin);
+            } else if (origins.get(declaration)) |origin| {
+                if (!written.contains(origin) and containerWriteAt(file, index + 1)) try written.put(allocator, origin, {});
+            }
+        }
+        return written;
+    }
+
+    fn containerInitializerOrigin(file: *const File, start: usize, origins: std.AutoHashMapUnmanaged(usize, usize)) ?usize {
+        const tokens = file.snapshot.tokens;
+        var base = start;
+        while (is(file, base, "(")) : (base += 1) {}
+        const literal = is(file, base, "[") or is(file, base, "{");
+        const name = if (is(file, base, "self") and is(file, base + 1, ".")) base + 2 else base;
+        var end = if (literal) delimitedEnd(file, base) orelse return null else name + 1;
+        for (start..base) |_| {
+            if (!is(file, end, ")")) return null;
+            end += 1;
+        }
+        if (end >= tokens.len or (tokens[end].kind != .newline and tokens[end].kind != .eof and !is(file, end, ";"))) return null;
+        if (literal) return base;
+        return origins.get(file.snapshot.declarations[name] orelse return null);
+    }
+
+    fn delimitedEnd(file: *const File, start: usize) ?usize {
+        var depth: usize = 1;
+        for (start + 1..file.snapshot.tokens.len) |index| {
+            if (is(file, index, "[") or is(file, index, "{") or is(file, index, "(")) {
+                depth += 1;
+            } else if (is(file, index, "]") or is(file, index, "}") or is(file, index, ")")) {
+                depth -= 1;
+                if (depth == 0) return index + 1;
+            }
+        }
+        return null;
+    }
+
+    fn containerWriteAt(file: *const File, start: usize) bool {
+        const tokens = file.snapshot.tokens;
+        var cursor = start;
+        while (cursor < tokens.len) {
+            if (lexer.assignmentAt(file.document.source, tokens, cursor)) return true;
+            if (is(file, cursor, "[")) {
+                cursor = delimitedEnd(file, cursor) orelse return false;
+            } else if (is(file, cursor, ".") and cursor + 1 < tokens.len and tokens[cursor + 1].kind == .identifier) {
+                const member_index = cursor + 1;
+                cursor += 2;
+                if (is(file, cursor, "(")) {
+                    for ([_][]const u8{
+                        "append", "append_array", "assign", "clear", "erase", "fill", "insert", "merge",
+                        "pop_at", "pop_back", "pop_front", "push_back", "push_front", "remove", "remove_at",
+                        "resize", "reverse", "set", "shuffle", "sort", "sort_custom",
+                    }) |method| if (is(file, member_index, method)) return true;
+                    return false;
+                }
+            } else return false;
+        }
+        return false;
+    }
+
     fn valueForScript(self: *Store, owner: Key, api: ?engine_api.Api, depth: usize) Value {
         return .{ .script = owner, .native = if (api) |catalog| self.nativeBase(owner, catalog, depth + 1) else null };
     }
@@ -3530,7 +3608,13 @@ pub const Store = struct {
                 return self.annotationValue(file, cast.target, api, depth + 1);
             },
             .group, .member, .subscript => unreachable,
-            .container => |value| return .{ .native = if (value.kind == .array) "Array" else "Dictionary", .literal = .{ .file = file.id, .bounds = .{ .start = tree.nodes.items[node_index].start, .end = tree.nodes.items[node_index].end } } },
+            .container => |value| {
+                const node = tree.nodes.items[node_index];
+                return .{
+                    .native = if (value.kind == .array) "Array" else "Dictionary",
+                    .literal = if (file.written_containers.contains(node.start)) null else .{ .file = file.id, .bounds = .{ .start = node.start, .end = node.end } },
+                };
+            },
             .call => |callee| switch (tree.nodes.items[callee].value) {
                 .member => unreachable,
                 .name => |index| {
@@ -4860,6 +4944,42 @@ test "literal containers select exact elements through aliases nested keys and g
         }
         try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("[Spatial.new()][0].show"), catalog.value, if (godot3) "Spatial" else null, true);
         try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("[Node3D.new()][0].show"), catalog.value, if (godot3) null else "Node3D", true);
+    }
+}
+
+test "literal container inference ignores elements with writes through bindings and aliases" {
+    @setEvalBranchQuota(30000);
+    inline for (.{ true, false }) |godot3| {
+        const catalog = try engine_api.load(std.testing.allocator, godot3);
+        defer catalog.deinit();
+        var store = Store.init(std.testing.allocator);
+        defer store.deinit();
+        store.setGodot3(godot3);
+        const source = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run(flag):\n" ++
+                "\tvar nodes := [Control.new()]\n" ++
+                "\tvar alias := nodes\n\tvar second = alias\n" ++
+                "\tvar untouched := [Control.new()]\n\tuntouched.size()\n" ++
+                "\tsecond.size()\n\tnodes[0].show()\n" ++
+                "\tif flag:\n\t\tsecond[0] = Node.new()\n" ++
+                "\tnodes[0].hide()\n\talias[0].hide()\n\tuntouched[0].hide()\n" ++
+                "\tvar named := ({unit = Control.new()})\n" ++
+                "\tvar dict = named\n\tdict.unit = Node.new()\n\tnamed.unit.show()\n" ++
+                "\tvar items := [Control.new()]\n\titems.clear()\n\titems[0].show()\n" ++
+                "\tvar reassigned := [Control.new()]\n\treassigned = [Node.new()]\n\treassigned[0].show()\n",
+        );
+        try store.put(1, "caller", source);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("untouched[0].hide"), catalog.value, "Control", true);
+        try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral("items.clear"), catalog.value, "Array", true);
+        inline for (.{ "nodes[0].show", "nodes[0].hide", "alias[0].hide", "named.unit.show", "items[0].show", "reassigned[0].show" }) |expression| {
+            errdefer std.debug.print("Stale literal container: {s}, godot3={}\n", .{ expression, godot3 });
+            try expectNativeContext(&store, "caller", source, std.unicode.utf8ToUtf16LeStringLiteral(expression), catalog.value, null, true);
+        }
+        const updated = std.unicode.utf8ToUtf16LeStringLiteral(
+            "func run():\n\tvar items := [Control.new()]\n\titems.size()\n\titems[0].show()\n",
+        );
+        try store.put(2, "caller", updated);
+        try expectNativeContext(&store, "caller", updated, std.unicode.utf8ToUtf16LeStringLiteral("items[0].show"), catalog.value, "Control", true);
     }
 }
 
