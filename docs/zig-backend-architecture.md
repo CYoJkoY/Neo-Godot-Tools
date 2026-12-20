@@ -2002,10 +2002,17 @@ relying on native recursion depth. A concatenation containing a non-string expre
 unresolved. `StringName`, `NodePath`, unknown escapes, lone surrogates and
 dynamic indices remain unresolved. A dictionary with an unknown key or
 duplicate matching keys also stays unresolved. The expression tree and entry storage grow with the
-expression, while recursion is bounded by the workspace resolution budget. Selection follows initializers without tracking later
-container mutation or arbitrary assignments. Distinct literal origins in return branches do not
+expression, while recursion is bounded by the workspace resolution budget. Distinct literal origins in return branches do not
 merge into a generic element type. Typed-container annotations continue to use their declared element
 type independently of the index or literal contents.
+
+Literal selection tracks direct declaration aliases and visible writes within the same file. If a
+tracked binding is reassigned, written through a subscript or member, or used as the receiver of a
+known mutating method such as `append`, `clear` or `merge`, the original literal stops providing
+element types while `Array` or `Dictionary` stays available. This check is flow-insensitive: even a
+conditional write or one after the query invalidates that origin. Independent literals and read-only
+calls such as `size()` do not invalidate element types. Edits rebuild the write index. The check does
+not trace arbitrary assignments, runtime aliases, or effects of calls through unknown functions.
 
 Explicit `as` expressions also contribute their target type: `(value as Control).show()` and
 `var typed := value as Result` feed the same query model as annotations. Targets can be indexed
@@ -2272,7 +2279,7 @@ notifications do not publish it. Standard LSP clients may ignore this Godot exte
 The remaining compiler-level work is a full expression AST and generation-aware semantic analysis
 beyond the bounded Pratt/postfix tree, including complete script/resource types, return inference beyond
 the bounded same-result branch analysis, remaining operator signatures, nonliteral computed container keys,
-mutation tracking and matching diagnostics.
+general mutation tracking beyond visible literal-origin writes, and matching diagnostics.
 Concrete types for deferred, conditional or cross-file runtime graph changes and Variant encodings outside the
 supported subset remain outside the scene scan. Uncertain dynamic lookups use the conservative `Node` fallback described above. Multi-root
 projects, concurrent/preemptive request cancellation and the official
